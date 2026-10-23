@@ -1,0 +1,26 @@
+# tessela, the runner, as a Flatpak BaseApp: an app built on tessela starts
+# from it with `base: io.github.fuleco.Tessela.BaseApp` and `base-version:
+# '26.08'` instead of building tessela.yml itself. flatpak-builder copies
+# /app from here into that app; the files stay identical, so an OSTree
+# repository and the installations from it store the runner once for every
+# such app (README.md).
+#
+# Nothing here runs on its own: a BaseApp has no command, and its
+# finish-args would not reach the apps built on it (each app sets its own).
+id: io.github.fuleco.Tessela.BaseApp
+branch: '26.08'
+runtime: org.freedesktop.Platform
+runtime-version: '26.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+modules:
+  - tessela.yml
+
+  - name: tessela-flatpak
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 tessela-flatpak.sh /app/bin/tessela-flatpak
+    sources:
+      - type: file
+        path: tessela-flatpak.sh

@@ -4,6 +4,9 @@
   tessela include it (adwaita-shell's manifest does, from a sibling
   checkout). It builds `tessela-cli` with the `rust-stable` SDK extension,
   offline, from `cargo-sources.json`.
+- `io.github.fuleco.Tessela.BaseApp.yml`: the runner as a **BaseApp**, for
+  apps built on tessela to start from (`base:`, below) instead of each
+  building `tessela.yml`.
 - `io.github.fuleco.Tessela.yml`: the runner on its own, as an app:
   `flatpak run io.github.fuleco.Tessela run ~/my-project`. Its command is
   `tessela-flatpak.sh`, which restores `WAYLAND_DISPLAY` (see below).
@@ -32,6 +35,40 @@ Build outside the repository (the module's `dir` source skips `target/`,
 `.git` and `.flatpak-builder`, but a build dir inside the tree would be
 copied into the next build).
 
+## Apps on the BaseApp
+
+Every app that includes `tessela.yml` carries its own 26 MB runner. An app
+that starts from the BaseApp carries it too, but as the same files:
+
+```yaml
+id: io.github.fuleco.Farol
+base: io.github.fuleco.Tessela.BaseApp
+base-version: '26.08'
+```
+
+flatpak-builder copies the BaseApp's `/app` into the app before its own
+modules. A Flatpak repository and each installation are OSTree stores,
+which keep a file by its content, so the runner is stored once (in the
+repository, and once per installation) however many apps carry it. The
+copies do have to be identical: build the apps against one build of the
+BaseApp. Not shared: RAM, since each app still runs its own process.
+
+Why not an extension (each app with an extension point that an
+`io.github.fuleco.Tessela.Runner` extension fills)? It would be stored once
+too, and could be updated without rebuilding the apps. But every app has to
+declare the extension point and find the runner under its mount instead of
+`/app/bin`, and a runner update then reaches apps never built or tested
+with it. With the BaseApp each app stays one build, tested as it ships.
+
+Build and install the BaseApp before the apps (they look it up in the
+installation):
+
+```sh
+flatpak-builder --user --install-deps-from=flathub --install --force-clean \
+    --state-dir ~/.cache/flatpak-builder ~/build/tessela-base \
+    packaging/flatpak/io.github.fuleco.Tessela.BaseApp.yml
+```
+
 ## Should you use it?
 
 Mostly not. tessela draws desktop surfaces for the session, and a project's
@@ -54,6 +91,9 @@ Nix package or the RPM. What this manifest grants and what still breaks:
 | time zone on NixOS | `/etc/localtime` points into the Nix store and Flatpak falls back to UTC: `flatpak override --user --env=TZ=<zone> io.github.fuleco.Tessela`. |
 
 ## Verified
+
+The BaseApp manifest has not been built yet (written on macOS).
+
 
 Built with flatpak-builder 1.4.4 against 26.08 on NixOS. `flatpak run
 io.github.fuleco.Tessela --help` works, and `tessela run` of a copy of
