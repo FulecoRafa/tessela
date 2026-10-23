@@ -1,0 +1,19 @@
+[package]
+name = "tessela-framework"
+description = "The runner as a C-ABI shared library: one copy for every app, each app a small executable that calls tessela_main"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+# Only the functions below are exported, so LTO still drops what no
+# surface uses (unlike a Rust `dylib`, which exports every public item).
+crate-type = ["cdylib"]
+
+[features]
+default = ["gpui"]
+gpui = ["tessela-cli/gpui"]
+
+[dependencies]
+tessela-cli = { path = "../../apps/tessela", default-features = false }

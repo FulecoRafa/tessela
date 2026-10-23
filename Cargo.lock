@@ -6761,6 +6761,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessela-framework"
+version = "0.1.0"
+dependencies = [
+ "tessela-cli",
+]
+
+[[package]]
 name = "tessela-gpui"
 version = "0.1.0"
 dependencies = [
