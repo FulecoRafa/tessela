@@ -64,6 +64,15 @@ gpui_linux = { package = "gpui-linux-gpui-unofficial", version = "=1.23.2", defa
 resvg = { version = "0.46", default-features = false }
 image = { version = "0.25", default-features = false }
 
+# The runner ships in every app built on it: one LLVM module for the whole
+# program lets LTO drop what no surface uses (25 MB → 14 MB on macOS).
+# Nothing here catches panics, so abort instead of unwinding.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"
+
 # Local fixes to dependencies; see vendor/README.md.
 [patch.crates-io]
 gpui-linux-gpui-unofficial = { path = "vendor/gpui-linux-gpui-unofficial" }
