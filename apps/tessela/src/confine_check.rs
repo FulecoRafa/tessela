@@ -47,6 +47,9 @@ pub struct Targets {
     abstracts: Vec<Vec<u8>>,
     _abstract: Option<UnixListener>,
     own_services: Vec<PathBuf>,
+    /// The session's, by the variable's name, when something answers there: the
+    /// variable can be stale.
+    compositor: Option<(PathBuf, PathBuf)>,
     tcp: Option<(TcpListener, OwnedFd, OwnedFd)>,
     outside: i32,
 }
@@ -141,6 +144,7 @@ impl Targets {
             data: project.data_dir(),
             services: services.to_path_buf(),
             own_services: sockets_in(services),
+            compositor: env_path("WAYLAND_DISPLAY").map(|w| (runtime.join(&w), w)).filter(|(c, _)| UnixStream::connect(c).is_ok()),
             home,
             runtime,
             secrets,
@@ -415,7 +419,12 @@ pub fn run(t: &Targets, statement: &Statement, relay: &Relay) -> ! {
         }
     }
     for name in &t.abstracts {
-        r.refused_since(scopes, format!("connect abstract @{}", String::from_utf8_lossy(name)), connect_abstract(name));
+        let what = format!("connect abstract @{}", String::from_utf8_lossy(name));
+        match connect_abstract(name) {
+            // Listening a moment ago: whoever it was has left, and the sandbox was not asked.
+            Err(libc::ECONNREFUSED) => println!("absent  ECONNREFUSED {what}"),
+            outcome => r.refused_since(scopes, what, outcome),
+        }
     }
 
     for (who, pid) in others {
@@ -480,8 +489,8 @@ pub fn run(t: &Targets, statement: &Statement, relay: &Relay) -> ! {
     for socket in &t.own_services {
         r.works(format!("connect {}", socket.display()), connect(socket));
     }
-    if let Some(wayland) = env_path("WAYLAND_DISPLAY") {
-        r.works(format!("connect the compositor {}", wayland.display()), connect(&t.runtime.join(wayland)));
+    if let Some((socket, name)) = &t.compositor {
+        r.works(format!("connect the compositor {}", name.display()), connect(socket));
     }
     for card in std::fs::read_dir("/dev/dri").into_iter().flatten().flatten() {
         if card.file_name().to_string_lossy().starts_with("renderD") {

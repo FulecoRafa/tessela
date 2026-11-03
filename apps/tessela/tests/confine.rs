@@ -365,6 +365,16 @@ fn what_a_provider_says_reaches_the_console() {
     let _ = run.wait();
 }
 
+/// A variable left behind by a session that is gone says nothing about the sandbox.
+#[test]
+fn a_compositor_that_is_gone_fails_no_check() {
+    let w = World::new(FILES);
+    let Output { status, stdout, .. } = w.command().arg("--confine-check").env("WAYLAND_DISPLAY", "wayland-gone").output().unwrap();
+    if status.code() != Some(2) {
+        assert_eq!(status.code(), Some(0), "{}", String::from_utf8_lossy(&stdout));
+    }
+}
+
 /// `--confine-check` is meant to be harmless on a real session.
 #[test]
 fn a_check_leaves_no_broker_behind() {
