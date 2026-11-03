@@ -63,6 +63,10 @@ impl InspectControl {
 pub trait RenderProbe: Send + Sync {
     /// One window finished building its element tree.
     fn rendered(&self, slot: usize, popup: bool, took: Duration);
+    /// The size a surface's window was given, which an anchored one gets from
+    /// the compositor. GPUI's own idea of the display is no help: on Wayland it
+    /// divides by the integer scale, wrong at 1.25.
+    fn drawn(&self, slot: usize, size: [f32; 2]) {}
     /// The set of open windows changed.
     fn windows(&self, windows: Vec<WindowInfo>);
     /// The renderer started and accepts inspect commands.
@@ -81,6 +85,10 @@ pub struct Inspector(pub Arc<dyn RenderProbe>);
 impl Inspector {
     pub(crate) fn rendered(&self, slot: usize, popup: bool, took: Duration) {
         self.0.rendered(slot, popup, took);
+    }
+
+    pub(crate) fn drawn(&self, slot: usize, size: [f32; 2]) {
+        self.0.drawn(slot, size);
     }
 
     pub(crate) fn set_windows(&self, windows: Vec<WindowInfo>) {

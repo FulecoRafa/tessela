@@ -73,6 +73,8 @@ struct State {
     surfaces: Vec<SurfaceStats>,
     rings: Vec<(&'static str, VecDeque<Value>)>,
     windows: Value,
+    /// Slot → the size its window was last drawn at.
+    drawn: std::collections::HashMap<usize, [f32; 2]>,
     /// (slot, signal) → where it comes from: "hyprland:clients", "service:audio/state".
     signal_names: std::collections::HashMap<(usize, u64), String>,
     /// Provider calls and intents as they start and end: `invoke` returns
@@ -198,6 +200,7 @@ impl Devtools {
                 surfaces: vec![],
                 rings: CHANNELS.iter().map(|c| (*c, VecDeque::new())).collect(),
                 windows: json!([]),
+                drawn: Default::default(),
                 signal_names: Default::default(),
                 chain: VecDeque::new(),
                 intent_handlers: Default::default(),
@@ -541,7 +544,7 @@ impl Devtools {
                     .cloned()
                     .context("that surface has no open window")?;
                 // The display it renders on (a nested compositor with --nested).
-                json!({ "window": win, "screen": screen, "display": std::env::var("WAYLAND_DISPLAY").ok() })
+                json!({ "window": win, "drawn": st.drawn.get(&slot), "screen": screen, "display": std::env::var("WAYLAND_DISPLAY").ok() })
             }
             "node" => {
                 let slot = Self::slot_of(&st, req)?;
@@ -818,6 +821,10 @@ impl tessela::gpui::RenderProbe for Devtools {
             s.draws += 1;
             s.draw_total_ms += ms(took);
         }
+    }
+
+    fn drawn(&self, slot: usize, size: [f32; 2]) {
+        self.state.lock().unwrap().drawn.insert(slot, size);
     }
 
     fn windows(&self, windows: Vec<tessela::gpui::WindowInfo>) {
@@ -1124,14 +1131,10 @@ fn print_record(channel: &str, r: &Value) {
     println!("{t:>9.3}s {line}");
 }
 
-/// Captures a surface's window with grim; returns `file (geometry)`.
-pub(crate) fn shot(sock: &Path, surface: &str, file: Option<String>) -> anyhow::Result<String> {
-    let g = ask(sock, json!({ "op": "geometry", "surface": surface }))?;
-    let (w, s) = (&g["window"], &g["screen"]);
-    let (sw, sh) = (
-        s["width"].as_f64().context("screen size unknown")?,
-        s["height"].as_f64().unwrap_or(0.0),
-    );
+/// Where a layer surface is: `[x, y, width, height]`. Without the screen's size
+/// only what starts at the top left corner can be told, from the size it was
+/// drawn at (which also says how far it stretches between two anchors).
+fn shot_region(w: &Value, drawn: &Value, screen: Option<[f64; 2]>) -> Option<[f64; 4]> {
     let [top, right, bottom, left] = [0, 1, 2, 3].map(|i| w["anchors"][i] == true);
     let [mt, mr, mb, ml] = [0, 1, 2, 3].map(|i| w["margin"][i].as_f64().unwrap_or(0.0));
     let (ww, wh) = (
@@ -1139,6 +1142,10 @@ pub(crate) fn shot(sock: &Path, surface: &str, file: Option<String>) -> anyhow::
         w["size"][1].as_f64().unwrap_or(0.0),
     );
     let overlay = w["overlay"] == true;
+    let Some([sw, sh]) = screen else {
+        let (dw, dh) = (drawn[0].as_f64()?, drawn[1].as_f64()?);
+        return (overlay || (top && left)).then_some(if overlay { [0.0, 0.0, dw, dh] } else { [ml, mt, dw, dh] });
+    };
     let (x, width) = if overlay || (left && right) {
         (
             if overlay { 0.0 } else { ml },
@@ -1163,22 +1170,38 @@ pub(crate) fn shot(sock: &Path, surface: &str, file: Option<String>) -> anyhow::
     } else {
         ((sh - wh) / 2.0, wh)
     };
-    let geometry = format!(
-        "{},{} {}x{}",
-        x.round(),
-        y.round(),
-        width.round(),
-        height.round()
-    );
+    Some([x, y, width, height])
+}
+
+/// Captures a surface's window with grim; returns `file (geometry)`. A `Window`
+/// is where the compositor put it, unknown here: then the whole display.
+pub(crate) fn shot(sock: &Path, surface: &str, file: Option<String>) -> anyhow::Result<String> {
+    let g = ask(sock, json!({ "op": "geometry", "surface": surface }))?;
+    let (w, s) = (&g["window"], &g["screen"]);
+    let screen = s["width"].as_f64().zip(s["height"].as_f64()).map(|(w, h)| [w, h]);
     let file = file.unwrap_or_else(|| format!("{surface}.png"));
     let mut grim = std::process::Command::new("grim");
-    grim.args(["-g", &geometry, &file]);
+    let geometry = if w["native"] == true {
+        grim.arg(&file);
+        "whole display: a Window is placed by the compositor".to_string()
+    } else {
+        let [x, y, width, height] = shot_region(w, &g["drawn"], screen).with_context(|| {
+            format!(
+                "cannot tell where '{surface}' is: it is not anchored to the top left and the screen's size is \
+                 unknown (it comes from Hyprland or --nested). Run the app with --nested, or capture the whole \
+                 display with: grim {file}"
+            )
+        })?;
+        let geometry = format!("{},{} {}x{}", x.round(), y.round(), width.round(), height.round());
+        grim.args(["-g", &geometry, &file]);
+        geometry
+    };
     if let Some(display) = g["display"].as_str() {
         grim.env("WAYLAND_DISPLAY", display);
     }
     match grim.status() {
         Ok(s) if s.success() => Ok(format!("{file} ({geometry})")),
-        _ => anyhow::bail!("grim failed or is missing; run: grim -g \"{geometry}\" {file}"),
+        _ => anyhow::bail!("grim failed or is missing, so nothing was captured ({file}, {geometry})"),
     }
 }
 
@@ -1480,6 +1503,35 @@ fn ui(_: Option<String>) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use tessela::view::Patch;
+
+    #[test]
+    fn a_shot_without_the_screen_goes_by_what_was_drawn() {
+        let at = |anchors: Value, size: Value, overlay: bool| {
+            json!({ "anchors": anchors, "size": size, "margin": [4.0, 0.0, 0.0, 8.0], "overlay": overlay })
+        };
+        let drawn = json!([300.0, 500.0]);
+        let screen = Some([1000.0, 800.0]);
+        // [top, right, bottom, left]
+        let corner = at(json!([true, false, false, true]), json!([300.0, 200.0]), false);
+        assert_eq!(shot_region(&corner, &json!([300.0, 200.0]), None), Some([8.0, 4.0, 300.0, 200.0]));
+        assert_eq!(shot_region(&corner, &Value::Null, None), None, "not drawn yet");
+
+        // A sidebar: its height is the compositor's.
+        let side = at(json!([true, false, true, true]), json!([300.0, 0.0]), false);
+        assert_eq!(shot_region(&side, &drawn, None), Some([8.0, 4.0, 300.0, 500.0]));
+        assert_eq!(shot_region(&side, &drawn, screen), Some([8.0, 4.0, 300.0, 796.0]));
+
+        let right = at(json!([true, true, false, false]), json!([300.0, 200.0]), false);
+        assert_eq!(shot_region(&right, &drawn, None), None);
+        assert_eq!(shot_region(&right, &drawn, screen), Some([700.0, 4.0, 300.0, 200.0]));
+
+        let centered = at(json!([false, false, false, false]), json!([300.0, 200.0]), false);
+        assert_eq!(shot_region(&centered, &drawn, None), None);
+        assert_eq!(shot_region(&centered, &drawn, screen), Some([350.0, 300.0, 300.0, 200.0]));
+
+        let overlay = at(json!([true, true, true, true]), json!([0.0, 0.0]), true);
+        assert_eq!(shot_region(&overlay, &drawn, None), Some([0.0, 0.0, 300.0, 500.0]));
+    }
 
     /// Devtools with one surface, `bar`: Surface #1 › Box #2 (on_click) › Label #3.
     fn devtools() -> Arc<Devtools> {

@@ -2044,6 +2044,10 @@ fn draw_window(
     };
     if let Some(i) = &m.inspector {
         i.rendered(slot, matches!(key, WindowKey::Popup(..)), started.elapsed());
+        if let WindowKey::Surface(_) = key {
+            let size = window.viewport_size();
+            i.drawn(slot, [size.width.into(), size.height.into()]);
+        }
     }
     el
 }
