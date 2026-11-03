@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use tessela_core::{Inbound, InvokeRecord};
+use tessela_core::{Inbound, InvokeRecord, LogLevel};
 
 use crate::{Frame, Slot, UiEvent};
 
@@ -39,8 +39,8 @@ pub trait Probe: Send + Sync + 'static {
     /// A line from the guest's `log(...)`.
     fn log(&self, slot: usize, line: &str) {}
     /// The same, with where the guest called it (`file:line`), when the
-    /// engine knows. Defaults to [`log`](Self::log).
-    fn log_at(&self, slot: usize, line: &str, at: Option<&str>) {
+    /// engine knows, and how loud. Defaults to [`log`](Self::log).
+    fn log_at(&self, slot: usize, line: &str, at: Option<&str>, level: LogLevel) {
         self.log(slot, line);
     }
     /// A module call, from guest code or a declarative action.

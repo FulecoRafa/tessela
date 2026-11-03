@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use crossbeam_channel::{Sender, unbounded};
 use serde_json::{Value, json};
-use tessela::core::{FN, Inbound, InvokeRecord};
+use tessela::core::{FN, Inbound, InvokeRecord, LogLevel};
 use tessela::host::{Frame, GraphStats, Probe, Slot, Trees, UiEvent};
 use tessela::view::{Handler, NodeId, ViewTree};
 
@@ -783,10 +783,15 @@ impl Probe for Devtools {
         }
     }
 
-    fn log_at(&self, slot: usize, line: &str, at: Option<&str>) {
+    fn log_at(&self, slot: usize, line: &str, at: Option<&str>, level: LogLevel) {
         let mut st = self.state.lock().unwrap();
+        let level = match level {
+            LogLevel::Log => "log",
+            LogLevel::Warn => "warn",
+            LogLevel::Error => "error",
+        };
         let rec =
-            json!({ "source": Self::name(&st, slot), "level": "log", "text": line, "at": at });
+            json!({ "source": Self::name(&st, slot), "level": level, "text": line, "at": at });
         self.push(&mut st, "console", rec);
     }
 
@@ -1905,9 +1910,10 @@ mod tests {
             .lock()
             .unwrap()
             .push((vec!["console".into()], tx));
-        d.log_at(0, "hello", Some("src/bar.tsx:12"));
+        d.log_at(0, "hello", Some("src/bar.tsx:12"), LogLevel::Warn);
         let line: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
         assert_eq!(line["channel"], "console");
+        assert_eq!(line["record"]["level"], "warn");
         assert_eq!(line["record"]["at"], "src/bar.tsx:12");
         assert_eq!(line["record"]["source"], "bar");
     }

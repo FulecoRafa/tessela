@@ -42,7 +42,7 @@ widget.toml + entry ──▶ Instance (engine + grafo) ──▶ Vocabulary ─
 
 1. O host lê `widget.toml`, converte capacidades em `Grants` e limites em `Limits`.
 2. A `Instance` escolhe o engine pela extensão do arquivo e roda os prelúdios:
-   o do core (signals, `log`, componentes) e o de cada módulo registrado.
+   o do core (signals, `log`, `console`, componentes) e o de cada módulo registrado.
    Depois sela o sandbox.
 3. O guest devolve uma árvore. Funções viram marcadores: `$bind` (prop
    reativa) ou `$fn` (handler); ações viram `$action`.

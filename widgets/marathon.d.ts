@@ -15,6 +15,13 @@ declare function signal<T>(initial: T): WritableSignal<T>;
 /** Like `signal`, but the value survives hot reloads of this extension. */
 declare function persist<T>(key: string, initial: T): WritableSignal<T>;
 declare function log(...parts: unknown[]): void;
+/** The same log as `log`. Objects print as JSON; `warn` and `error` keep their level. */
+declare const console: Readonly<{
+  log(...parts: unknown[]): void;
+  info(...parts: unknown[]): void;
+  warn(...parts: unknown[]): void;
+  error(...parts: unknown[]): void;
+}>;
 
 /** A declarative event handler: the host calls a module, no extension code runs. */
 interface Action {

@@ -418,6 +418,34 @@ export default <Text text={"leaked:" + probes.filter((p) => g[p] !== undefined).
 }
 
 #[test]
+fn console_is_frozen_and_hands_out_nothing() {
+    let mut h = Harness::plain(
+        "probe.tsx",
+        r#"
+const g = globalThis as any;
+const tried = (f: () => void) => { try { f(); return "took"; } catch { return "refused"; } };
+const report = [
+  // Only what the page says it has.
+  Object.getOwnPropertyNames(console).sort().join(","),
+  tried(() => { g.console = { log() {} }; }),
+  tried(() => { (console as any).log = () => {}; }),
+  tried(() => { (console as any).extra = 1; }),
+  tried(() => Object.defineProperty(g, "console", { value: 1 })),
+  // Nothing of the host through its methods, not even by asking the engine.
+  String(g.__host) + String(g.__rt),
+  tried(() => (console.log as any).caller),
+  Object.getOwnPropertyDescriptor(g, "console")!.enumerable,
+];
+export default <Text text={report.join(" ")} />;
+"#,
+    );
+    assert_eq!(
+        h.inst.render(),
+        text("error,info,log,warn refused refused refused refused undefinedundefined refused false")
+    );
+}
+
+#[test]
 fn without_the_module_there_is_no_use() {
     // A host that registers no `service` module gives extensions no `use` at all.
     let err = load_err("x.luau", r#"local a = use("power"); return Text "x""#);

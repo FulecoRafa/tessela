@@ -54,13 +54,17 @@ impl Drop for Run {
 
 impl Run {
     fn start(extra: &[&str]) -> Self {
+        Self::with_window(WINDOW, extra)
+    }
+
+    fn with_window(window: &str, extra: &[&str]) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("ti{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("app/src")).unwrap();
         std::fs::write(dir.join("app/tessela.toml"), MANIFEST).unwrap();
-        std::fs::write(dir.join("app/src/window.tsx"), WINDOW).unwrap();
+        std::fs::write(dir.join("app/src/window.tsx"), window).unwrap();
         let child = tessela(&dir)
             .args(["run", "app", "--headless", "--devtools"])
             .args(extra)
@@ -166,4 +170,18 @@ fn started_by_itself_it_does_not_wait() {
 fn started_for_another_intent_it_does_not_wait_for_this_one() {
     let run = Run::start(&["--for-intent", "other"]);
     run.wait_for_text("shown:by itself");
+}
+
+#[test]
+fn an_app_that_uses_console_keeps_its_intents_and_its_lines_reach_devtools() {
+    let window = format!("console.warn(\"cuidado\", {{ a: 1 }});\n{WINDOW}");
+    let run = Run::with_window(&window, &[]);
+    run.wait_for_text("shown:by itself");
+    let reply = run.send(r#"{"name":"open","params":{}}"#);
+    assert!(reply.contains("\"ok\":true"), "{reply}");
+    run.wait_for_text("shown:opened");
+    let console = tessela(&run.dir).args(["devtools", "--project", "waits", "console"]).output().unwrap();
+    let console = String::from_utf8_lossy(&console.stdout).into_owned();
+    assert!(console.contains("warn"), "{console}");
+    assert!(console.contains("cuidado {\"a\":1}"), "{console}");
 }

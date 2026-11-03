@@ -1,4 +1,4 @@
-// Core prelude: signals, log, JSX factory and component names. Runs before
+// Core prelude: signals, log, console, JSX factory and component names. Runs before
 // module preludes; every global defined here is frozen, so an extension
 // cannot replace `signal` or `h` for code that runs after it. `__host` and
 // `__rt` are deleted before extension code runs.
@@ -23,6 +23,25 @@
   const persist = (key, initial) => wrap(host.persist(String(key), enc(initial)));
   // The stack tells devtools where the call came from.
   const log = (...parts) => host.log(parts.map(String).join(" "), new Error().stack);
+  // Printing must not be what breaks a guest: a cycle, or an object with no
+  // `toString`, still gives a line.
+  const show = (v) => {
+    if (typeof v === "string") return v;
+    try {
+      if (v instanceof Error) return v.stack ? `${v}\n${v.stack}` : String(v);
+      if (typeof v === "object" && v !== null) return JSON.stringify(v) ?? String(v);
+      return String(v);
+    } catch {
+      try {
+        return String(v);
+      } catch {
+        return Object.prototype.toString.call(v);
+      }
+    }
+  };
+  const logAs = (level) => (...parts) => host.log(parts.map(show).join(" "), new Error().stack, level);
+  // What code written for anywhere else reaches for first. The same log as `log`.
+  const console = Object.freeze({ log: logAs("log"), info: logAs("log"), warn: logAs("warn"), error: logAs("error") });
   // A derived value: `f` re-runs when what it reads changes, and code that
   // reads the memo re-runs only when the result differs (Solid's createMemo).
   const memo = (f) => {
@@ -46,7 +65,7 @@
   };
 
   // `__jsx` is what transpiled JSX calls; `h` is the same, for hand-written trees.
-  const globals = { signal, persist, memo, log, h, Fragment, __jsx: h, __jsxFragment: Fragment };
+  const globals = { signal, persist, memo, log, console, h, Fragment, __jsx: h, __jsxFragment: Fragment };
   for (const c of dec(host.components)) globals[c.name] = c.name;
   for (const [k, v] of Object.entries(globals)) {
     Object.defineProperty(globalThis, k, { value: v, writable: false, configurable: false, enumerable: false });

@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value};
 
 pub use reactive::{
-    Core, FnId, FnKind, Grants, HostError, LogLine, PersistStore, ResourceRef, SigId,
+    Core, FnId, FnKind, Grants, HostError, LogLevel, LogLine, PersistStore, ResourceRef, SigId,
 };
 pub use tessela_view as view;
 pub use tessela_view::{Action, Handler, Node, Vocabulary};

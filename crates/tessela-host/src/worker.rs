@@ -16,7 +16,8 @@ use std::time::{Duration, Instant, SystemTime};
 use crossbeam_channel::{Receiver, Sender, select, tick, unbounded};
 use tessela_core::view::{Reconciler, Vocabulary};
 use tessela_core::{
-    EngineFactory, Inbound, Instance, InstanceSpec, InvokeTrace, Module, Node, PersistStore, Sink,
+    EngineFactory, Inbound, Instance, InstanceSpec, InvokeTrace, LogLevel, Module, Node,
+    PersistStore, Sink,
 };
 
 use crate::probe::{GraphStats, Probe};
@@ -229,9 +230,14 @@ impl Worker {
 
     fn logs(probe: &Option<Arc<dyn Probe>>, slot: usize, inst: &mut Instance) {
         for line in inst.take_log_lines() {
-            log::info!(target: "tessela::guest", "[{}] {}", inst.name, line.text);
+            let level = match line.level {
+                LogLevel::Log => log::Level::Info,
+                LogLevel::Warn => log::Level::Warn,
+                LogLevel::Error => log::Level::Error,
+            };
+            log::log!(target: "tessela::guest", level, "[{}] {}", inst.name, line.text);
             if let Some(p) = probe {
-                p.log_at(slot, &line.text, line.at.as_deref());
+                p.log_at(slot, &line.text, line.at.as_deref(), line.level);
             }
         }
     }

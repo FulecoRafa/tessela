@@ -716,6 +716,55 @@ fn hidden_surfaces_and_closed_popups_skip_their_content() {
 }
 
 #[test]
+fn console_reaches_the_log_at_its_level_and_where_it_was_called() {
+    use tessela::core::LogLevel::{Error, Log, Warn};
+
+    let src = r#"
+console.log("hi", 1, { a: [true] });
+console.info("info");
+console.warn("careful");
+console.error("bad");
+export default <Text text="a" />;
+"#;
+    let mut h = h("w.tsx", src, &[], vec![]);
+    assert_eq!(h.inst.render().str("text"), Some("a"));
+    let lines = h.inst.take_log_lines();
+    let seen: Vec<_> = lines.iter().map(|l| (l.text.as_str(), l.level)).collect();
+    assert_eq!(
+        seen,
+        [
+            ("hi 1 {\"a\":[true]}", Log),
+            ("info", Log),
+            ("careful", Warn),
+            ("bad", Error),
+        ]
+    );
+    assert_eq!(lines[3].at.as_deref(), Some("w.tsx:5"));
+}
+
+#[test]
+fn nothing_given_to_console_breaks_the_guest() {
+    let src = r#"
+const cycle: any = {};
+cycle.self = cycle;
+const hostile = { toJSON() { throw 1; }, toString() { throw 2; } };
+console.log(cycle);
+console.log(Object.create(null));
+console.log(hostile);
+console.log(undefined, null, 1n, Symbol("s"), () => 1);
+console.error(new Error("boom"));
+console.log();
+export default <Text text="survived" />;
+"#;
+    let mut h = h("w.tsx", src, &[], vec![]);
+    assert_eq!(h.inst.render().str("text"), Some("survived"));
+    let lines = h.inst.take_logs();
+    assert_eq!(lines.len(), 6, "{lines:?}");
+    assert_eq!(lines[3].split(' ').take(2).collect::<Vec<_>>(), ["undefined", "null"]);
+    assert!(lines[4].starts_with("Error: boom"), "{}", lines[4]);
+}
+
+#[test]
 fn logs_know_where_they_were_called() {
     for (file, src, line) in [
         (

@@ -118,12 +118,22 @@ pub struct Core {
     persist: Option<PersistStore>,
 }
 
+/// How much a guest's log line asks to be seen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LogLevel {
+    #[default]
+    Log,
+    Warn,
+    Error,
+}
+
 /// One `log(...)` from the guest.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LogLine {
     pub text: String,
     /// `file:line` of the call, when the engine knows it.
     pub at: Option<String>,
+    pub level: LogLevel,
 }
 
 impl Core {
@@ -374,7 +384,12 @@ impl Core {
     /// A log line with where the guest called `log` (`file:line`), when the
     /// engine knows.
     pub fn log_at(&mut self, message: String, at: Option<String>) {
-        self.logs.push(LogLine { text: message, at });
+        self.log_as(LogLevel::Log, message, at);
+    }
+
+    /// The same, from `console.warn` and its like.
+    pub fn log_as(&mut self, level: LogLevel, message: String, at: Option<String>) {
+        self.logs.push(LogLine { text: message, at, level });
     }
 
     pub fn current_owner(&self) -> Option<FnId> {

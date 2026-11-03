@@ -19,7 +19,7 @@ use rquickjs::module::Declared;
 use rquickjs::{Context, Ctx, Function, Module, Persistent, Runtime, Type, Value as JsValue};
 use serde_json::{Map, Value};
 use tessela_core::{
-    Engine, EngineFactory, FnId, GuestError, HostCtx, IMPORT_EXTENSIONS, Lang, Sources, fn_kind,
+    Engine, EngineFactory, FnId, GuestError, HostCtx, IMPORT_EXTENSIONS, Lang, LogLevel, Sources, fn_kind,
     marker, prop_key, resolve_import,
 };
 
@@ -458,9 +458,16 @@ fn install_host<'js>(
         "log",
         Function::new(
             ctx.clone(),
-            move |msg: String, stack: rquickjs::function::Opt<String>| {
+            move |msg: String,
+                  stack: rquickjs::function::Opt<String>,
+                  level: rquickjs::function::Opt<String>| {
                 let at = stack.0.and_then(|s| caller(&s, &lines.borrow()));
-                h.core.borrow_mut().log_at(msg, at);
+                let level = match level.0.as_deref() {
+                    Some("warn") => LogLevel::Warn,
+                    Some("error") => LogLevel::Error,
+                    _ => LogLevel::Log,
+                };
+                h.core.borrow_mut().log_as(level, msg, at);
             },
         )?,
     )?;
