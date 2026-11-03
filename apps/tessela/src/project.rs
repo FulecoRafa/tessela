@@ -752,7 +752,9 @@ impl Project {
     /// A stderr for a child about to run this app: nobody is looking, so a crash
     /// has to land somewhere. Empty, because only the last run is of interest,
     /// unless a run is still writing there: the new one will only hand over to
-    /// it. The run itself keeps it from growing (`keep_stderr_log_short`).
+    /// it. A widget's host has no lock to ask, and may be the one writing, so its
+    /// log is not emptied at all. The run itself keeps it from growing
+    /// (`keep_stderr_log_short`).
     pub fn fresh_stderr(&self) -> Stdio {
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
         let path = self.stderr_log();
@@ -763,7 +765,7 @@ impl Project {
             // Appending, so that whoever cuts it does not leave the others writing
             // past the end, with a hole behind them.
             .and_then(|()| std::fs::File::options().create(true).append(true).mode(0o600).open(&path))
-            .and_then(|file| if self.running() { Ok(file) } else { file.set_len(0).map(|()| file) });
+            .and_then(|file| if self.instance.is_some() || self.running() { Ok(file) } else { file.set_len(0).map(|()| file) });
         file.map_or_else(
             |e| {
                 log::warn!("{}: {e}", path.display());
