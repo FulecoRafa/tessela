@@ -127,6 +127,13 @@ impl TextEdit {
 
     /// Selects what a double click at `at` means: the word, the run of spaces
     /// or the one separator there.
+    /// What Copy and Cut may take: the selection, unless the field holds a
+    /// secret, which never leaves for the clipboard.
+    pub fn copyable(&self, secret: bool) -> Option<&str> {
+        let text = self.selected_text();
+        (!secret && !text.is_empty()).then_some(text)
+    }
+
     pub fn select_word_at(&mut self, at: usize) {
         let g = self.graphemes();
         let at = at.min(self.text.len());
@@ -144,7 +151,10 @@ impl TextEdit {
         } else {
             (
                 g[..i].iter().rposition(|g| !same(g)).map_or(0, |j| j + 1),
-                g[i..].iter().position(|g| !same(g)).map_or(g.len(), |j| i + j),
+                g[i..]
+                    .iter()
+                    .position(|g| !same(g))
+                    .map_or(g.len(), |j| i + j),
             )
         };
         let (start, end) = (g[first].0, g.get(last).map_or(self.text.len(), |g| g.0));
@@ -258,7 +268,9 @@ impl TextEdit {
     }
 
     pub fn utf16_of_byte(&self, byte: usize) -> usize {
-        self.text[..byte.min(self.text.len())].encode_utf16().count()
+        self.text[..byte.min(self.text.len())]
+            .encode_utf16()
+            .count()
     }
 
     pub fn len_utf16(&self) -> usize {
@@ -511,7 +523,10 @@ pub struct Mods {
 /// What a key means to a focused field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
-    Move { motion: Motion, extend: bool },
+    Move {
+        motion: Motion,
+        extend: bool,
+    },
     Delete(Motion),
     SelectAll,
     /// The host's clipboard, never the guest's: the renderer does these. If
@@ -546,8 +561,14 @@ pub fn command(key: &str, m: Mods) -> Command {
     match key {
         "left" => horizontal(Motion::Left, Motion::WordLeft, Motion::Home),
         "right" => horizontal(Motion::Right, Motion::WordRight, Motion::End),
-        "home" => Command::Move { motion: Motion::Home, extend },
-        "end" => Command::Move { motion: Motion::End, extend },
+        "home" => Command::Move {
+            motion: Motion::Home,
+            extend,
+        },
+        "end" => Command::Move {
+            motion: Motion::End,
+            extend,
+        },
         "backspace" if m.platform => Command::Delete(Motion::Home),
         "backspace" if chord => Command::Delete(Motion::WordLeft),
         "backspace" => Command::Delete(Motion::Left),
@@ -585,6 +606,24 @@ pub fn scroll_to_show(caret: f32, scroll: f32, view: f32, content: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_secret_never_reaches_the_clipboard() {
+        let mut e = TextEdit::new("hunter2");
+        e.select_all();
+        assert_eq!(e.copyable(false), Some("hunter2"));
+        assert_eq!(e.copyable(true), None);
+        e.go(Motion::End, false);
+        assert_eq!(e.copyable(false), None, "nothing selected, nothing copied");
+    }
+
+    #[test]
+    fn a_guest_cannot_swap_the_text_under_a_selection() {
+        let mut f = Field::new("public");
+        f.edit.select_all();
+        f.reconcile("private", true);
+        assert_eq!(f.edit.copyable(false), None);
+    }
 
     // A flag, a family and a decomposed é: one grapheme each, many code points.
     const FLAG: &str = "🇧🇷";
@@ -1165,7 +1204,13 @@ mod tests {
 
     #[test]
     fn keys_that_type() {
-        for (key, m) in [("a", ""), ("a", "s"), ("space", ""), ("dead_acute", ""), ("aacute", "")] {
+        for (key, m) in [
+            ("a", ""),
+            ("a", "s"),
+            ("space", ""),
+            ("dead_acute", ""),
+            ("aacute", ""),
+        ] {
             assert_eq!(command(key, mods(m)), Command::Type, "{m}+{key}");
         }
     }
