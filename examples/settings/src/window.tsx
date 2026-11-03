@@ -82,6 +82,20 @@ function Settings(p: { tab: Tab }) {
 // Rows outlive the app, and whoever takes its name later inherits them.
 const NotInstalled = () => <Label text="app não instalado" size={11} color="$yellow" />;
 
+// Taking a decision back means knowing which one: title and scope are never cut,
+// however long, and what acts on them goes below when there is no room beside.
+function Decision(p: { title: string; scope?: string; children: Child }) {
+  return (
+    <Box direction="column" padding={[8, 12]} gap={2} radius={12} hoverBg="$hover">
+      <Box wrap justify="between" gap={8} align="center">
+        <Label text={p.title} size={13} color="$textBright" wrap />
+        <Box gap={12} align="center">{p.children}</Box>
+      </Box>
+      {p.scope ? <Label text={p.scope} size={11} color="$textMuted" wrap /> : null}
+    </Box>
+  );
+}
+
 function Permissions() {
   const all = permissions.grants();
   const gone = permissions.leftBehind();
@@ -89,31 +103,23 @@ function Permissions() {
     return (
       <Box direction="column" gap={4}>
         <Label text="Nenhuma decisão guardada" color="$textMuted" />
-        <Label text="Permitir sempre e Negar ficam aqui até você esquecer." size={11} color="$textFaint" />
+        <Label text="Permitir sempre e Negar ficam aqui até você esquecer." size={11} color="$textFaint" wrap />
       </Box>
     );
   }
   return (
     <Box direction="column" gap={4}>
       {all.map((g) => (
-        <Box key={`${g.app}/${g.provider}/${g.permission}/${g.scope}`} height={46} padding={[0, 12]} gap={12} align="center" radius={12} hoverBg="$hover">
-          <Box direction="column" gap={1} grow>
-            <Label text={`${g.app} · ${permissions.titleOf(g)}`} size={13} color="$textBright" maxWidth={420} />
-            {g.scope ? <Label text={g.shown_scope ?? g.scope} size={11} color="$textFaint" maxWidth={420} /> : null}
-          </Box>
+        <Decision key={`${g.app}/${g.provider}/${g.permission}/${g.scope}`} title={`${g.app} · ${permissions.titleOf(g)}`} scope={g.scope ? g.shown_scope ?? g.scope : undefined}>
           {g.installed ? null : <NotInstalled />}
           <Label text={g.allow ? "permitido" : "negado"} size={11} color={g.allow ? "$green" : "$red"} />
           <ActionButton label="Esquecer" onClick={() => permissions.revoke(g)} />
-        </Box>
+        </Decision>
       ))}
       {gone.map((s) => (
-        <Box key={`${s.space}/${s.key}`} height={46} padding={[0, 12]} gap={12} align="center" radius={12} hoverBg="$hover">
-          <Box direction="column" gap={1} grow>
-            <Label text={`${s.space} · configuração · ${s.key}`} size={13} color="$textBright" />
-            <Label text={s.value} size={11} color="$textFaint" maxWidth={420} />
-          </Box>
+        <Decision key={`${s.space}/${s.key}`} title={`${s.space} · configuração · ${s.key}`} scope={s.value}>
           <NotInstalled />
-        </Box>
+        </Decision>
       ))}
     </Box>
   );
