@@ -44,7 +44,7 @@ use rusqlite::{Connection, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::project::{Project, Trust};
+use crate::project::{hidden, Project, Trust};
 use crate::settings::{self, Store, Tab};
 
 const MAX_REQUEST: u64 = 64 << 10;
@@ -118,6 +118,21 @@ fn well_formed(scope: &str) -> bool {
 
 fn fits(a: &Ask) -> bool {
     a.scope.len() <= MAX_SCOPE && [&a.app, &a.provider, &a.method, &a.permission, &a.title, &a.wayland, &a.x11].iter().all(|f| f.len() <= MAX_FIELD)
+}
+
+/// A scope or a method is whatever the guest passed. The user decides on what
+/// they read, so what does not draw is written out rather than dropped: the
+/// grant stays on the real name, and that name looks as odd as it is.
+fn shown(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if hidden(c) {
+            out.push_str(&format!("\\u{{{:x}}}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// The same, shortened to where it can be written down.
@@ -242,8 +257,14 @@ impl Db {
     fn grants(&self) -> rusqlite::Result<Vec<Value>> {
         let mut q = self.0.prepare_cached("SELECT app, provider, permission, scope, allow, at FROM grants ORDER BY app, provider, permission, scope")?;
         let rows = q.query_map([], |r| {
-            Ok(json!({ "app": r.get::<_, String>(0)?, "provider": r.get::<_, String>(1)?, "permission": r.get::<_, String>(2)?,
-                       "scope": r.get::<_, String>(3)?, "allow": r.get::<_, bool>(4)?, "at": r.get::<_, i64>(5)? }))
+            let scope = r.get::<_, String>(3)?;
+            let mut grant = json!({ "app": r.get::<_, String>(0)?, "provider": r.get::<_, String>(1)?, "permission": r.get::<_, String>(2)?,
+                                    "scope": scope, "allow": r.get::<_, bool>(4)?, "at": r.get::<_, i64>(5)? });
+            // Forgetting it needs its real name, and most have only the one.
+            if scope.chars().any(hidden) {
+                grant["shown_scope"] = shown(&scope).into();
+            }
+            Ok(grant)
         })?;
         rows.collect()
     }
@@ -256,8 +277,8 @@ impl Db {
         )?;
         let rows = q.query_map(params![app, TRACE_SHOWN], |r| {
             Ok(json!({ "at": r.get::<_, i64>(0)?, "app": r.get::<_, String>(1)?, "provider": r.get::<_, String>(2)?,
-                       "method": r.get::<_, String>(3)?, "permission": r.get::<_, String>(4)?,
-                       "scope": r.get::<_, String>(5)?, "decision": r.get::<_, String>(6)?,
+                       "method": shown(&r.get::<_, String>(3)?), "permission": r.get::<_, String>(4)?,
+                       "scope": shown(&r.get::<_, String>(5)?), "decision": r.get::<_, String>(6)?,
                        "waited": r.get::<_, i64>(7)?, "id": r.get::<_, i64>(8)? }))
         })?;
         rows.collect()
@@ -408,7 +429,7 @@ impl Inner {
             .pending
             .iter()
             .map(|p| json!({ "id": p.id, "app": p.ask.app, "provider": p.ask.provider, "permission": p.ask.permission,
-                             "title": p.ask.title, "scope": p.ask.scope }))
+                             "title": p.ask.title, "scope": shown(&p.ask.scope) }))
             .collect();
         let mut state = json!({ "pending": pending, "grants": [], "trace": [], "settings": [] });
         match self.db().and_then(|db| Ok((db.grants()?, db.recent(None)?))) {
@@ -1257,6 +1278,27 @@ mod tests {
         assert_eq!(d.lookup("app", "files", "files.read", "/x").unwrap(), Some(true), "nor can it undo one");
         assert_eq!(d.revoke("app", "mine", "files.read", Some("/x")).unwrap(), 1);
         assert_eq!(d.lookup("app", "files", "files.read", "/x").unwrap(), Some(true));
+    }
+
+    #[test]
+    fn what_a_guest_passed_cannot_hide_from_who_reads_it() {
+        let scope = "/tmp/\u{202e}gnp.exe\u{202c}\u{200b}\n   Documentos";
+        assert_eq!(shown(scope), "/tmp/\\u{202e}gnp.exe\\u{202c}\\u{200b}\\u{a}   Documentos");
+        assert_eq!(shown("/home/me/Música e fotos 🎵"), "/home/me/Música e fotos 🎵");
+
+        let b = Broker::new(dir("hidden")).unwrap();
+        let ask = Ask { app: "files".into(), provider: "files".into(), method: "m\u{2028}".into(), permission: "files.read".into(), scope: scope.into(), ..Ask::default() };
+        let mut i = b.inner.lock().unwrap();
+        let (tx, _rx) = bounded(1);
+        i.pending.push(Pending { id: 1, ask: ask.clone(), waiters: vec![Waiter { ask: ask.clone(), asked: now(), reply: tx }] });
+        i.db().unwrap().save("files", "files", "files.read", scope, true).unwrap();
+        i.trace(&ask, "denied");
+        let state = i.state(&[]);
+        let line = serde_json::to_string(&json!({ "p": state["pending"], "t": state["trace"] })).unwrap();
+        assert!(!line.contains('\u{202e}') && !line.contains('\u{2028}'), "{line}");
+        // Forgetting a grant needs its real name.
+        assert_eq!(state["grants"][0]["scope"], scope);
+        assert_eq!(state["grants"][0]["shown_scope"], shown(scope));
     }
 
     #[test]

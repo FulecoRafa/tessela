@@ -1,7 +1,7 @@
 // The broker, as Settings sees it.
 
 export interface Request { id: number; app: string; provider: string; permission: string; title: string; scope: string }
-export interface Grant { app: string; provider: string; permission: string; scope: string; allow: boolean; at: number }
+export interface Grant { app: string; provider: string; permission: string; scope: string; shown_scope?: string; allow: boolean; at: number }
 export interface TraceEntry { id: number; at: number; app: string; provider: string; method: string; permission: string; scope: string; decision: string; waited: number }
 
 const broker = provider("permissions");

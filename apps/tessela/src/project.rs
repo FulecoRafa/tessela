@@ -236,8 +236,16 @@ fn valid_permission(s: &str) -> bool {
 /// Invisible or reordering characters would show the user something other
 /// than what the manifest says.
 fn valid_title(s: &str) -> bool {
-    let hidden = |c: char| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}');
     !s.trim().is_empty() && s.chars().count() <= MAX_TITLE_CHARS && !s.chars().any(hidden)
+}
+
+/// What draws nothing, moves what comes after it, or breaks the line.
+pub(crate) fn hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}')
 }
 
 impl ProviderConfig {
