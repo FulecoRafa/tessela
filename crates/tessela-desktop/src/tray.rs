@@ -106,6 +106,10 @@ fn pixmaps(v: &Value<'_>) -> Vec<(u32, u32, Vec<u8>)> {
 /// Write the best pixmap (the largest up to 64 px, else the smallest) as a
 /// PNG in the image cache; returns an image source.
 fn pixmap_source(maps: &[(u32, u32, Vec<u8>)]) -> Option<String> {
+    pixmap_source_in(&cache_dir(), maps)
+}
+
+fn pixmap_source_in(dir: &std::path::Path, maps: &[(u32, u32, Vec<u8>)]) -> Option<String> {
     let (w, h, argb) = maps
         .iter()
         .filter(|(w, _, _)| *w <= 64)
@@ -113,10 +117,9 @@ fn pixmap_source(maps: &[(u32, u32, Vec<u8>)]) -> Option<String> {
         .or_else(|| maps.iter().min_by_key(|(w, _, _)| *w))?;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     argb.hash(&mut hasher);
-    let dir = cache_dir();
     let path = dir.join(format!("tray-{:016x}.png", hasher.finish()));
     if !path.exists() {
-        std::fs::create_dir_all(&dir).ok()?;
+        std::fs::create_dir_all(dir).ok()?;
         let rgba: Vec<u8> = argb
             .chunks_exact(4)
             .flat_map(|p| [p[1], p[2], p[3], p[0]])
@@ -821,11 +824,14 @@ mod tests {
     #[test]
     fn pixmaps_become_pngs() {
         let maps = vec![(2u32, 2u32, vec![255u8, 255, 0, 0].repeat(4))];
-        let src = pixmap_source(&maps).unwrap();
+        let dir = std::env::temp_dir().join(format!("tessela-tray-{}", std::process::id()));
+        let src = pixmap_source_in(&dir, &maps).unwrap();
         let path = src.strip_prefix("file:").unwrap();
+        assert!(path.starts_with(dir.to_str().unwrap()));
         let decoder =
             png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).unwrap()));
         let reader = decoder.read_info().unwrap();
         assert_eq!(reader.info().width, 2);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
