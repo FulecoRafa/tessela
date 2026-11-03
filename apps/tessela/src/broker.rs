@@ -91,6 +91,16 @@ fn tessela_runtime() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("tessela")
 }
 
+/// Its own folder, and not what that sits in: the session's runtime folder being
+/// gone means the session ended, and it is not for a broker to bring it back.
+fn make_runtime() -> std::io::Result<PathBuf> {
+    let dir = tessela_runtime();
+    match std::fs::create_dir(&dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(e),
+        _ => Ok(dir),
+    }
+}
+
 pub fn socket() -> PathBuf {
     tessela_runtime().join("broker.sock")
 }
@@ -1052,8 +1062,7 @@ fn max_connections() -> usize {
 
 /// `tessela broker`. Exits quietly if another one holds the lock.
 pub fn run() -> anyhow::Result<()> {
-    let dir = tessela_runtime();
-    std::fs::create_dir_all(&dir)?;
+    let dir = make_runtime().with_context(|| tessela_runtime().display().to_string())?;
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
@@ -1133,8 +1142,7 @@ fn end_when_gone(path: PathBuf) {
 
 /// Its own: holding the stderr of whoever asked would keep their pipe open for as long as it lives.
 fn log_file() -> Stdio {
-    let dir = tessela_runtime();
-    let file = std::fs::create_dir_all(&dir).and_then(|_| std::fs::File::options().create(true).append(true).open(dir.join("broker.log")));
+    let file = make_runtime().and_then(|dir| std::fs::File::options().create(true).append(true).open(dir.join("broker.log")));
     file.map_or_else(|_| Stdio::null(), Stdio::from)
 }
 

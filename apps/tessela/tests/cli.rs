@@ -225,6 +225,19 @@ fn a_broker_nobody_can_reach_any_more_ends() {
     w.waits_for_broker_to_end();
 }
 
+/// Asked for just as the session ended: its folder is not the broker's to bring
+/// back, and one living in it would have a socket, so nothing would ever end it.
+#[test]
+fn a_broker_does_not_bring_back_a_session_that_ended() {
+    let mut w = World::new();
+    let gone = w.dir.join("gone");
+    let broker = w.tessela().env("XDG_RUNTIME_DIR", &gone).arg("broker").stderr(Stdio::null()).spawn().unwrap();
+    w.children.push(broker);
+    w.waits_for_broker_to_end();
+    assert!(!w.children[0].wait().unwrap().success());
+    assert!(!gone.exists());
+}
+
 /// The folder can come back before the broker looks, with another broker in it.
 #[test]
 fn a_broker_whose_path_is_someone_elses_ends() {
