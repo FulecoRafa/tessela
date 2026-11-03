@@ -95,9 +95,10 @@ pub struct Project {
     pub instance: Option<String>,
 }
 
-/// How much the system trusts a project (docs/adr/0024). The runner only
-/// refuses what `Confined` may not declare; the OS confinement itself does
-/// not exist yet.
+/// How much the system trusts a project (docs/adr/0024). The runner refuses
+/// what `Confined` may not declare, and the broker asks the user about the
+/// calls of a `Confined` app, and only of those. Nothing else holds it back:
+/// the OS confinement itself does not exist yet.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Trust {
