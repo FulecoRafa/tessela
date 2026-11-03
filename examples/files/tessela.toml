@@ -8,7 +8,7 @@ trust = "confined"
 
 [surfaces.window]
 entry = "src/window.tsx"
-capabilities = ["provider:files", "provider:settings"]
+capabilities = ["provider:files", "provider:settings", "state"]
 
 # What it offers to the rest of the desktop; read without running the app.
 [[intents]]

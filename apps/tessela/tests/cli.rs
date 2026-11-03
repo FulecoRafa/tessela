@@ -485,6 +485,47 @@ fn a_name_that_would_not_draw_is_written_out_in_the_files_window() {
     assert!(!tree.contains('\u{202e}'), "{tree}");
 }
 
+/// The folder it was in comes back with it, and one that is gone does not keep it from opening.
+#[test]
+fn the_files_window_opens_on_the_last_folder() {
+    let mut w = World::new();
+    w.broker();
+    let home = w.dir.join("home");
+    std::fs::create_dir_all(home.join("deep")).unwrap();
+    std::fs::write(home.join("at-home"), "").unwrap();
+    std::fs::write(home.join("deep/in-deep"), "").unwrap();
+    // The grant is on the real path, and on a Mac /tmp is a link.
+    let home = home.canonicalize().unwrap();
+    w.grant_to("files", home.to_str().unwrap());
+    let app = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/files");
+    let run = |w: &World| {
+        w.tessela().env("HOME", &home).args(["run", app, "--headless", "--devtools"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap()
+    };
+    let shows = |w: &World, what: &str| out(&w.run(&["devtools", "--project", "files", "tree", "window", "--compact"])).contains(what);
+    let stop = |mut child: Child| {
+        // SAFETY: plain call, on a pid this test started and has not waited for.
+        unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+        child.wait().unwrap();
+    };
+
+    let first = run(&w);
+    wait_for("the home folder", || shows(&w, "at-home"));
+    let mut conn = UnixStream::connect(w.dir.join("tessela/files/intents.sock")).unwrap();
+    let request = format!(r#"{{"name":"open-folder","params":{{"path":"{}"}}}}"#, home.join("deep").display());
+    writeln!(conn, "{request}").unwrap();
+    wait_for("the folder asked for", || shows(&w, "in-deep"));
+    stop(first);
+
+    let second = run(&w);
+    wait_for("the last folder, with nobody asking", || shows(&w, "in-deep"));
+    stop(second);
+
+    std::fs::remove_dir_all(home.join("deep")).unwrap();
+    let third = run(&w);
+    w.children.push(third);
+    wait_for("the home folder, the last one being gone", || shows(&w, "at-home"));
+}
+
 /// Asked to stop while it still waits for a provider's socket: what it started stops too.
 #[test]
 fn a_signal_while_starting_stops_what_was_started() {

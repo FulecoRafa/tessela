@@ -9,7 +9,9 @@ import { shown } from "@tessela/kit/lib/format";
 import * as files from "./data/files";
 import type { Entry, Listing } from "./data/files";
 
-const current = persist("current", "~");
+// Only a folder that opened: what failed should not be the first thing seen next time.
+const last = shared("folder", "~", { store: true });
+const current = signal(last.peek());
 const selected = signal("");
 const listing = signal<Listing>({ state: "loading" });
 
@@ -21,10 +23,20 @@ function go(path: string) {
     // A newer folder may have been asked for meanwhile.
     if (current() !== path) return;
     // The provider answers with the real path (`~` expanded).
-    if (l.state === "ready") current.set(l.path);
+    if (l.state === "ready") {
+      current.set(l.path);
+      last.set(l.path);
+    }
+    // Gone since it was remembered: that is no reason to open on an error.
+    if (l.state === "failed" && GONE.includes(l.failure.cause) && path === last.peek() && path !== "~") {
+      last.set("~");
+      return go("~");
+    }
     listing.set(l);
   });
 }
+
+const GONE = ["missing", "not-a-folder"];
 
 const failed = (failure: Failure) => listing.set({ state: "failed", failure });
 
