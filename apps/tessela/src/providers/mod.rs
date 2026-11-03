@@ -3,15 +3,17 @@
 //! process of its own, this same binary with `tessela provider <name>`.
 
 mod files;
+mod permissions;
 mod registry;
 
 pub fn official(name: &str) -> bool {
-    matches!(name, "files" | "registry")
+    matches!(name, "files" | "permissions" | "registry")
 }
 
 pub fn run(name: &str) -> anyhow::Result<()> {
     match name {
         "files" => files::run(),
+        "permissions" => permissions::run(),
         "registry" => registry::run_service(),
         other => anyhow::bail!("no official provider named '{other}'"),
     }

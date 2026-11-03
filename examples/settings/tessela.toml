@@ -1,0 +1,22 @@
+# settings: the system surface of ADR 0024. It draws the permission requests
+# the broker holds, and is where a decision can be taken back. A guest cannot
+# imitate it: only what reaches the broker through here counts.
+#
+# It lives in examples/ for now, and needs $TESSELA_SYSTEM_APPS to point here:
+# a manifest cannot make itself part of the system.
+
+name = "settings"
+id = "io.github.fuleco.Settings"
+trust = "system"
+
+[surfaces.prompt]
+entry = "src/prompt.tsx"
+capabilities = ["provider:permissions"]
+
+[surfaces.window]
+entry = "src/window.tsx"
+capabilities = ["provider:permissions", "provider:registry"]
+
+[[intents]]
+name = "open"
+title = "Abrir configurações"

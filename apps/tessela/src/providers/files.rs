@@ -1,15 +1,20 @@
 //! `files`: the folders of the user, their contents, opening a file.
 //!
-//! What a listing may reach is not decided here yet: a guest is limited by
-//! its `provider:files` capability, and an operating system refusal comes
-//! back as `denied`. Per-folder permissions belong to the broker (docs/adr/0024).
+//! Every path goes through `files.read`, decided by the broker for the folder
+//! it really resolves to (docs/adr/0024). `pick` is the way that asks nothing:
+//! the user chose in the system's own dialog, and the app gets only that.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use tessela_service::{Service, Timer, unblock};
+use serde_json::Value;
+use tessela_service::{Error, Service, Timer, unblock};
 
+use crate::broker;
+
+const READ: &str = "files.read";
+const READ_TITLE: &str = "Ler seus arquivos";
 const MAX_RECENT: usize = 20;
 const RECENT_POLL: Duration = Duration::from_secs(2);
 
@@ -123,6 +128,33 @@ fn open(path: &Path) -> std::io::Result<()> {
         .map(drop)
 }
 
+/// What a permission is asked about: where the path really goes, so a link
+/// cannot lead out of a granted folder. A path that does not resolve asks as
+/// it is, so that a missing file answers no more than a forbidden one.
+fn scope(path: &Path) -> String {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf()).to_string_lossy().into_owned()
+}
+
+fn may_read(method: &str, path: &Path) -> bool {
+    broker::allowed("files", method, READ, READ_TITLE, &scope(path))
+}
+
+/// The system's folder chooser, on the desktop of the user.
+fn choose_folder() -> std::io::Result<Option<String>> {
+    let mut c = if cfg!(target_os = "macos") {
+        let mut c = std::process::Command::new("osascript");
+        c.args(["-e", "POSIX path of (choose folder)"]);
+        c
+    } else {
+        let mut c = std::process::Command::new("zenity");
+        c.args(["--file-selection", "--directory"]);
+        c
+    };
+    let out = c.stdin(std::process::Stdio::null()).output()?;
+    let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    Ok((out.status.success() && !chosen.is_empty()).then_some(chosen))
+}
+
 /// `~/.local/state/tessela/<app>/files-recent.json`: per app, and read back
 /// from disk because a widget of the app runs this provider in its own process.
 fn recent_file() -> PathBuf {
@@ -162,7 +194,11 @@ pub fn run() -> anyhow::Result<()> {
     svc.method("list", move |a: PathArg| {
         let (seen, opened) = (seen.clone(), opened.clone());
         async move {
-            let l = unblock(move || list(&expand(&a.path))).await;
+            let l = unblock(move || {
+                let path = expand(&a.path);
+                if may_read("list", &path) { list(&path) } else { Listing::Denied }
+            })
+            .await;
             if let Listing::Ready { path, .. } = &l {
                 match remember(&opened, path) {
                     Ok(all) => {
@@ -174,9 +210,24 @@ pub fn run() -> anyhow::Result<()> {
             Ok(l)
         }
     });
-    svc.method_sync("open", |a: PathArg| {
-        open(&expand(&a.path))?;
-        Ok(())
+    svc.method("open", |a: PathArg| async move {
+        unblock(move || {
+            let path = expand(&a.path);
+            if !may_read("open", &path) {
+                return Err(Error::msg("denied"));
+            }
+            open(&path).map_err(|e| Error::msg(e.to_string()))
+        })
+        .await
+    });
+    svc.method("pick", |_: Value| async move {
+        unblock(|| {
+            let chosen = choose_folder().map_err(|e| Error::msg(e.to_string()))?;
+            let Some(chosen) = chosen else { return Ok(Value::Null) };
+            broker::grant("files", READ, &scope(Path::new(&chosen))).map_err(Error::msg)?;
+            Ok(Value::String(chosen))
+        })
+        .await
     });
     svc.run(async move {
         loop {

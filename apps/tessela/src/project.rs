@@ -261,6 +261,18 @@ impl Project {
                 "id '{id}' must look like org.example.App"
             );
         }
+        let asks = |what: &str| p.surfaces.values().any(|s| s.capabilities.iter().any(|c| c == what));
+        anyhow::ensure!(
+            !asks("provider:permissions") || p.trust == Trust::System,
+            "only a system app can use provider:permissions: it is how decisions get made"
+        );
+        if p.trust == Trust::System {
+            let real = dir.canonicalize()?;
+            anyhow::ensure!(
+                Self::system_dirs().iter().any(|d| real.starts_with(d)),
+                "trust = \"system\" is for what comes with tessela (share/tessela/apps or $TESSELA_SYSTEM_APPS)"
+            );
+        }
         if p.trust == Trust::Confined {
             anyhow::ensure!(
                 p.plugins.is_empty(),
@@ -349,6 +361,17 @@ impl Project {
         }
         self.plugins.extend(added);
         Ok(())
+    }
+
+    /// Where a system app may live: not a claim a manifest can make for itself.
+    fn system_dirs() -> Vec<PathBuf> {
+        let bundled = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.parent()?.join("share/tessela/apps")));
+        std::env::var_os("TESSELA_SYSTEM_APPS")
+            .iter()
+            .flat_map(std::env::split_paths)
+            .chain(bundled)
+            .filter_map(|d| d.canonicalize().ok())
+            .collect()
     }
 
     /// Replaces the surfaces with this one widget, for `--widget`.
