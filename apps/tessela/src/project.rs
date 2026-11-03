@@ -373,6 +373,29 @@ impl Project {
         Ok(())
     }
 
+    /// A name belongs to the root it is installed from (docs/adr/0024). The
+    /// broker, the settings and the sockets know an app by its name, so another
+    /// root under that name would inherit its trust, grants and values. A name
+    /// no one installed is free: the broker treats it as confined.
+    pub fn check_identity(&self) -> anyhow::Result<()> {
+        self.check_identity_among(&Self::installed())
+    }
+
+    fn check_identity_among(&self, installed: &[Project]) -> anyhow::Result<()> {
+        // Ignoring case: on some systems both would share one folder.
+        let owner = installed.iter().find(|p| p.name.eq_ignore_ascii_case(&self.name));
+        if let Some(owner) = owner {
+            anyhow::ensure!(
+                owner.root == self.root,
+                "'{}' is the app installed at {}, and this is {}: run it with --name, as a copy with an identity of its own",
+                self.name,
+                owner.root.display(),
+                self.root.display()
+            );
+        }
+        Ok(())
+    }
+
     /// Over what the surfaces ask and what the widgets ask, which become
     /// surfaces under `--widget`.
     fn check_capabilities(&self) -> anyhow::Result<()> {
@@ -721,6 +744,20 @@ mod tests {
         assert_eq!(found, [("a", "system"), ("b", "user")]);
         assert!(apps[1].root.ends_with("b"), "by path inside a directory");
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn a_name_belongs_to_the_root_installed_under_it() {
+        let installed = [project("name = \"app\"\n[surfaces]\n").unwrap()];
+        let at_the_same_root = Project::load(&installed[0].root).unwrap();
+        assert!(at_the_same_root.check_identity_among(&installed).is_ok());
+
+        let mut another = project("name = \"app\"\n[surfaces]\n").unwrap();
+        assert!(another.check_identity_among(&installed).is_err());
+        another.rename("APP").unwrap();
+        assert!(another.check_identity_among(&installed).is_err());
+        another.rename("copy").unwrap();
+        assert!(another.check_identity_among(&installed).is_ok());
     }
 
     #[test]

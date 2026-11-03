@@ -161,6 +161,7 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
     if let Some(name) = &args.name {
         project.rename(name)?;
     }
+    project.check_identity()?;
     if let Some(widget) = &args.widget {
         project.only_widget(widget)?;
     }
