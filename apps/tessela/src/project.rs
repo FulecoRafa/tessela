@@ -912,6 +912,21 @@ mod tests {
     }
 
     #[test]
+    fn a_confined_project_reaches_its_own_provider_by_name() {
+        let with = |cap: &str| {
+            project(&format!(
+                "name = \"p\"\ntrust = \"confined\"\n[surfaces.a]\nentry = \"a.tsx\"\ncapabilities = [\"{cap}\"]\n\
+                 [plugins.mine]\ncommand = [\"x\"]\n[provider]\nname = \"mine\"\n"
+            ))
+        };
+        assert!(with("provider:mine").is_ok());
+        assert!(with("service:mine").is_ok());
+        for cap in ["service:*", "provider:*", "service:other", "mine"] {
+            assert!(with(cap).is_err(), "{cap}");
+        }
+    }
+
+    #[test]
     fn a_confined_project_imports_from_itself() {
         let with = |trust: &str, dir: &str| {
             project(&format!("name = \"p\"\ntrust = \"{trust}\"\n[surfaces]\n[imports]\nkit = \"{dir}\"\n"))

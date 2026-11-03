@@ -752,13 +752,13 @@ mod tests {
         assert_eq!(d.lookup("app", "mine", "files.read", "/x").unwrap(), None);
         d.save("app", "mine", "files.read", "/x", false).unwrap();
         assert_eq!(d.lookup("app", "files", "files.read", "/x").unwrap(), Some(true), "nor can it undo one");
-        assert_eq!(d.revoke("app", "mine", "files.read", "/x").unwrap(), 1);
+        assert_eq!(d.revoke("app", "mine", "files.read", Some("/x")).unwrap(), 1);
         assert_eq!(d.lookup("app", "files", "files.read", "/x").unwrap(), Some(true));
     }
 
     #[test]
     fn grants_saved_before_providers_had_any_stay_with_files() {
-        let path = std::env::temp_dir().join(format!("tessela-perm-old-{}.db", std::process::id()));
+        let path = std::env::temp_dir().join(format!("tessela-perm-before-providers-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let old = Connection::open(&path).unwrap();
         old.execute_batch(
