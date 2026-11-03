@@ -1358,7 +1358,9 @@ mod tests {
             b.publish();
             assert!(reply(&open(&b, json!({ "op": "state" })))["grants"].is_array());
         }
-        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+        // Waiting on the stuck one every time would take 15 s. Under load the rest
+        // alone has taken 8.
+        assert!(started.elapsed() < Duration::from_secs(12), "{:?}", started.elapsed());
         until("the stuck one is dropped and the reader is not", || watchers() == 1);
         until("the reader goes on being told", || told.load(Ordering::Relaxed) >= 2);
     }
