@@ -58,12 +58,16 @@ impl Run {
     }
 
     fn with_window(window: &str, extra: &[&str]) -> Self {
+        Self::with(MANIFEST, window, extra)
+    }
+
+    fn with(manifest: &str, window: &str, extra: &[&str]) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("ti{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("app/src")).unwrap();
-        std::fs::write(dir.join("app/tessela.toml"), MANIFEST).unwrap();
+        std::fs::write(dir.join("app/tessela.toml"), manifest).unwrap();
         std::fs::write(dir.join("app/src/window.tsx"), window).unwrap();
         let child = tessela(&dir)
             .args(["run", "app", "--headless", "--devtools"])
@@ -239,4 +243,14 @@ fn an_app_that_is_well_and_handles_nothing_still_says_that() {
     let reply = run.send(r#"{"name":"open","params":{}}"#);
     assert!(asked.elapsed() >= Duration::from_secs(4), "{:?}", asked.elapsed());
     assert!(reply.contains("no surface handles the intent 'open'"), "{reply}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn in_a_sandbox_the_answer_is_the_same() {
+    let manifest = MANIFEST.replace("name = \"waits\"", "name = \"waits\"\ntrust = \"confined\"");
+    let run = Run::with(&manifest, THROWS, &[]);
+    run.wait_for_text("Error");
+    let reply = run.send(r#"{"name":"open","params":{}}"#);
+    assert!(reply.contains("'window' failed: quebrei ao iniciar"), "{reply}");
 }
