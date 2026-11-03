@@ -14,6 +14,9 @@
 //!
 //! Landlock does not stop `stat`, `chmod`, `chown`, `readlink` or a walk through a
 //! path, and acts only on what is opened after it: what was already open stays open.
+//! Nor does it stop UDP, or sockets of any other family. A seccomp filter takes what
+//! of that can be told by the call alone: see [`linux::filter`]. `stat` and the walk
+//! stay: nothing runs without them, so names and sizes can still be seen.
 
 // The rights and the rules are only used where there is a kernel to give them to.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -112,6 +115,11 @@ impl Statement {
             6,
             "abstract Unix sockets and signals to other processes",
             "abstract Unix sockets and signals (need ABI 6): it can reach those of the session and signal the user's processes",
+        );
+        by(
+            if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) { 0 } else { u32::MAX },
+            "sockets other than Unix ones, chmod, chown, extended attributes, the kernel's keyrings, typing into a terminal, io_uring",
+            "sockets other than Unix ones, chmod, chown, extended attributes, the kernel's keyrings, typing into a terminal and io_uring (no filter for this processor): UDP goes anywhere",
         );
         by(
             9,
@@ -300,6 +308,8 @@ mod linux {
 
     impl Ruleset {
         fn new(abi: u32) -> anyhow::Result<Self> {
+            // Here, since `restrict` may be running where nothing can be built.
+            filter();
             let attr = RulesetAttr { handled_access_fs: fs_rights(abi), handled_access_net: net_rights(abi), scoped: scopes(abi) };
             // SAFETY: a valid attribute of the size given.
             let fd = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, &raw const attr, size_of::<RulesetAttr>(), 0) };
@@ -443,11 +453,18 @@ mod linux {
             .unwrap_or_else(|| program.to_path_buf())
     }
 
-    /// Only system calls: this also runs between fork and exec.
+    /// Only system calls, once [`filter`] is built: this also runs between fork and exec.
     pub fn restrict(ruleset: RawFd) -> std::io::Result<()> {
-        // SAFETY: plain system calls, with no memory to get wrong.
+        let filter = filter();
+        let program = libc::sock_fprog { len: filter.len() as u16, filter: filter.as_ptr().cast_mut() };
+        // SAFETY: plain system calls, with a program that stays where it is.
         unsafe {
             if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                return Err(Error::last_os_error());
+            }
+            // chmod does nothing in here, so what it makes must be private to begin with.
+            libc::umask(0o077);
+            if !filter.is_empty() && libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &raw const program) != 0 {
                 return Err(Error::last_os_error());
             }
             if libc::syscall(libc::SYS_landlock_restrict_self, ruleset, 0) != 0 {
@@ -455,6 +472,125 @@ mod linux {
             }
         }
         Ok(())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    const ARCH: u32 = 0xC000_003E;
+    #[cfg(target_arch = "aarch64")]
+    const ARCH: u32 = 0xC000_00B7;
+
+    const NUMBER_AT: u32 = 0;
+    const ARCH_AT: u32 = 4;
+    const ARG0_AT: u32 = 16;
+    const ARG1_AT: u32 = 24;
+
+    fn load(at: u32) -> libc::sock_filter {
+        libc::sock_filter { code: 0x20, jt: 0, jf: 0, k: at }
+    }
+
+    /// Goes on past `then` instructions if it is, past `or_else` if it is not.
+    fn is(value: u32, then: u8, or_else: u8) -> libc::sock_filter {
+        libc::sock_filter { code: 0x15, jt: then, jf: or_else, k: value }
+    }
+
+    fn allow() -> libc::sock_filter {
+        libc::sock_filter { code: 0x06, jt: 0, jf: 0, k: libc::SECCOMP_RET_ALLOW }
+    }
+
+    fn fail(errno: i32) -> libc::sock_filter {
+        libc::sock_filter { code: 0x06, jt: 0, jf: 0, k: libc::SECCOMP_RET_ERRNO | errno as u32 }
+    }
+
+    /// What Landlock does not handle and a call shows by itself:
+    /// - a socket that is not a Unix one, since it handles TCP and only that: UDP
+    ///   would go anywhere, netlink shows the machine;
+    /// - changing what a file allows, anywhere, which it says openly it does not stop.
+    ///   `chmod` says it worked and does nothing: a program sets a mode on what it just
+    ///   made, and there the umask already made it private. What it says of `chown` and
+    ///   attributes is true, since nobody has a reason to use them here;
+    /// - the kernel's keyrings: of the user, whatever the files say;
+    /// - `TIOCSTI` and `TIOCLINUX`, which type into a terminal, and one it may have open;
+    /// - io_uring, which does in the kernel what this filter would see done in a call.
+    ///
+    /// Elsewhere there is no filter; [`Statement`] says so.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn filter() -> &'static [libc::sock_filter] {
+        static FILTER: std::sync::OnceLock<Vec<libc::sock_filter>> = std::sync::OnceLock::new();
+        FILTER.get_or_init(|| {
+            use libc::{EPERM, ENOSYS};
+            let mut calls: Vec<(libc::c_long, i32)> = vec![
+                (libc::SYS_fchmod, 0),
+                (libc::SYS_fchmodat, 0),
+                (FCHMODAT2, 0),
+                (libc::SYS_fchown, EPERM),
+                (libc::SYS_fchownat, EPERM),
+                (libc::SYS_setxattr, EPERM),
+                (libc::SYS_lsetxattr, EPERM),
+                (libc::SYS_fsetxattr, EPERM),
+                (SETXATTRAT, EPERM),
+                (libc::SYS_removexattr, EPERM),
+                (libc::SYS_lremovexattr, EPERM),
+                (libc::SYS_fremovexattr, EPERM),
+                (REMOVEXATTRAT, EPERM),
+                (libc::SYS_keyctl, EPERM),
+                (libc::SYS_add_key, EPERM),
+                (libc::SYS_request_key, EPERM),
+                (libc::SYS_io_uring_setup, ENOSYS),
+                (libc::SYS_io_uring_enter, ENOSYS),
+                (libc::SYS_io_uring_register, ENOSYS),
+            ];
+            // aarch64 was born without these.
+            #[cfg(target_arch = "x86_64")]
+            calls.extend([(libc::SYS_chmod, 0), (libc::SYS_chown, EPERM), (libc::SYS_lchown, EPERM)]);
+
+            // Another architecture's numbers mean other calls.
+            let mut f = vec![load(ARCH_AT), is(ARCH, 1, 0), fail(ENOSYS), load(NUMBER_AT)];
+            #[cfg(target_arch = "x86_64")]
+            f.extend([libc::sock_filter { code: 0x35, jt: 0, jf: 1, k: 0x4000_0000 }, fail(ENOSYS)]);
+            for (call, errno) in calls {
+                f.extend([is(call as u32, 0, 1), fail(errno)]);
+            }
+            f.extend([
+                is(libc::SYS_socket as u32, 1, 0),
+                is(libc::SYS_socketpair as u32, 0, 4),
+                load(ARG0_AT),
+                is(libc::AF_UNIX as u32, 0, 1),
+                allow(),
+                fail(libc::EACCES),
+                is(libc::SYS_ioctl as u32, 0, 5),
+                load(ARG1_AT),
+                is(libc::TIOCSTI as u32, 2, 0),
+                is(libc::TIOCLINUX as u32, 1, 0),
+                allow(),
+                fail(EPERM),
+                allow(),
+            ]);
+            f
+        })
+    }
+
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    fn filter() -> &'static [libc::sock_filter] {
+        &[]
+    }
+
+    // Newer than some kernels and C libraries: the numbers are the same on both.
+    const FCHMODAT2: libc::c_long = 452;
+    const SETXATTRAT: libc::c_long = 463;
+    const REMOVEXATTRAT: libc::c_long = 466;
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_filter_fits_its_program_and_ends_by_allowing() {
+            let f = filter();
+            if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+                assert!(f.len() < u16::MAX as usize);
+                assert_eq!(f.last().unwrap().k, libc::SECCOMP_RET_ALLOW);
+            }
+        }
     }
 }
 
@@ -520,8 +656,8 @@ mod tests {
         assert!(old.line().contains("NOT enforced"));
 
         let first = Statement::at(1);
-        assert_eq!(first.open.len(), 3);
-        assert_eq!(first.enforced.len(), 1);
+        assert_eq!(first.open.iter().filter(|o| o.contains("ABI")).count(), 3);
+        assert!(first.enforced[0].starts_with("files"));
 
         let none = Statement::none("this kernel has no Landlock".into());
         assert_eq!(none.line(), "NOT confined: this kernel has no Landlock");
