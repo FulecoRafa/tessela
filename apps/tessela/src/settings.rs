@@ -121,6 +121,12 @@ fn chosen<'a>(f: &'a Field, held: Option<&'a Held>) -> (&'a Value, &'a str) {
     valid.map_or((&f.default, "default"), |(v, l)| (v, l.as_str()))
 }
 
+fn declared<'a>(tabs: &'a [Tab], space: &str, key: &str, layer: &str) -> anyhow::Result<&'a Field> {
+    anyhow::ensure!(matches!(layer, "user" | "system"), "unknown layer '{layer}'");
+    let field = tabs.iter().filter(|t| t.space == space).flat_map(|t| &t.fields).find(|f| f.key == key);
+    field.ok_or_else(|| anyhow::anyhow!("{space} declares no setting '{key}'"))
+}
+
 pub struct Store(Connection);
 
 impl Store {
@@ -149,20 +155,22 @@ impl Store {
         Ok(out)
     }
 
-    /// `null` takes the layer's value away. Only what a schema declares, of its type.
+    /// Only what a schema declares, of its type. A `null` is no value: a number
+    /// the guest could not marshal arrives as one, and must not read as a reset.
     pub fn set(&self, tabs: &[Tab], space: &str, key: &str, layer: &str, value: &Value) -> anyhow::Result<()> {
-        anyhow::ensure!(matches!(layer, "user" | "system"), "unknown layer '{layer}'");
-        let field = tabs.iter().filter(|t| t.space == space).flat_map(|t| &t.fields).find(|f| f.key == key);
-        let field = field.ok_or_else(|| anyhow::anyhow!("{space} declares no setting '{key}'"))?;
-        if value.is_null() {
-            self.0.execute("DELETE FROM settings WHERE space = ?1 AND key = ?2 AND layer = ?3", params![space, key, layer])?;
-            return Ok(());
-        }
+        let field = declared(tabs, space, key, layer)?;
         anyhow::ensure!(field.accepts(value), "'{key}' does not take {value}");
         self.0.execute(
             "INSERT OR REPLACE INTO settings (space, key, layer, value, at) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![space, key, layer, value.to_string(), crate::broker::now()],
         )?;
+        Ok(())
+    }
+
+    /// Takes the layer's value away.
+    pub fn reset(&self, tabs: &[Tab], space: &str, key: &str, layer: &str) -> anyhow::Result<()> {
+        declared(tabs, space, key, layer)?;
+        self.0.execute("DELETE FROM settings WHERE space = ?1 AND key = ?2 AND layer = ?3", params![space, key, layer])?;
         Ok(())
     }
 
@@ -236,7 +244,7 @@ mod tests {
         assert_eq!(s.values(&t, "files").unwrap()["scheme"], "dark");
         s.set(&t, "files", "scheme", "user", &json!("auto")).unwrap();
         assert_eq!(s.values(&t, "files").unwrap()["scheme"], "auto");
-        s.set(&t, "files", "scheme", "user", &Value::Null).unwrap();
+        s.reset(&t, "files", "scheme", "user").unwrap();
         assert_eq!(s.values(&t, "files").unwrap()["scheme"], "dark");
     }
 
@@ -248,6 +256,16 @@ mod tests {
         assert!(s.set(&t, "files", "scheme", "user", &json!("neon")).is_err());
         assert!(s.set(&t, "elsewhere", "sizes", "user", &json!(false)).is_err());
         assert!(s.set(&t, "files", "sizes", "root", &json!(false)).is_err());
+        assert!(s.reset(&t, "files", "other", "user").is_err());
+        assert!(s.reset(&t, "files", "sizes", "root").is_err());
+    }
+
+    #[test]
+    fn a_null_is_not_a_reset() {
+        let (s, t) = (store("null"), tabs());
+        s.set(&t, "files", "sizes", "user", &json!(false)).unwrap();
+        assert!(s.set(&t, "files", "sizes", "user", &Value::Null).is_err());
+        assert_eq!(s.values(&t, "files").unwrap()["sizes"], false);
     }
 
     #[test]

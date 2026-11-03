@@ -17,3 +17,4 @@ export interface Tab { space: string; title: string; fields: Field[] }
 
 export const tabs = () => broker.subscribe<Tab[]>("settings")() ?? [];
 export const setSetting = (space: string, key: string, value: unknown) => broker.call("setSetting", { space, key, value });
+export const resetSetting = (space: string, key: string) => broker.call("resetSetting", { space, key });

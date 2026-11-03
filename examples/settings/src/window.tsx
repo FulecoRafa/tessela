@@ -38,7 +38,7 @@ function Control(p: { space: string; field: Field }) {
         onSubmit={(e) => {
           if (field.type === "text") return set(e.value);
           const n = Number(e.value);
-          if (!Number.isNaN(n)) set(n);
+          if (e.value.trim() !== "" && Number.isFinite(n)) set(n);
         }}
       />
     </Box>
@@ -51,7 +51,7 @@ function Settings(p: { tab: Tab }) {
       {p.tab.fields.map((f) => (
         <Row key={f.key} title={f.title}>
           <Control space={p.tab.space} field={f} />
-          {f.layer === "user" ? <ActionButton label="Padrão" onClick={() => permissions.setSetting(p.tab.space, f.key, null)} /> : null}
+          {f.layer === "user" ? <ActionButton label="Padrão" onClick={() => permissions.resetSetting(p.tab.space, f.key)} /> : null}
         </Row>
       ))}
     </Box>

@@ -30,6 +30,12 @@ struct SetSetting {
     value: Value,
 }
 
+#[derive(Deserialize)]
+struct ResetSetting {
+    space: String,
+    key: String,
+}
+
 pub fn run() -> anyhow::Result<()> {
     let mut svc = Service::new("permissions");
     let pending = svc.topic("pending", Value::Array(Vec::new()));
@@ -50,6 +56,12 @@ pub fn run() -> anyhow::Result<()> {
     });
     svc.method("setSetting", |a: SetSetting| async move {
         unblock(move || broker::request(&json!({ "op": "settings-set", "space": a.space, "key": a.key, "value": a.value, "layer": "user" })))
+            .await
+            .map(drop)
+            .map_err(Error::msg)
+    });
+    svc.method("resetSetting", |a: ResetSetting| async move {
+        unblock(move || broker::request(&json!({ "op": "settings-reset", "space": a.space, "key": a.key, "layer": "user" })))
             .await
             .map(drop)
             .map_err(Error::msg)

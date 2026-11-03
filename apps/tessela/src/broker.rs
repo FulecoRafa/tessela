@@ -23,7 +23,8 @@
 //! `{"op":"trace","app"}`,
 //! `{"op":"watch"}`, `{"op":"decide","id","decision":"once|always|deny"}`,
 //! `{"op":"revoke","app","permission","scope"}`,
-//! `{"op":"settings-watch","app"}`, `{"op":"settings-set","space","key","value","layer"}`.
+//! `{"op":"settings-watch","app"}`, `{"op":"settings-set","space","key","value","layer"}`,
+//! `{"op":"settings-reset","space","key","layer"}`.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
@@ -432,6 +433,14 @@ fn answer(broker: &Mutex<Inner>, req: &Value, conn: &UnixStream) -> anyhow::Resu
             b.publish();
             json!({ "ok": true })
         }
+        "settings-reset" => {
+            let mut b = broker.lock().unwrap();
+            let tabs = b.tabs();
+            let layer = req["layer"].as_str().unwrap_or("user");
+            b.settings.reset(&tabs, text("space"), text("key"), layer)?;
+            b.publish();
+            json!({ "ok": true })
+        }
         "decide" => {
             let id = req["id"].as_u64().context("missing id")?;
             let mut b = broker.lock().unwrap();
@@ -638,16 +647,16 @@ pub fn settings_client(args: impl Iterator<Item = String>) -> anyhow::Result<()>
     let layer = if args.iter().any(|a| a == "--system") { "system" } else { "user" };
     args.retain(|a| a != "--system");
     let arg = |i: usize| args.get(i).map(String::as_str).context("expected: list | set SPACE KEY JSON | reset SPACE KEY");
-    let set = |value: Value| {
-        request(&json!({ "op": "settings-set", "space": arg(1)?, "key": arg(2)?, "value": value, "layer": layer })).map_err(anyhow::Error::msg)
+    let change = |op: &str, value: Value| {
+        request(&json!({ "op": op, "space": arg(1)?, "key": arg(2)?, "value": value, "layer": layer })).map_err(anyhow::Error::msg)
     };
     match arg(0)? {
         "list" => {
             let state = request(&json!({ "op": "state" })).map_err(anyhow::Error::msg)?;
             println!("{}", serde_json::to_string_pretty(&state["settings"])?);
         }
-        "set" => drop(set(serde_json::from_str(arg(3)?).context("the value is JSON: true, 3, \"dark\"")?)?),
-        "reset" => drop(set(Value::Null)?),
+        "set" => drop(change("settings-set", serde_json::from_str(arg(3)?).context("the value is JSON: true, 3, \"dark\"")?)?),
+        "reset" => drop(change("settings-reset", Value::Null)?),
         other => anyhow::bail!("unknown command '{other}'"),
     }
     Ok(())
