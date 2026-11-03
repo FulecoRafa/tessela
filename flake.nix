@@ -32,7 +32,7 @@
         default = pkgs.mkShell {
           name = "tessela";
 
-          # Toolchains: Rust for the framework, Go and Python for the example services.
+          # Toolchains: Rust for the framework, Go, Python and Node for the example services.
           nativeBuildInputs = with pkgs; [
             rustc
             cargo
@@ -41,6 +41,7 @@
             rust-analyzer
             go
             python3
+            nodejs
             pkg-config
             # Devtools: a headless compositor to render into (--nested) and
             # screenshots of surfaces (tessela devtools shot).

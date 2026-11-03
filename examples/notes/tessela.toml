@@ -1,0 +1,40 @@
+# notes: an app whose provider is not ours and not in Rust (provider/notes.mjs is
+# plain Node over the socket). Nothing here is trusted to enforce anything: the
+# table below is what the gate enforces, and the prompts say what it declares.
+
+name = "notes"
+id = "io.github.fuleco.Notes"
+trust = "confined"
+
+[surfaces.window]
+entry = "src/window.tsx"
+capabilities = ["provider:notes"]
+
+[plugins.notes]
+command = ["node", "provider/notes.mjs"]
+services = ["notes"]
+
+[provider]
+name = "notes"
+
+[provider.permissions."notes.read"]
+title = "Ler suas notas"
+scoped = true
+scope_arg = "notebook"
+
+[provider.permissions."notes.write"]
+title = "Escrever nas suas notas"
+scoped = true
+scope_arg = "notebook"
+
+[provider.permissions."notes.index"]
+title = "Ver os nomes dos seus cadernos"
+
+[provider.methods]
+list = "notes.read"
+add = "notes.write"
+remove = "notes.write"
+# `wipe` exists in the provider and is in no permission: no guest reaches it.
+
+[provider.topics]
+notebooks = "notes.index"
