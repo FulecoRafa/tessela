@@ -4,7 +4,7 @@
 //! An app describes its settings in a schema, data and no code, and Settings
 //! draws them; it reads and writes only its own space, and reads `global`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use rusqlite::{Connection, params};
@@ -31,6 +31,9 @@ pub struct Field {
     pub default: Value,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
+    /// How a person reads an option. What is stored stays the option itself.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -66,6 +69,7 @@ fn parse(text: &str) -> anyhow::Result<Vec<Field>> {
         anyhow::ensure!(!f.key.is_empty() && f.key.len() <= 64, "bad key '{}'", f.key);
         anyhow::ensure!(fields[..i].iter().all(|o| o.key != f.key), "'{}' twice", f.key);
         anyhow::ensure!(f.accepts(&f.default), "'{}': the default is not of its type", f.key);
+        anyhow::ensure!(f.labels.keys().all(|l| f.options.contains(l)), "'{}': a label for an option it does not have", f.key);
     }
     Ok(fields)
 }
@@ -223,7 +227,7 @@ impl Store {
                 .map(|f| {
                     let (value, layer) = chosen(f, stored.get(&f.key));
                     json!({
-                        "key": f.key, "title": f.title, "type": f.kind, "options": f.options, "default": f.default,
+                        "key": f.key, "title": f.title, "type": f.kind, "options": f.options, "labels": f.labels, "default": f.default,
                         "value": value, "layer": layer,
                     })
                 })
@@ -298,6 +302,21 @@ mod tests {
         let gone = s.left_behind(&HashSet::new()).unwrap();
         assert_eq!(gone, [json!({ "space": "files", "key": "sizes", "value": "false" })]);
         assert_eq!(s.values(&t, "files").unwrap()["sizes"], false);
+    }
+
+    #[test]
+    fn labels_are_for_reading_and_values_stay_the_options() {
+        let schema = |labels: &str| {
+            format!("[[field]]\nkey = \"scheme\"\ntitle = \"Esquema\"\ntype = \"choice\"\noptions = [\"auto\", \"dark\"]\ndefault = \"auto\"\n{labels}")
+        };
+        assert!(parse(&schema("labels = { neon = \"neon\" }")).is_err(), "a typo would go unseen otherwise");
+        let fields = parse(&schema("labels = { dark = \"escuro\" }")).unwrap();
+        let (s, t) = (store("labels"), vec![Tab { space: "files".into(), title: "Arquivos".into(), fields }]);
+        s.set(&t, "files", "scheme", "user", &json!("dark")).unwrap();
+        assert!(s.set(&t, "files", "scheme", "user", &json!("escuro")).is_err());
+        let drawn = s.described(&t).unwrap();
+        assert_eq!(drawn[0]["fields"][0]["value"], "dark");
+        assert_eq!(drawn[0]["fields"][0]["labels"]["dark"], "escuro");
     }
 
     #[test]

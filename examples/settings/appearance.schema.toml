@@ -3,4 +3,5 @@ key = "colorScheme"
 title = "Esquema de cores"
 type = "choice"
 options = ["auto", "dark", "light"]
+labels = { auto = "Automático", dark = "Escuro", light = "Claro" }
 default = "auto"

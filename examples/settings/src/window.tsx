@@ -29,7 +29,7 @@ function Control(p: { space: string; field: Field }) {
   if (field.type === "choice") {
     return (
       <Box gap={6}>
-        {field.options.map((o) => <ActionButton key={o} label={o} primary={o === field.value} onClick={() => set(o)} />)}
+        {field.options.map((o) => <ActionButton key={o} label={field.labels?.[o] ?? o} primary={o === field.value} onClick={() => set(o)} />)}
       </Box>
     );
   }

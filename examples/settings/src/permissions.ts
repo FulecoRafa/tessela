@@ -53,7 +53,7 @@ export const decisionText = (decision: string) => DECISIONS[decision] ?? refusal
 export const decide = (id: number, decision: "once" | "always" | "deny") => broker.call("decide", { id, decision });
 export const revoke = (g: Grant) => broker.call("revoke", { app: g.app, provider: g.provider, permission: g.permission, scope: g.scope });
 
-export interface Field { key: string; title: string; type: "bool" | "number" | "text" | "choice"; options: string[]; default: unknown; value: unknown; layer: "default" | "system" | "user" }
+export interface Field { key: string; title: string; type: "bool" | "number" | "text" | "choice"; options: string[]; labels?: Record<string, string>; default: unknown; value: unknown; layer: "default" | "system" | "user" }
 export interface Tab { space: string; title: string; fields: Field[] }
 
 export const tabs = () => broker.subscribe<Tab[]>("settings")() ?? [];
