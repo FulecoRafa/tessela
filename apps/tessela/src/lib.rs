@@ -226,7 +226,9 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
         }
     }
 
-    let offers = intents::Intents::new(Project::load(&args.project)?);
+    let mut manifest = Project::load(&args.project)?;
+    manifest.name = project.name.clone();
+    let offers = intents::Intents::new(manifest);
     if args.widget.is_none() {
         offers.serve(runtime.join("intents.sock"))?;
     }
