@@ -465,7 +465,7 @@ fn a_bar_with_a_widget(w: &mut World, widget: &str) {
     std::fs::create_dir_all(bar.join("src")).unwrap();
     std::fs::write(
         bar.join("tessela.toml"),
-        "name = \"bar\"\n[surfaces.window]\nentry = \"src/bar.tsx\"\ncapabilities = [\"provider:registry\"]\n",
+        "name = \"bar\"\ntrust = \"trusted\"\n[surfaces.window]\nentry = \"src/bar.tsx\"\ncapabilities = [\"provider:registry\"]\n",
     )
     .unwrap();
     std::fs::write(
