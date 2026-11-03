@@ -21,7 +21,7 @@
 //! `{"op":"check","app","provider","method","permission","title","scope"}`,
 //! `{"op":"grant","app","provider","permission","scope"}`, `{"op":"state"}`,
 //! `{"op":"trace","app"}`,
-//! `{"op":"watch"}`, `{"op":"decide","id","decision":"once|always|deny"}`,
+//! `{"op":"watch","wayland","x11"}`, `{"op":"decide","id","decision":"once|always|deny"}`,
 //! `{"op":"revoke","app","provider","permission","scope"}` (no scope: in all of them),
 //! `{"op":"decided","app","provider","permission","scope"}`,
 //! `{"op":"refused","app","provider","method","permission","scope","why"}`,
@@ -30,7 +30,7 @@
 //! A connection stays open until its answer: closing it, or only its sending
 //! half, withdraws the question.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -76,6 +76,8 @@ const CATALOG_FOR: Duration = Duration::from_secs(5);
 const WRITE_WITHIN: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 5000 });
 /// Changes closer than this reach the watchers together.
 const PUBLISH_EVERY: Duration = Duration::from_millis(50);
+/// How long a Settings started is given to show up, before another is.
+const SURFACE_STARTS_WITHIN: Duration = Duration::from_secs(10);
 /// A client's patience with anything but the user.
 const REPLY_WITHIN: Duration = Duration::from_secs(10);
 
@@ -362,6 +364,8 @@ struct Watcher {
     tx: Sender<Arc<str>>,
     rx: Receiver<Arc<str>>,
     for_app: Option<String>,
+    /// Where it draws, for a Settings that says so (`drawn_on`).
+    display: String,
 }
 
 impl Watcher {
@@ -421,12 +425,13 @@ struct Inner {
     pending: Vec<Pending>,
     next_id: u64,
     watchers: Vec<Watcher>,
-    surface_started: Option<Instant>,
+    /// Display → when a Settings was last started for it.
+    surfaces_started: HashMap<String, Instant>,
 }
 
 impl Inner {
     fn new(dir: PathBuf) -> Self {
-        Self { dir, db: None, settings: None, pending: Vec::new(), next_id: 0, watchers: Vec::new(), surface_started: None }
+        Self { dir, db: None, settings: None, pending: Vec::new(), next_id: 0, watchers: Vec::new(), surfaces_started: HashMap::new() }
     }
 
     fn db(&mut self) -> anyhow::Result<&Db> {
@@ -536,23 +541,49 @@ impl Inner {
         }
     }
 
-    /// Whether it falls to the caller to start Settings, with `surface`: none is
-    /// there, one that has gone included, and none was just started.
-    fn claim_surface(&mut self) -> bool {
-        if self.watchers.iter().any(|w| w.for_app.is_none() && !gone(&w.conn)) {
+    /// Whether it falls to the caller to start Settings for someone on `display`,
+    /// with `surface`: none is there to be seen from it, one that has gone
+    /// included, and none was just started for it. Who does not say what display
+    /// it is on (always, on macOS) is taken to be on the same as everyone else.
+    fn claim_surface(&mut self, display: &str) -> bool {
+        if self.settings_shown().any(|w| w.display.is_empty() || display.is_empty() || w.display == display) {
             return false;
         }
-        if self.surface_started.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) {
+        if self.surfaces_started.get(display).is_some_and(|t| t.elapsed() < SURFACE_STARTS_WITHIN) {
             return false;
         }
-        self.surface_started = Some(Instant::now());
+        self.surfaces_started.insert(display.to_string(), Instant::now());
         true
     }
+
+    /// Whether a Settings runs, or is on its way, on a display other than this
+    /// one. It has the app's name, and a plain run would only hand over to it.
+    fn surface_elsewhere(&self, display: &str) -> bool {
+        self.settings_shown().any(|w| w.display != display)
+            || self.surfaces_started.iter().any(|(d, t)| d != display && t.elapsed() < SURFACE_STARTS_WITHIN)
+    }
+
+    fn settings_shown(&self) -> impl Iterator<Item = &Watcher> {
+        self.watchers.iter().filter(|w| w.for_app.is_none() && !gone(&w.conn))
+    }
+}
+
+/// The display something with these two variables draws on: what GPUI would pick.
+fn drawn_on<'a>(wayland: &'a str, x11: &'a str) -> &'a str {
+    if wayland.is_empty() { x11 } else { wayland }
+}
+
+/// A Settings beside the one on another display gets a name of its own for this
+/// display: `wayland-1`, a path or `:0` become `settings-wayland-1`, `settings-_0`.
+fn name_beside(display: &str) -> String {
+    let last = display.rsplit('/').next().unwrap_or_default();
+    let clean: String = last.chars().take(32).map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+    format!("settings-{clean}")
 }
 
 /// What draws the request is Settings, a system app, started if not there.
 /// `false` when no one can show it: the call is denied, not left waiting.
-fn surface(ask: &Ask) -> bool {
+fn surface(ask: &Ask, beside: bool) -> bool {
     // Without one GPUI runs headless, without an error: nobody would see it.
     if !cfg!(target_os = "macos") && ask.wayland.is_empty() && ask.x11.is_empty() {
         log::warn!("broker: {} asks from no display, cannot show the request", ask.app);
@@ -565,6 +596,9 @@ fn surface(ask: &Ask) -> bool {
     let started = std::env::current_exe().and_then(|exe| {
         let mut c = Command::new(exe);
         c.arg("run").arg(&app.root).stdin(Stdio::null()).stdout(Stdio::null()).stderr(app.fresh_stderr());
+        if beside {
+            c.arg("--name").arg(name_beside(drawn_on(&ask.wayland, &ask.x11)));
+        }
         for (var, value) in [("WAYLAND_DISPLAY", &ask.wayland), ("DISPLAY", &ask.x11)] {
             if value.is_empty() {
                 c.env_remove(var);
@@ -608,6 +642,7 @@ fn check(broker: &Broker, ask: Ask, conn: &UnixStream) -> anyhow::Result<bool> {
         broker.inner.lock().unwrap().trace(&ask, "trusted");
         return Ok(true);
     }
+    let display = drawn_on(&ask.wayland, &ask.x11);
     let (tx, rx) = bounded(1);
     let (id, start_surface) = {
         let mut b = broker.inner.lock().unwrap();
@@ -625,13 +660,15 @@ fn check(broker: &Broker, ask: Ask, conn: &UnixStream) -> anyhow::Result<bool> {
         let same = |p: &&mut Pending| p.ask.app == ask.app && p.ask.provider == ask.provider && p.ask.permission == ask.permission && p.ask.scope == ask.scope;
         if let Some(p) = b.pending.iter_mut().find(|p| same(p)) {
             p.waiters.push(Waiter { ask: ask.clone(), asked: now(), reply: tx.clone() });
-            (p.id, false)
+            let id = p.id;
+            // Asked first from another display, where this one cannot see it.
+            (id, b.claim_surface(display).then(|| b.surface_elsewhere(display)))
         } else {
             if b.pending.iter().filter(|p| p.ask.app == ask.app).count() >= MAX_PENDING_PER_APP {
                 b.trace(&ask, "too many requests");
                 return Ok(false);
             }
-            let start_surface = b.claim_surface();
+            let start_surface = b.claim_surface(display).then(|| b.surface_elsewhere(display));
             b.next_id += 1;
             let id = b.next_id;
             let first = Waiter { ask: ask.clone(), asked: now(), reply: tx.clone() };
@@ -640,10 +677,12 @@ fn check(broker: &Broker, ask: Ask, conn: &UnixStream) -> anyhow::Result<bool> {
         }
     };
     broker.publish();
-    if start_surface && !surface(&ask) {
+    if start_surface.is_some_and(|beside| !surface(&ask, beside)) {
         let mut b = broker.inner.lock().unwrap();
-        b.surface_started = None;
-        let waiting: Vec<u64> = b.pending.iter().map(|p| p.id).collect();
+        b.surfaces_started.remove(display);
+        // Those asked from another display have a Settings of their own.
+        let here = |p: &&Pending| drawn_on(&p.ask.wayland, &p.ask.x11) == display;
+        let waiting: Vec<u64> = b.pending.iter().filter(here).map(|p| p.id).collect();
         for id in waiting {
             b.settle(id, false, "nothing to ask with");
         }
@@ -739,7 +778,8 @@ fn answer(broker: &Broker, req: &Value, conn: &Arc<UnixStream>) -> anyhow::Resul
                     None => b.state(&catalog),
                     Some(app) => b.settings_of(&catalog.tabs, app),
                 };
-                let w = Watcher { conn: conn.clone(), tx, rx: rx.clone(), for_app };
+                let display = drawn_on(text("wayland"), text("x11")).to_string();
+                let w = Watcher { conn: conn.clone(), tx, rx: rx.clone(), for_app, display };
                 w.offer(format!("{first}\n").into());
                 b.watchers.push(w);
             }
@@ -1122,8 +1162,43 @@ mod tests {
     fn broker(name: &str) -> Arc<Broker> {
         let b = Broker::new(dir(name)).unwrap();
         // These tests never start a Settings.
-        b.inner.lock().unwrap().surface_started = Some(Instant::now() + Duration::from_secs(3600));
+        b.inner.lock().unwrap().surfaces_started.insert(String::new(), Instant::now() + Duration::from_secs(3600));
         b
+    }
+
+    #[test]
+    fn a_surface_counts_for_the_display_it_draws_on() {
+        let b = Broker::new(dir("surface-display")).unwrap();
+        let watch = |wayland: &str| open(&b, json!({ "op": "watch", "wayland": wayland }));
+        let claim = |display: &str| b.inner.lock().unwrap().claim_surface(display);
+        let elsewhere = |display: &str| b.inner.lock().unwrap().surface_elsewhere(display);
+
+        let first = watch("wayland-1");
+        reply(&first);
+        assert!(!claim("wayland-1"), "already there");
+        assert!(!elsewhere("wayland-1"));
+        assert!(claim("wayland-2"), "where the first cannot be seen");
+        assert!(!claim("wayland-2"), "just started");
+        assert!(elsewhere("wayland-1"), "on its way, beside this one");
+        assert!(elsewhere("wayland-3"));
+        assert!(!claim(""), "no display: what there is will do");
+
+        // One that does not say where it draws is seen from everywhere, as it was.
+        let anywhere = open(&b, json!({ "op": "watch" }));
+        reply(&anywhere);
+        assert!(!claim("wayland-9"));
+        drop(anywhere);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(claim("wayland-9"));
+        drop(first);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(claim("wayland-1"), "the one there has gone");
+
+        assert_eq!(drawn_on("wayland-1", ":0"), "wayland-1");
+        assert_eq!(drawn_on("", ":0"), ":0");
+        assert_eq!(name_beside("wayland-1"), "settings-wayland-1");
+        assert_eq!(name_beside("/run/user/1000/wayland-1"), "settings-wayland-1");
+        assert_eq!(name_beside(":0"), "settings-_0");
     }
 
     /// A connection served as the broker would, with `req` already sent.

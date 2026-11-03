@@ -70,7 +70,8 @@ pub fn run() -> anyhow::Result<()> {
             .map(drop)
             .map_err(Error::msg)
     });
-    broker::watching(json!({ "op": "watch" }), move |s| {
+    let env = |var| std::env::var(var).unwrap_or_default();
+    broker::watching(json!({ "op": "watch", "wayland": env("WAYLAND_DISPLAY"), "x11": env("DISPLAY") }), move |s| {
         pending.publish(s["pending"].clone());
         grants.publish(s["grants"].clone());
         trace.publish(s["trace"].clone());
