@@ -17,7 +17,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
@@ -97,7 +97,28 @@ struct Inner {
 pub struct SharedState {
     inner: Mutex<Inner>,
     next: AtomicU64,
-    saver: Option<Sender<Map<String, Value>>>,
+    saver: Option<(Sender<()>, Arc<Store>)>,
+}
+
+/// What is on its way to the state file.
+struct Store {
+    file: PathBuf,
+    /// The newest values not written yet.
+    pending: Mutex<Option<Map<String, Value>>>,
+    /// Held while writing: an older save never lands over a newer one.
+    writing: Mutex<()>,
+}
+
+impl Store {
+    fn write_pending(&self) {
+        let _writing = self.writing.lock().unwrap();
+        let Some(values) = self.pending.lock().unwrap().take() else {
+            return;
+        };
+        if let Err(e) = save(&self.file, &values) {
+            log::warn!("state: cannot save {}: {e}", self.file.display());
+        }
+    }
 }
 
 impl Default for SharedState {
@@ -132,25 +153,35 @@ impl SharedState {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => log::warn!("state: cannot read {}: {e}", file.display()),
         }
-        let (tx, rx) = unbounded::<Map<String, Value>>();
+        let store = Arc::new(Store {
+            file,
+            pending: Mutex::default(),
+            writing: Mutex::default(),
+        });
+        let (tx, rx) = unbounded::<()>();
+        let saver = store.clone();
         thread::Builder::new()
             .name("state-saver".into())
             .spawn(move || {
-                while let Ok(mut latest) = rx.recv() {
+                while rx.recv().is_ok() {
                     thread::sleep(SAVE_DELAY);
-                    while let Ok(newer) = rx.try_recv() {
-                        latest = newer;
-                    }
-                    if let Err(e) = save(&file, &latest) {
-                        log::warn!("state: cannot save {}: {e}", file.display());
-                    }
+                    while rx.try_recv().is_ok() {}
+                    saver.write_pending();
                 }
             })
             .expect("spawn state saver");
         Self {
             inner: Mutex::new(inner),
             next: AtomicU64::new(1),
-            saver: Some(tx),
+            saver: Some((tx, store)),
+        }
+    }
+
+    /// Write now what is waiting for the delay. For a process about to end,
+    /// which would otherwise take the last change with it.
+    pub fn flush(&self) {
+        if let Some((_, store)) = &self.saver {
+            store.write_pending();
         }
     }
 
@@ -179,14 +210,15 @@ impl SharedState {
             });
         }
         if inner.stored.contains(key)
-            && let Some(saver) = &self.saver
+            && let Some((wake, store)) = &self.saver
         {
             let stored: Map<String, Value> = inner
                 .stored
                 .iter()
                 .filter_map(|k| inner.values.get(k).map(|v| (k.clone(), v.clone())))
                 .collect();
-            let _ = saver.send(stored);
+            *store.pending.lock().unwrap() = Some(stored);
+            let _ = wake.send(());
         }
     }
 
@@ -256,5 +288,32 @@ impl Module for SharedState {
 
     fn release(&self, key: u64) {
         self.inner.lock().unwrap().subs.remove(&key);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flush_does_not_wait_for_the_delay() {
+        let dir = std::env::temp_dir().join(format!("tessela-state-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("state.json");
+        std::fs::write(&file, r#"{"k":1}"#).unwrap();
+        let read = || serde_json::from_slice::<Value>(&std::fs::read(&file).unwrap()).unwrap();
+
+        let state = SharedState::with_store(&file);
+        state.set("k", json!(2));
+        assert_eq!(read()["k"], 1, "the delay still holds it");
+        state.flush();
+        assert_eq!(read()["k"], 2);
+
+        // The saver wakes to nothing: it doesn't bring anything older back.
+        state.set("k", json!(3));
+        state.flush();
+        thread::sleep(SAVE_DELAY * 2);
+        assert_eq!(read()["k"], 3);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

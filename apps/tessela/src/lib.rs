@@ -285,6 +285,7 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
 
     let desktop = Arc::new(Desktop::new());
     let state = Arc::new(SharedState::with_store(project.state_file()));
+    end_of_run(state.clone(), plugins.clone());
     let mut builder = App::builder()
         .engines(tessela::engines())
         .module(UnixServices::new([services.clone()]))
@@ -329,6 +330,67 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
     };
     plugins.stop();
     result
+}
+
+/// A run can end without coming back from `app.run`: to a signal, and on the Mac
+/// always (quitting goes through `exit`). What it still has to do goes here.
+static ENDING: OnceLock<(Arc<SharedState>, Arc<Plugins>)> = OnceLock::new();
+
+extern "C" fn finish() {
+    if let Some((state, plugins)) = ENDING.get() {
+        state.flush();
+        plugins.stop();
+    }
+}
+
+/// The write end, for the handler: all it may do is hand the signal over.
+static SIGNALS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+extern "C" fn on_signal(sig: libc::c_int) {
+    use std::sync::atomic::Ordering;
+    let byte = sig as u8;
+    // SAFETY: write is async-signal-safe; a failure leaves the signal unanswered.
+    unsafe {
+        libc::write(SIGNALS.load(Ordering::Relaxed), (&raw const byte).cast(), 1);
+    }
+}
+
+/// Have `finish` run at `exit` and on SIGTERM and SIGINT. After those the signal
+/// is raised again, so the process still dies of it, as whoever sent it expects.
+fn end_of_run(state: Arc<SharedState>, plugins: Arc<Plugins>) {
+    use std::io::Read;
+    use std::os::fd::IntoRawFd;
+    let _ = ENDING.set((state, plugins));
+    // SAFETY: `finish` is a plain function that lives as long as the process.
+    unsafe {
+        libc::atexit(finish);
+    }
+    let Ok((mut heard, tell)) = std::os::unix::net::UnixStream::pair() else {
+        return;
+    };
+    SIGNALS.store(tell.into_raw_fd(), std::sync::atomic::Ordering::Relaxed);
+    let spawned = std::thread::Builder::new().name("signals".into()).spawn(move || {
+        let mut byte = [0u8];
+        if heard.read_exact(&mut byte).is_ok() {
+            let sig = libc::c_int::from(byte[0]);
+            // SAFETY: plain calls. Default first: a second signal ends a stuck `finish`.
+            unsafe { libc::signal(sig, libc::SIG_DFL) };
+            finish();
+            unsafe { libc::raise(sig) };
+        }
+    });
+    if spawned.is_err() {
+        return;
+    }
+    for sig in [libc::SIGTERM, libc::SIGINT] {
+        // SAFETY: the handler only writes to a descriptor that is never closed.
+        unsafe {
+            // What started this asked for it to be ignored (nohup, `&` in a script).
+            if libc::signal(sig, on_signal as *const () as libc::sighandler_t) == libc::SIG_IGN {
+                libc::signal(sig, libc::SIG_IGN);
+            }
+        }
+    }
 }
 
 /// One run per identity: its sockets are found by name, so a second one would
