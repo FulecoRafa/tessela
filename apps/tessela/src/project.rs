@@ -628,6 +628,17 @@ mod tests {
     }
 
     #[test]
+    fn a_widget_asks_for_no_more_than_a_surface_could() {
+        let widget = |trust: &str, cap: &str| {
+            project(&format!(
+                "name = \"p\"\ntrust = \"{trust}\"\n[surfaces]\n[[widgets]]\nname = \"w\"\ntitle = \"W\"\nentry = \"w.tsx\"\ncapabilities = [\"{cap}\"]\n"
+            ))
+        };
+        assert!(widget("trusted", "provider:permissions").unwrap_err().to_string().contains("system"));
+        assert!(widget("confined", "provider:registry").unwrap_err().to_string().contains("registry"));
+    }
+
+    #[test]
     fn contributions_stay_inside_the_project() {
         let bad = project(
             "name = \"p\"\n[surfaces]\n[[widgets]]\nname = \"w\"\ntitle = \"W\"\nentry = \"../w.tsx\"\n",
