@@ -133,6 +133,9 @@ struct RunArgs {
     for_intent: Option<String>,
     /// Try, from inside the sandbox, what it should not manage (confine_check.rs).
     confine_check: bool,
+    /// Nothing was asked of this run on its command line. A session's environment
+    /// does not count: everything in it would stop opening what is already open.
+    plain: bool,
 }
 
 fn run_args(mut it: impl Iterator<Item = String>) -> anyhow::Result<RunArgs> {
@@ -147,6 +150,7 @@ fn run_args(mut it: impl Iterator<Item = String>) -> anyhow::Result<RunArgs> {
         widget: None,
         for_intent: None,
         confine_check: false,
+        plain: false,
     };
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -167,6 +171,7 @@ fn run_args(mut it: impl Iterator<Item = String>) -> anyhow::Result<RunArgs> {
         }
     }
     anyhow::ensure!(!a.project.as_os_str().is_empty(), "which project?\n{USAGE}");
+    a.plain = !a.dev && !a.devtools && !a.headless && !a.confine_check && a.nested.is_none() && a.for_intent.is_none();
     // A whole session: what the runner starts inherits it, and nobody passes
     // flags to an app that started for an intent.
     a.devtools |= std::env::var("TESSELA_DEVTOOLS").as_deref() == Ok("1");
@@ -489,13 +494,17 @@ fn one_instance(runtime: &std::path::Path) -> anyhow::Result<Result<std::fs::Fil
 
 /// A second run of a running app: it opens the first one's window if the app
 /// offers that and nothing more specific was asked of this run, else it says
-/// what to do. Either way it touches nothing of the first.
+/// what to do. One started for an intent has nothing to do: whoever started it is
+/// delivering, and now finds the first.
 fn hand_over(project: &Project, args: &RunArgs, running: &str) -> anyhow::Result<()> {
     let name = &project.name;
-    let plain = !args.dev && !args.devtools && !args.headless && args.nested.is_none();
+    if args.for_intent.is_some() {
+        log::info!("{name}: already running (pid {running}), the intent goes there");
+        return Ok(());
+    }
     let empty = serde_json::json!({});
     let open = project.intents.iter().find(|i| i.name == "open" && i.check(&empty).is_ok());
-    if plain && open.is_some() {
+    if args.plain && open.is_some() {
         intents::deliver_when_up(project, "open", &empty)
             .map_err(|e| anyhow::anyhow!("{name} is already running (pid {running}) and did not open: {e}"))?;
         log::info!("{name}: already running (pid {running}), asked it to open");

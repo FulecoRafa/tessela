@@ -18,12 +18,17 @@ entry = "src/window.tsx"
 name = "show"
 title = "Mostrar"
 params = { text = "string" }
+
+[[intents]]
+name = "open"
+title = "Abrir"
 "#;
 
 const WINDOW: &str = r#"
 const shown = signal("");
 const waiting = onIntent("show", ({ text }: { text: string }) => shown.set(text));
 if (!waiting) shown.set("by itself");
+onIntent("open", () => shown.set("opened"));
 
 export default function W() {
   return (
@@ -111,6 +116,44 @@ fn started_for_an_intent_it_shows_nothing_in_front_of_it() {
     run.wait_for_text("shown:\"");
     assert!(run.send(r#"{"name":"show","params":{"text":"asked"}}"#).contains("true"));
     run.wait_for_text("shown:asked");
+}
+
+/// A second `run` of the app in `run`, and what it left the first showing.
+fn second(run: &Run, extra: &[&str], env: &[(&str, &str)]) -> (Output, String) {
+    let done = tessela(&run.dir).args(["run", "app"]).args(extra).envs(env.iter().copied()).current_dir(&run.dir).stdin(Stdio::null()).output().unwrap();
+    (done, String::from_utf8_lossy(&run.tree().stdout).into_owned())
+}
+
+#[test]
+fn a_second_plain_run_opens_the_first_whatever_the_session_has_on() {
+    let run = Run::start(&[]);
+    run.wait_for_text("shown:by itself");
+    let (done, _) = second(&run, &[], &[("TESSELA_HEADLESS", "1"), ("TESSELA_DEVTOOLS", "1")]);
+    assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+    run.wait_for_text("shown:opened");
+}
+
+/// A check that handed over would have tried nothing, and exit 0 reads as a pass.
+#[test]
+fn a_second_run_asked_for_something_else_is_refused_and_opens_nothing() {
+    let run = Run::start(&[]);
+    run.wait_for_text("shown:by itself");
+    for asked in ["--confine-check", "--headless", "--devtools"] {
+        let (done, tree) = second(&run, &[asked], &[]);
+        assert!(!done.status.success(), "{asked}");
+        assert!(String::from_utf8_lossy(&done.stderr).contains("already running"), "{asked}");
+        assert!(tree.contains("shown:by itself"), "{asked}: {tree}");
+    }
+}
+
+/// Two intents at once when nothing runs yet start two, and one of them loses.
+#[test]
+fn one_started_for_an_intent_that_came_second_leaves_it_to_the_first() {
+    let run = Run::start(&[]);
+    run.wait_for_text("shown:by itself");
+    let (done, tree) = second(&run, &["--for-intent", "show"], &[]);
+    assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+    assert!(tree.contains("shown:by itself"), "{tree}");
 }
 
 #[test]
