@@ -22,7 +22,7 @@
 //! `{"op":"grant","app","provider","permission","scope"}`, `{"op":"state"}`,
 //! `{"op":"trace","app"}`,
 //! `{"op":"watch"}`, `{"op":"decide","id","decision":"once|always|deny"}`,
-//! `{"op":"revoke","app","permission","scope"}`,
+//! `{"op":"revoke","app","permission","scope"}` (no scope: in all of them),
 //! `{"op":"settings-watch","app"}`, `{"op":"settings-set","space","key","value","layer"}`,
 //! `{"op":"settings-reset","space","key","layer"}`.
 
@@ -138,8 +138,8 @@ impl Db {
         Ok(())
     }
 
-    fn revoke(&self, app: &str, permission: &str, scope: &str) -> rusqlite::Result<usize> {
-        self.0.execute("DELETE FROM grants WHERE app = ?1 AND permission = ?2 AND scope = ?3", params![app, permission, scope])
+    fn revoke(&self, app: &str, permission: &str, scope: Option<&str>) -> rusqlite::Result<usize> {
+        self.0.execute("DELETE FROM grants WHERE app = ?1 AND permission = ?2 AND (?3 IS NULL OR scope = ?3)", params![app, permission, scope])
     }
 
     fn trace(&self, a: &Ask, decision: &str) {
@@ -464,7 +464,7 @@ fn answer(broker: &Mutex<Inner>, req: &Value, conn: &UnixStream) -> anyhow::Resu
         }
         "revoke" => {
             let mut b = broker.lock().unwrap();
-            let n = b.db.revoke(text("app"), text("permission"), text("scope"))?;
+            let n = b.db.revoke(text("app"), text("permission"), req["scope"].as_str())?;
             b.publish();
             json!({ "ok": n > 0 })
         }
@@ -633,8 +633,13 @@ pub fn client(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
         }
         "revoke" => {
             let (app, permission) = (next("an app")?, next("a permission")?);
-            let scope = next("a scope").unwrap_or_default();
-            print(&request(&json!({ "op": "revoke", "app": app, "permission": permission, "scope": scope })).map_err(anyhow::Error::msg)?);
+            let mut ask = json!({ "op": "revoke", "app": app, "permission": permission });
+            if let Ok(scope) = next("a scope") {
+                ask["scope"] = scope.into();
+            }
+            let reply = request(&ask).map_err(anyhow::Error::msg)?;
+            print(&reply);
+            anyhow::ensure!(reply["ok"] == true, "nothing to revoke");
         }
         other => anyhow::bail!("unknown command '{other}'"),
     }
@@ -702,8 +707,20 @@ mod tests {
         let d = db();
         d.save("files", "files.read", "/x", true).unwrap();
         assert_eq!(d.lookup("files", "files.read", "/x/y").unwrap(), Some(true));
-        assert_eq!(d.revoke("files", "files.read", "/x").unwrap(), 1);
+        assert_eq!(d.revoke("files", "files.read", Some("/x")).unwrap(), 1);
         assert_eq!(d.lookup("files", "files.read", "/x/y").unwrap(), None);
+    }
+
+    #[test]
+    fn revoking_without_a_scope_takes_all_of_them_and_only_those() {
+        let d = db();
+        d.save("files", "files.read", "/x", true).unwrap();
+        d.save("files", "files.read", "/y", true).unwrap();
+        d.save("files", "files.launch", "/x", true).unwrap();
+        assert_eq!(d.revoke("files", "files.read", Some("")).unwrap(), 0);
+        assert_eq!(d.revoke("files", "files.read", None).unwrap(), 2);
+        assert_eq!(d.lookup("files", "files.read", "/y").unwrap(), None);
+        assert_eq!(d.lookup("files", "files.launch", "/x").unwrap(), Some(true));
     }
 
     #[test]
