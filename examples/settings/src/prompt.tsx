@@ -37,6 +37,18 @@ function linesOf(scope: string) {
 // At this many, the guess is too close to tell, so it says how to read the rest.
 const scrolls = (lines: number) => lines >= MOST_LINES;
 
+// What deserves a second look however long the path around it. Scopes are not
+// always paths, and only paths can say this.
+function warnings(scope: string) {
+  if (!scope.startsWith("/")) return [];
+  const out: string[] = [];
+  const base = scope.replace(/\/+$/, "");
+  if (ctx.home === base || ctx.home.startsWith(`${base}/`)) out.push("Inclui toda a sua pasta pessoal.");
+  const hidden = base.split("/").filter((part) => part.startsWith("."));
+  if (hidden.length > 0) out.push(`Inclui ${hidden.length > 1 ? "pastas ocultas" : "pasta oculta"}: ${hidden.join(", ")}`);
+  return out;
+}
+
 // Header, buttons, the note, and the gaps between them.
 const FRAME = 186;
 
@@ -44,7 +56,7 @@ function heightOf(scope: string) {
   if (!scope) return FRAME;
   const lines = linesOf(scope);
   const end = scrolls(lines) ? 50 : 0;
-  return FRAME + 16 + Math.min(lines, MOST_LINES) * LINE + end;
+  return FRAME + 16 + Math.min(lines, MOST_LINES) * LINE + end + warnings(scope).length * 26;
 }
 
 function Scope(p: { scope: string }) {
@@ -64,6 +76,7 @@ function Scope(p: { scope: string }) {
           <Label text={`São ${chars.length} caracteres: role o texto para ler tudo.`} size={11} color="$textMuted" />
         </Box>
       ) : null}
+      {warnings(p.scope).map((w) => <Label key={w} text={w} size={11} color="$yellow" wrap lines={2} />)}
     </Box>
   );
 }

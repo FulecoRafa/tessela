@@ -11,7 +11,7 @@ trust = "system"
 
 [surfaces.prompt]
 entry = "src/prompt.tsx"
-capabilities = ["provider:permissions"]
+capabilities = ["provider:permissions", "context"]
 
 [surfaces.window]
 entry = "src/window.tsx"
