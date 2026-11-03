@@ -22,7 +22,8 @@
 //! Other crates (GPUI, zbus...) only log warnings. An app the system started has
 //! no terminal: its stderr is `stderr.log` in its runtime directory.
 //!
-//! `TESSELA_DEVTOOLS=1` is `--devtools` for this run and for what it starts.
+//! `TESSELA_DEVTOOLS=1` is `--devtools` for this run and for what it starts;
+//! `TESSELA_HEADLESS=1` likewise for `--headless`.
 
 mod broker;
 mod confine;
@@ -67,7 +68,7 @@ tessela permissions list|trace|pending|decide ID once|always|deny|revoke APP PRO
 tessela settings list|set SPACE KEY JSON|reset SPACE KEY [--system]
 tessela devtools [--project NAME] <command>   (tessela devtools --help)
 
-TESSELA_DEVTOOLS=1 is --devtools for a run and for every app it starts.
+TESSELA_DEVTOOLS=1 is --devtools for a run and for every app it starts; TESSELA_HEADLESS=1 likewise.
 An app started by the system writes its stderr to stderr.log in its runtime directory.";
 
 /// Set when running with --devtools: log lines also go to its console.
@@ -169,6 +170,7 @@ fn run_args(mut it: impl Iterator<Item = String>) -> anyhow::Result<RunArgs> {
     // A whole session: what the runner starts inherits it, and nobody passes
     // flags to an app that started for an intent.
     a.devtools |= std::env::var("TESSELA_DEVTOOLS").as_deref() == Ok("1");
+    a.headless |= std::env::var("TESSELA_HEADLESS").as_deref() == Ok("1");
     Ok(a)
 }
 

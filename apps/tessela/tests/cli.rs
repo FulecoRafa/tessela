@@ -96,6 +96,9 @@ impl World {
             .env("TESSELA_APPS", self.dir.join("apps"))
             .env("TESSELA_SYSTEM_APPS", self.dir.join("system"))
             .env_remove("TESSELA_DEVTOOLS")
+            // What the registry starts, too: these tests are about logs and words,
+            // and a machine running them may have no display to open a window on.
+            .env("TESSELA_HEADLESS", "1")
             .stdin(Stdio::null());
         c
     }

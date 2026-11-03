@@ -158,7 +158,7 @@ Permissões saíram da fase 4 e vieram com os providers, como a ADR 0024 pede. A
   runtime do app (`$XDG_RUNTIME_DIR/tessela/<app>/`, ou `<app>.widget-<nome>/`). O arquivo
   recomeça a cada partida e fica em torno de 1 MiB. Um widget sob uma shell aberta num
   terminal escreve no terminal. `TESSELA_DEVTOOLS=1` no ambiente vale por `--devtools`
-  e é herdado pelo que o runner abre: `tessela devtools --project files` alcança um app
+  (e `TESSELA_HEADLESS=1` por `--headless`) e é herdado pelo que o runner abre: `tessela devtools --project files` alcança um app
   aberto por um intent, e `--project files.widget-recent` um widget. Quem é aberto pelo
   broker herda o ambiente do broker, não o de quem pediu.
 
