@@ -1,0 +1,522 @@
+//! The gate as a guest meets it: real `tessela broker` and `tessela gate`
+//! processes, a raw socket in the runner's place, a provider that only records
+//! what reaches it, and this test answering in Settings' place.
+
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+const NOTES: &str = r#"
+name = "notes"
+trust = "confined"
+
+[surfaces.window]
+entry = "src/window.tsx"
+capabilities = ["provider:notes"]
+
+[plugins.notes]
+command = ["./provider"]
+services = ["notes"]
+
+[provider]
+name = "notes"
+
+[provider.permissions."notes.read"]
+title = "Ler suas notas"
+scoped = true
+scope_arg = "notebook"
+
+[provider.permissions."notes.index"]
+title = "Ver os cadernos"
+
+[provider.methods]
+list = "notes.read"
+count = "notes.index"
+
+[provider.topics]
+notebooks = "notes.index"
+"#;
+
+type Received = Arc<Mutex<Vec<Value>>>;
+
+struct World {
+    dir: PathBuf,
+    children: Vec<Child>,
+    received: Received,
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        for child in &mut self.children {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !ready() {
+        assert!(Instant::now() < deadline, "never happened: {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Records every line. `crash` ends the connection without answering, `noisy`
+/// also answers something nobody asked.
+fn provider(path: &Path, received: Received) {
+    let listener = UnixListener::bind(path).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let received = received.clone();
+            std::thread::spawn(move || {
+                let mut out = stream.try_clone().unwrap();
+                for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    received.lock().unwrap().push(request.clone());
+                    let id = request["id"].clone();
+                    let reply = match (request["op"].as_str().unwrap(), request["method"].as_str()) {
+                        (_, Some("crash")) => return,
+                        (_, Some("noisy")) => {
+                            writeln!(out, "{}", json!({ "id": 999_999, "result": "unasked" })).unwrap();
+                            json!({ "id": id, "result": "ok" })
+                        }
+                        ("subscribe", _) => json!({ "id": id, "event": ["casa"] }),
+                        ("call", _) => json!({ "id": id, "result": request["args"] }),
+                        _ => json!({ "id": id, "result": null }),
+                    };
+                    let _ = writeln!(out, "{reply}");
+                }
+            });
+        }
+    });
+}
+
+impl World {
+    fn new(manifest: &str) -> Self {
+        static WORLDS: AtomicU32 = AtomicU32::new(0);
+        // Short: a socket path has about 100 bytes on macOS.
+        let dir = PathBuf::from(format!("/tmp/tg{}-{}", std::process::id(), WORLDS.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&dir);
+        for sub in ["apps/notes", "run", "state", "services", "gated"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        std::fs::write(dir.join("apps/notes/tessela.toml"), manifest).unwrap();
+        let received: Received = Arc::default();
+        provider(&dir.join("gated/notes.sock"), received.clone());
+
+        let command = |dir: &Path| {
+            let mut c = Command::new(env!("CARGO_BIN_EXE_tessela"));
+            c.env("XDG_RUNTIME_DIR", dir.join("run"))
+                .env("XDG_STATE_HOME", dir.join("state"))
+                .env("XDG_DATA_HOME", dir.join("data"))
+                .env("TESSELA_APPS", dir.join("apps"))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            c
+        };
+        let broker = command(&dir).arg("broker").spawn().unwrap();
+        let socket = dir.join("run/tessela/broker.sock");
+        wait_for("the broker", || UnixStream::connect(&socket).is_ok());
+        let mut settings = UnixStream::connect(&socket).unwrap();
+        writeln!(settings, r#"{{"op":"watch"}}"#).unwrap();
+        // Being connected makes the broker take this for Settings.
+        std::thread::spawn(move || std::io::copy(&mut settings, &mut std::io::sink()));
+        let mut world = Self { dir, children: vec![broker], received };
+        let gate = command(&world.dir)
+            .arg("gate")
+            .arg(world.dir.join("apps/notes"))
+            .env("TESSELA_APP", "notes")
+            .env("TESSELA_SERVICES_DIR", world.dir.join("services"))
+            .env("TESSELA_GATE_UPSTREAM", world.dir.join("gated"))
+            .spawn()
+            .unwrap();
+        world.children.push(gate);
+        wait_for("the gate", || UnixStream::connect(world.dir.join("services/notes.sock")).is_ok());
+        world
+    }
+
+    fn broker(&self, request: Value) -> Value {
+        let mut conn = UnixStream::connect(self.dir.join("run/tessela/broker.sock")).unwrap();
+        writeln!(conn, "{request}").unwrap();
+        let mut line = String::new();
+        BufReader::new(conn).read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    fn state(&self) -> Value {
+        self.broker(json!({ "op": "state" }))
+    }
+
+    /// Whatever the user is being asked about `permission`, once it shows up.
+    fn asked(&self, permission: &str, scope: &str) -> Value {
+        let mut found = Value::Null;
+        wait_for(&format!("a prompt for {permission} {scope}"), || {
+            let state = self.state();
+            let pending = state["pending"].as_array().cloned().unwrap_or_default();
+            match pending.into_iter().find(|p| p["permission"] == permission && p["scope"] == scope) {
+                Some(p) => {
+                    found = p;
+                    true
+                }
+                None => false,
+            }
+        });
+        found
+    }
+
+    fn answer(&self, permission: &str, scope: &str, decision: &str) -> Value {
+        let asked = self.asked(permission, scope);
+        self.broker(json!({ "op": "decide", "id": asked["id"], "decision": decision }));
+        asked
+    }
+
+    fn nothing_pending(&self) -> bool {
+        self.state()["pending"].as_array().is_none_or(Vec::is_empty)
+    }
+
+    fn revoke(&self, permission: &str, scope: &str) {
+        self.broker(json!({ "op": "revoke", "app": "notes", "provider": "notes", "permission": permission, "scope": scope }));
+    }
+
+    fn received(&self) -> Vec<Value> {
+        self.received.lock().unwrap().clone()
+    }
+
+    fn methods_received(&self) -> Vec<String> {
+        self.received().iter().filter_map(|r| r["method"].as_str().map(Into::into)).collect()
+    }
+
+    fn guest(&self) -> Guest {
+        let stream = UnixStream::connect(self.dir.join("services/notes.sock")).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        Guest { out: stream.try_clone().unwrap(), lines: BufReader::new(stream), early: Vec::new(), ids: 0 }
+    }
+}
+
+struct Guest {
+    out: UnixStream,
+    lines: BufReader<UnixStream>,
+    early: Vec<Value>,
+    ids: u64,
+}
+
+impl Guest {
+    fn send(&mut self, op: Value) -> u64 {
+        self.ids += 1;
+        let mut request = op;
+        request["id"] = json!(self.ids);
+        writeln!(self.out, "{request}").unwrap();
+        self.ids
+    }
+
+    fn call(&mut self, method: &str, args: Value) -> u64 {
+        self.send(json!({ "op": "call", "method": method, "args": args }))
+    }
+
+    fn next(&mut self) -> Option<Value> {
+        let mut line = String::new();
+        match self.lines.read_line(&mut line) {
+            Ok(0) => None,
+            Ok(_) => Some(serde_json::from_str(&line).unwrap()),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => panic!("nothing came and it did not close"),
+            Err(_) => None,
+        }
+    }
+
+    fn reply(&mut self, id: u64) -> Value {
+        if let Some(at) = self.early.iter().position(|r| r["id"] == id) {
+            return self.early.remove(at);
+        }
+        loop {
+            let reply = self.next().unwrap_or_else(|| panic!("connection closed waiting for {id}"));
+            if reply["id"] == id {
+                return reply;
+            }
+            self.early.push(reply);
+        }
+    }
+
+    fn closed(&mut self) -> bool {
+        loop {
+            match self.next() {
+                None => return true,
+                Some(reply) => self.early.push(reply),
+            }
+        }
+    }
+}
+
+fn denied(reply: &Value) -> bool {
+    reply["error"].as_str().is_some_and(|e| e.starts_with("denied"))
+}
+
+#[test]
+fn what_the_manifest_does_not_map_never_reaches_the_provider() {
+    let w = World::new(NOTES);
+    let mut guest = w.guest();
+    let id = guest.call("wipe", json!({ "notebook": "casa" }));
+    assert!(denied(&guest.reply(id)));
+    let id = guest.send(json!({ "op": "get", "path": "secrets" }));
+    assert!(denied(&guest.reply(id)));
+    let id = guest.send(json!({ "op": "subscribe", "path": "secrets" }));
+    assert!(denied(&guest.reply(id)));
+    assert!(w.nothing_pending(), "nothing to ask about");
+
+    let id = guest.send(json!({ "op": "describe" }));
+    let description = guest.reply(id);
+    assert_eq!(description["result"]["methods"], json!(["count", "list"]));
+    assert_eq!(description["result"]["paths"], json!(["notebooks"]));
+    assert!(w.received().is_empty(), "{:?}", w.received());
+
+    wait_for("the refusal in the trace", || {
+        let trace = w.state()["trace"].to_string();
+        trace.contains("wipe") && trace.contains("not declared")
+    });
+}
+
+#[test]
+fn deny_stops_it_here_allow_lets_it_through_revoke_asks_again() {
+    let w = World::new(NOTES);
+    let mut guest = w.guest();
+
+    let id = guest.call("list", json!({ "notebook": "casa" }));
+    let asked = w.answer("notes.read", "casa", "deny");
+    assert_eq!(asked["title"], "Ler suas notas", "the title the manifest declares");
+    assert_eq!(asked["provider"], "notes");
+    assert_eq!(asked["app"], "notes");
+    assert!(denied(&guest.reply(id)));
+    assert!(w.received().is_empty(), "{:?}", w.received());
+
+    let id = guest.call("list", json!({ "notebook": "casa" }));
+    assert!(denied(&guest.reply(id)), "a saved no needs no prompt");
+    w.revoke("notes.read", "casa");
+
+    let id = guest.call("list", json!({ "notebook": "casa" }));
+    w.answer("notes.read", "casa", "once");
+    assert_eq!(guest.reply(id)["result"]["notebook"], "casa");
+    assert_eq!(w.methods_received(), ["list"]);
+
+    let id = guest.call("list", json!({ "notebook": "casa" }));
+    w.answer("notes.read", "casa", "always");
+    assert_eq!(guest.reply(id)["result"]["notebook"], "casa");
+    let id = guest.call("list", json!({ "notebook": "casa" }));
+    assert_eq!(guest.reply(id)["result"]["notebook"], "casa", "asks no more");
+    assert_eq!(w.methods_received().len(), 3);
+
+    w.revoke("notes.read", "casa");
+    let id = guest.call("list", json!({ "notebook": "casa" }));
+    w.answer("notes.read", "casa", "deny");
+    assert!(denied(&guest.reply(id)));
+    assert_eq!(w.methods_received().len(), 3, "the revocation holds from the next call");
+}
+
+#[test]
+fn the_scope_is_what_the_provider_will_read_and_a_grant_covers_only_it() {
+    let w = World::new(NOTES);
+    let mut guest = w.guest();
+    let id = guest.call("list", json!({ "notebook": "/a" }));
+    w.answer("notes.read", "/a", "always");
+    guest.reply(id);
+    let id = guest.call("list", json!({ "notebook": "/a/b" }));
+    guest.reply(id);
+    assert_eq!(w.received().len(), 2, "a grant covers what is below it");
+
+    // Beside it, not below it.
+    let id = guest.call("list", json!({ "notebook": "/ab" }));
+    w.answer("notes.read", "/ab", "deny");
+    assert!(denied(&guest.reply(id)));
+    // Through it and out.
+    let id = guest.call("list", json!({ "notebook": "/a/../b" }));
+    assert!(denied(&guest.reply(id)));
+    // Not the declared argument, or not one that can be a scope.
+    for args in [json!(null), json!(["/a"]), json!("/a"), json!({ "path": "/a" }), json!({ "notebook": 1 }), json!({ "notebook": ["/a"] }), json!({ "notebook": "" })] {
+        let id = guest.call("list", args.clone());
+        assert!(denied(&guest.reply(id)), "{args}");
+    }
+    assert_eq!(w.received().len(), 2, "{:?}", w.received());
+    assert!(w.nothing_pending());
+}
+
+#[test]
+fn a_key_given_twice_reaches_the_provider_as_what_was_checked() {
+    let w = World::new(NOTES);
+    let mut guest = w.guest();
+    let id = guest.call("list", json!({ "notebook": "b" }));
+    w.answer("notes.read", "b", "always");
+    guest.reply(id);
+
+    // A parser that keeps the first key would read `a`, which nobody allowed.
+    let line = r#"{"id":100,"op":"call","method":"list","args":{"notebook":"a","notebook":"b"}}"#;
+    writeln!(guest.out, "{line}").unwrap();
+    guest.reply(100);
+    assert_eq!(w.received().last().unwrap()["args"], json!({ "notebook": "b" }));
+
+    // The other way round is asked about as `a`, and refused, and never sent.
+    let line = r#"{"id":101,"op":"call","method":"list","args":{"notebook":"b","notebook":"a"}}"#;
+    writeln!(guest.out, "{line}").unwrap();
+    w.answer("notes.read", "a", "deny");
+    assert!(denied(&guest.reply(101)));
+    assert_eq!(w.received().len(), 2);
+
+    // Two methods: whatever the parser makes of it, `wipe` does not go through.
+    let line = r#"{"id":102,"op":"call","method":"count","method":"wipe","args":{}}"#;
+    writeln!(guest.out, "{line}").unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!w.methods_received().iter().any(|m| m == "wipe"));
+}
+
+#[test]
+fn a_grant_under_the_same_name_given_to_another_provider_is_not_this_ones() {
+    let manifest = NOTES.replace("notes.read", "files.read");
+    let w = World::new(&manifest);
+    let grant = json!({ "op": "grant", "app": "notes", "provider": "files", "permission": "files.read", "scope": "/" });
+    w.broker(grant);
+    let saved = json!({ "op": "decided", "app": "notes", "provider": "files", "permission": "files.read", "scope": "/x" });
+    assert_eq!(w.broker(saved)["allow"], true);
+
+    let mut guest = w.guest();
+    let id = guest.call("list", json!({ "notebook": "/x" }));
+    let asked = w.answer("files.read", "/x", "deny");
+    assert_eq!(asked["provider"], "notes", "the prompt says who is really asking");
+    assert!(denied(&guest.reply(id)));
+    assert!(w.received().is_empty());
+}
+
+#[test]
+fn a_provider_that_crashes_fails_the_call_and_not_the_gate() {
+    let manifest = NOTES.replace("count = \"notes.index\"", "count = \"notes.index\"\ncrash = \"notes.index\"\nnoisy = \"notes.index\"");
+    let w = World::new(&manifest);
+    let mut guest = w.guest();
+    guest.call("crash", json!({}));
+    w.answer("notes.index", "", "always");
+    assert!(guest.closed(), "the runner has to find out: it fails what is pending");
+
+    // Answers nobody asked for stay with the gate.
+    let mut guest = w.guest();
+    let id = guest.call("noisy", json!({}));
+    assert_eq!(guest.reply(id)["result"], "ok");
+    let id = guest.call("count", json!({}));
+    assert_eq!(guest.reply(id)["id"], id);
+    assert!(guest.early.is_empty(), "{:?}", guest.early);
+}
+
+#[test]
+fn a_line_too_long_ends_that_connection_and_only_that() {
+    let w = World::new(NOTES);
+    let mut other = w.guest();
+    let mut guest = w.guest();
+    let huge = "x".repeat(2 << 20);
+    let _ = writeln!(guest.out, r#"{{"id":1,"op":"call","method":"list","args":{{"notebook":"a","blob":"{huge}"}}}}"#);
+    assert!(guest.closed());
+    assert!(w.received().is_empty());
+    assert!(w.nothing_pending());
+
+    let mut garbage = w.guest();
+    writeln!(garbage.out, "not json").unwrap();
+    assert!(garbage.closed());
+
+    // Long but under the limit is the provider's to take.
+    let id = other.call("list", json!({ "notebook": "a", "blob": "x".repeat(1 << 19) }));
+    w.answer("notes.read", "a", "always");
+    assert_eq!(other.reply(id)["result"]["blob"].as_str().unwrap().len(), 1 << 19);
+}
+
+#[test]
+fn a_call_waiting_for_the_user_holds_up_only_its_own_kind() {
+    let w = World::new(NOTES);
+    let mut guest = w.guest();
+    let id = guest.call("count", json!({}));
+    w.answer("notes.index", "", "always");
+    guest.reply(id);
+
+    let waiting = guest.call("list", json!({ "notebook": "casa" }));
+    w.asked("notes.read", "casa");
+    let passing = guest.call("count", json!({}));
+    assert_eq!(guest.reply(passing)["id"], passing);
+    assert!(!w.methods_received().iter().any(|m| m == "list"));
+
+    w.answer("notes.read", "casa", "once");
+    assert_eq!(guest.reply(waiting)["id"], waiting);
+}
+
+#[test]
+fn calls_of_one_kind_keep_their_order() {
+    let w = World::new(NOTES);
+    let mut guest = w.guest();
+    let ids: Vec<u64> = (0..5).map(|n| guest.call("list", json!({ "notebook": "casa", "n": n }))).collect();
+    w.answer("notes.read", "casa", "always");
+    for id in ids {
+        guest.reply(id);
+    }
+    let order: Vec<i64> = w.received().iter().map(|r| r["args"]["n"].as_i64().unwrap()).collect();
+    assert_eq!(order, [0, 1, 2, 3, 4]);
+}
+
+#[test]
+fn a_subscription_lasts_as_long_as_its_permission() {
+    let w = World::new(NOTES);
+    let mut guest = w.guest();
+    let id = guest.send(json!({ "op": "subscribe", "path": "notebooks" }));
+    w.answer("notes.index", "", "always");
+    assert_eq!(guest.reply(id)["event"], json!(["casa"]));
+
+    w.revoke("notes.index", "");
+    assert!(guest.closed(), "revoking ends what is already running");
+
+    // As the runner would: it comes back and subscribes again, which asks again.
+    let mut guest = w.guest();
+    let id = guest.send(json!({ "op": "subscribe", "path": "notebooks" }));
+    w.answer("notes.index", "", "deny");
+    assert!(denied(&guest.reply(id)));
+    assert_eq!(w.received().iter().filter(|r| r["op"] == "subscribe").count(), 1);
+}
+
+#[test]
+fn unsubscribing_goes_after_a_subscribe_still_waiting() {
+    let w = World::new(NOTES);
+    let mut guest = w.guest();
+    let sub = guest.send(json!({ "op": "subscribe", "path": "notebooks" }));
+    w.asked("notes.index", "");
+    let gone = guest.send(json!({ "op": "unsubscribe", "sub": sub }));
+    w.answer("notes.index", "", "once");
+    assert_eq!(guest.reply(gone)["id"], gone);
+    let received = w.received();
+    let ops: Vec<&str> = received.iter().map(|r| r["op"].as_str().unwrap()).collect();
+    assert_eq!(ops, ["subscribe", "unsubscribe"]);
+}
+
+#[test]
+fn asked_by_an_app_trusted_it_passes_and_the_map_still_holds() {
+    let manifest = NOTES.replace("trust = \"confined\"", "trust = \"trusted\"");
+    let w = World::new(&manifest);
+    let mut guest = w.guest();
+    let id = guest.call("list", json!({ "notebook": "casa" }));
+    assert_eq!(guest.reply(id)["result"]["notebook"], "casa");
+    let id = guest.call("wipe", json!({}));
+    assert!(denied(&guest.reply(id)));
+    assert_eq!(w.methods_received(), ["list"]);
+}
+
+#[test]
+fn a_watcher_that_stops_reading_stops_nothing() {
+    let w = World::new(NOTES);
+    let mut stuck = UnixStream::connect(w.dir.join("run/tessela/broker.sock")).unwrap();
+    writeln!(stuck, r#"{{"op":"watch"}}"#).unwrap();
+    let mut guest = w.guest();
+    for _ in 0..200 {
+        let id = guest.call("wipe", json!({ "blob": "x".repeat(200) }));
+        assert!(denied(&guest.reply(id)));
+    }
+    let id = guest.call("list", json!({ "notebook": "casa" }));
+    w.answer("notes.read", "casa", "once");
+    assert_eq!(guest.reply(id)["result"]["notebook"], "casa");
+}
