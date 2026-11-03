@@ -195,6 +195,12 @@ fn valid_name(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+/// Whether a capability takes a guest to the service called `service`: by
+/// either of its two names, or by a wildcard (`Grants::allows`).
+fn reaches(capability: &str, service: &str) -> bool {
+    matches!(capability.split_once(':'), Some(("provider" | "service", s)) if s == service || s == "*")
+}
+
 fn inside_project(entry: &str) -> bool {
     !entry.starts_with('/') && !entry.split('/').any(|c| c == "..")
 }
@@ -278,11 +284,7 @@ impl Project {
                 "id '{id}' must look like org.example.App"
             );
         }
-        let asks = |what: &str| p.surfaces.values().any(|s| s.capabilities.iter().any(|c| c == what));
-        anyhow::ensure!(
-            !asks("provider:permissions") || p.trust == Trust::System,
-            "only a system app can use provider:permissions: it is how decisions get made"
-        );
+        p.check_capabilities()?;
         if p.trust == Trust::System {
             let real = dir.canonicalize()?;
             anyhow::ensure!(
@@ -342,6 +344,20 @@ impl Project {
         }
         p.root = root;
         Ok(p)
+    }
+
+    /// Over what the surfaces ask and what the widgets ask, which become
+    /// surfaces under `--widget`.
+    fn check_capabilities(&self) -> anyhow::Result<()> {
+        let surfaces = self.surfaces.values().map(|s| &s.capabilities);
+        let widgets = self.widgets.iter().map(|w| &w.capabilities);
+        for c in surfaces.chain(widgets).flatten() {
+            anyhow::ensure!(
+                !reaches(c, "permissions") || self.trust == Trust::System,
+                "only a system app can use {c}: it reaches the permissions provider, which is how decisions get made"
+            );
+        }
+        Ok(())
     }
 
     /// Starts the official providers the surfaces ask for, as plugins of this
@@ -407,7 +423,7 @@ impl Project {
             },
         )]);
         self.instance = Some(format!("widget-{name}"));
-        Ok(())
+        self.check_capabilities()
     }
 
     /// The projects installed on this system (docs/adr/0024): under
@@ -503,10 +519,11 @@ mod tests {
     use super::*;
 
     fn project(toml: &str) -> anyhow::Result<Project> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
             "tessela-project-{}-{}",
             std::process::id(),
-            toml.len()
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("tessela.toml"), toml).unwrap();
@@ -569,6 +586,31 @@ mod tests {
             "name = \"q\"\n[surfaces]\n[[intents]]\nname = \"i\"\ntitle = \"I\"\nparams = { a = \"date\" }\n",
         );
         assert!(bad.unwrap_err().to_string().contains("unknown type"));
+    }
+
+    #[test]
+    fn only_a_system_app_reaches_the_permissions_provider() {
+        for cap in ["provider:permissions", "service:permissions", "provider:*", "service:*"] {
+            for trust in ["trusted", "confined"] {
+                let surface = format!("name = \"p\"\ntrust = \"{trust}\"\n[surfaces.a]\nentry = \"a.tsx\"\ncapabilities = [\"{cap}\"]\n");
+                assert!(project(&surface).is_err(), "surface, {trust}, {cap}");
+                let widget = format!(
+                    "name = \"p\"\ntrust = \"{trust}\"\n[surfaces]\n[[widgets]]\nname = \"w\"\ntitle = \"w\"\nentry = \"w.tsx\"\ncapabilities = [\"{cap}\"]\n"
+                );
+                assert!(project(&widget).is_err(), "widget, {trust}, {cap}");
+            }
+        }
+        assert!(project("name = \"p\"\n[surfaces.a]\nentry = \"a.tsx\"\ncapabilities = [\"service:audio\"]\n").is_ok());
+    }
+
+    #[test]
+    fn a_widget_run_is_checked_too() {
+        let mut p = project(
+            "name = \"p\"\n[surfaces]\n[[widgets]]\nname = \"w\"\ntitle = \"w\"\nentry = \"w.tsx\"\ncapabilities = [\"service:audio\"]\n",
+        )
+        .unwrap();
+        p.widgets[0].capabilities = vec!["service:permissions".into()];
+        assert!(p.only_widget("w").is_err());
     }
 
     #[test]
