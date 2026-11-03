@@ -166,10 +166,28 @@ const SYSTEM: [&str; 13] = [
 /// Devices anything may open; none of them holds anything.
 const HARMLESS: [&str; 4] = ["/dev/null", "/dev/zero", "/dev/urandom", "/dev/random"];
 
-/// All of `/proc` lets it read the command line of every process, and the kernel's
-/// list of sockets. Rules on what is under it hold while the kernel keeps those
-/// entries, so [`Ruleset`] keeps them open.
-const PROC: [&str; 5] = ["/proc/self", "/proc/cpuinfo", "/proc/meminfo", "/proc/stat", "/proc/sys/kernel/hostname"];
+/// All of `/proc` lets it read the command line of every process, and so does all
+/// of `/proc/self` for the machine's sockets, its `net` being theirs (and in `task`
+/// again). Rules on what is under it hold while the kernel keeps those entries, so
+/// [`Ruleset`] keeps them open.
+const PROC: [&str; 16] = [
+    "/proc/self/auxv",
+    "/proc/self/cgroup",
+    "/proc/self/cmdline",
+    "/proc/self/comm",
+    "/proc/self/fd",
+    "/proc/self/fdinfo",
+    "/proc/self/limits",
+    "/proc/self/maps",
+    "/proc/self/mountinfo",
+    "/proc/self/stat",
+    "/proc/self/statm",
+    "/proc/self/status",
+    "/proc/cpuinfo",
+    "/proc/meminfo",
+    "/proc/stat",
+    "/proc/sys/kernel/hostname",
+];
 
 fn env_path(var: &str) -> Option<PathBuf> {
     std::env::var_os(var).filter(|v| !v.is_empty()).map(PathBuf::from)
