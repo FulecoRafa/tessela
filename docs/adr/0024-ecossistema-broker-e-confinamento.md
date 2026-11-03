@@ -88,6 +88,18 @@ e capacidades novas pedem consentimento de novo, como previsto na ADR 0004. Uma
 cópia de desenvolvimento (`farol dev`, `--name`) tem identidade própria e não
 herda permissões.
 
+Enquanto o id de instalação não existe, a identidade é o nome, ligado à pasta de
+onde ele foi instalado. `tessela run` recusa um manifesto cujo nome pertence a um
+app instalado em outra pasta: quem desenvolve uma cópia dele usa `--name`. `global`
+não é nome de ninguém, `settings` só de um app do sistema, e as pastas do sistema
+são lidas primeiro. Permissões e preferências continuam guardadas por nome: um app
+desinstalado deixa as dele para quem tomar o nome depois.
+
+Um app confinado pede só `context`, `state`, `timer`, `provider:files` e
+`provider:settings`, e importa só do próprio projeto e dos pacotes. O resto é
+recusado ao carregar, em superfícies e widgets. Curingas (`service:*`,
+`provider:*`) e o provider de permissões são só de apps do sistema.
+
 O protocolo ganha uma negociação de versão, e o broker carimba cada chamada com
 `caller`. O nível confiável pode continuar falando direto com seus sockets: ele
 tem esse poder de qualquer forma, e a ADR não finge o contrário.
