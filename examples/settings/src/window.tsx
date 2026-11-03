@@ -24,6 +24,16 @@ function Row(p: { title: string; children: Child }) {
   );
 }
 
+// Trying again only helps when the store is busy: a person should not be told
+// to wait for a file that will never take it.
+function notDone(what: string, error?: string) {
+  const e = error ?? "";
+  if (e.includes("does not take")) return `${what}: este campo não aceita esse valor.`;
+  if (e.includes("locked") || e.includes("busy")) return `${what}: as configurações estão em uso. Tente de novo em instantes.`;
+  if (e.includes("readonly")) return `${what}: o arquivo das configurações não aceita escrita.`;
+  return e ? `${what}: ${e}` : `${what}.`;
+}
+
 function Control(p: { space: string; field: Field }) {
   const { space, field } = p;
   const id = `${space}/${field.key}`;
@@ -32,8 +42,7 @@ function Control(p: { space: string; field: Field }) {
     permissions.setSetting(space, field.key, v, (r) => {
       if (r.ok) return;
       log(`setting ${id} not saved: ${r.error}`);
-      const fits = !(r.error ?? "").includes("does not take");
-      refused.set({ id, why: fits ? "Não foi salvo. Tente de novo em instantes." : "Não foi salvo: este campo não aceita esse valor." });
+      refused.set({ id, why: notDone("Não foi salvo", r.error) });
     });
   };
   // Below the control: above it, a field would be drawn anew and lose what was typed.
@@ -80,12 +89,21 @@ function Control(p: { space: string; field: Field }) {
 }
 
 function Settings(p: { tab: Tab }) {
+  const reset = (space: string, key: string) => {
+    const id = `${space}/${key}`;
+    refused.set(null);
+    permissions.resetSetting(space, key, (r) => {
+      if (r.ok) return;
+      log(`setting ${id} not reset: ${r.error}`);
+      refused.set({ id, why: notDone("Não voltou ao padrão", r.error) });
+    });
+  };
   return (
     <Box direction="column" gap={4}>
       {p.tab.fields.map((f) => (
         <Row key={f.key} title={f.title}>
           <Control space={p.tab.space} field={f} />
-          {f.layer === "user" ? <ActionButton label="Padrão" onClick={() => permissions.resetSetting(p.tab.space, f.key)} /> : null}
+          {f.layer === "user" ? <ActionButton label="Padrão" onClick={() => reset(p.tab.space, f.key)} /> : null}
         </Row>
       ))}
     </Box>
