@@ -209,13 +209,15 @@ impl Module for Intents {
                     .ok_or_else(|| format!("intent '{name}' is not declared in tessela.toml"))?;
                 intent.check(&args["params"])?;
                 // The app may have to start: not on the guest's thread.
-                let (app, name, params) = (self.app.clone(), name.to_string(), args["params"].clone());
+                let (app, name, params, sink) = (self.app.clone(), name.to_string(), args["params"].clone(), cx.sink());
                 std::thread::Builder::new()
                     .name("intent".into())
                     .spawn(move || {
-                        if let Err(e) = deliver_or_start(&app, &name, &params) {
+                        let error = deliver_or_start(&app, &name, &params).err();
+                        if let Some(e) = &error {
                             log::warn!("intent {name}: {e}");
                         }
+                        sink.send(Inbound::Ended { called: "intents.run".into(), error });
                     })
                     .map_err(|e| e.to_string())?;
                 Ok(Value::Null)

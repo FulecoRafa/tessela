@@ -250,9 +250,11 @@ impl Module for UnixServices {
                                 }
                                 // Nobody is listening, and it should not vanish.
                                 None => {
-                                    if let Err(e) = result {
+                                    let error = result.err();
+                                    if let Some(e) = &error {
                                         log::warn!("{called}: {e}");
                                     }
+                                    sink.send(Inbound::Ended { called: called.clone(), error });
                                 }
                             }
                         }

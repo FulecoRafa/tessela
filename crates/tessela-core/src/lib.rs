@@ -92,6 +92,9 @@ pub enum Inbound {
     /// Call a handler given to [`ModuleCx::detach`], once, then release it
     /// (call results).
     Reply { f: FnId, value: Value },
+    /// A call no handler waits for ended. Runs nothing: the guest asked not to
+    /// know, and this is for whoever watches (a probe).
+    Ended { called: String, error: Option<String> },
     /// A resource finished on its own (a one-shot timer fired): stop counting
     /// it against the quota. The module is not asked to release it.
     Finished(ResourceRef),
@@ -638,6 +641,7 @@ impl Instance {
                 core.release_fn(f);
                 r.map(|_| ())
             }
+            Inbound::Ended { .. } => Ok(()),
             Inbound::Finished(r) => {
                 self.ctx.core.borrow_mut().finish_resource(r);
                 Ok(())

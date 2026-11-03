@@ -626,6 +626,7 @@ impl Probe for Devtools {
             Inbound::Callback { f, value } | Inbound::Reply { f, value } => {
                 ("callback", json!({ "fn": f, "value": value }))
             }
+            Inbound::Ended { called, error } => ("ended", json!({ "called": called, "error": error })),
             Inbound::Finished(r) => ("finished", json!({ "module": r.module, "key": r.key })),
         };
         let rec = json!({ "surface": Self::name(&st, slot), "kind": kind, "detail": detail, "ms": ms(took), "error": error });
