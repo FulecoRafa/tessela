@@ -177,9 +177,11 @@ const INPUT_PROPS: &[PropSpec] = &[
     opt("secret", PropType::Bool),
     opt("on_change", TEXT_EVENT),
     opt("on_submit", TEXT_EVENT),
-    // Keys the field does not edit with: arrows, Tab, Escape, Page Up/Down,
-    // modified Enter and Ctrl/Alt/Super chords, as "up", "shift+tab",
-    // "ctrl+c". With it set, Escape no longer just unfocuses.
+    // Keys the field does not edit with: up and down, Tab, Escape, Page
+    // Up/Down, modified Enter and the Ctrl/Alt/Super chords that are not its
+    // own, as "up", "shift+tab", "ctrl+n". The caret keys, Ctrl+A and the
+    // clipboard stay with the field (see `edit::command`). With it set,
+    // Escape no longer just unfocuses.
     opt("on_key", KEY_EVENT),
 ];
 

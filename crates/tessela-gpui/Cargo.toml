@@ -22,3 +22,6 @@ image.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_linux.workspace = true
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }

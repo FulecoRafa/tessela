@@ -7,6 +7,7 @@
 //! sway, river, Hyprland, KWin, Wayfire, ...).
 
 mod drag;
+mod field;
 mod inspect;
 mod motion;
 mod shell;

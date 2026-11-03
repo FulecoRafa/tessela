@@ -28,11 +28,11 @@ use futures::channel::mpsc::{UnboundedReceiver, unbounded};
 use gpui::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
 use gpui::{
     AnyElement, App, AppContext, AsyncApp, Bounds, Context, DispatchPhase, Div, ElementId, Entity,
-    FocusHandle, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, PathBuilder, Pixels, Render, Rgba,
-    ScrollDelta, ScrollWheelEvent, SharedString, Size, Stateful, StatefulInteractiveElement,
-    Styled, StyledImage, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle,
-    WindowKind, WindowOptions, canvas, div, img, point, prelude::*, px, relative, rgb,
+    FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent,
+    ObjectFit, ParentElement, PathBuilder, Pixels, Render, Rgba, ScrollDelta, ScrollWheelEvent,
+    SharedString, Size, Stateful, StatefulInteractiveElement, Styled, StyledImage, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, canvas, div,
+    img, point, prelude::*, px, relative, rgb,
 };
 use serde_json::{Value, json};
 use tessela_host::{Frame, Renderer, Slot, Surface, Trees, UiEvent};
@@ -42,6 +42,7 @@ use tessela_view::text::{icon, short_error};
 use tessela_view::{CORE, ERROR, Handler, NodeId, Tone, ViewTree};
 
 use crate::drag::{self as drag_out, Press};
+use crate::field;
 use crate::inspect::{InspectCommand, InspectControl, Inspector, WindowInfo};
 use crate::motion::{self, Motion, Params};
 use crate::svg;
@@ -256,15 +257,6 @@ struct Drag {
     sent: f32,
 }
 
-/// Text being edited in an `Input`; the renderer owns it while focused.
-struct InputState {
-    text: String,
-    /// The value last sent to the guest. A `value` prop that differs from it
-    /// was set by the guest itself (cleared after submit, say) and wins.
-    sent: String,
-    focus: FocusHandle,
-}
-
 pub(crate) struct Model {
     slots: Vec<Slot>,
     trees: Trees,
@@ -275,7 +267,7 @@ pub(crate) struct Model {
     dev: bool,
     /// Popup anchors: bounds in their window, written while painting.
     anchors: Rc<RefCell<HashMap<(usize, NodeId), Bounds<Pixels>>>>,
-    inputs: HashMap<(usize, NodeId), InputState>,
+    inputs: field::Inputs,
     drag: Rc<RefCell<Option<Drag>>>,
     /// Time-driven `Slider`s (docs/adr/0021), by node.
     motion: Rc<RefCell<HashMap<(usize, NodeId), Motion>>>,
@@ -522,7 +514,6 @@ struct Draw<'a> {
     m: &'a Model,
     tree: &'a ViewTree,
     slot: usize,
-    model: &'a Entity<Model>,
     /// While inspecting: where each node lands in this window.
     measure: Option<Measure>,
 }
@@ -1150,150 +1141,28 @@ impl Draw<'_> {
 
     fn input(&self, id: NodeId, r: &Retained, window: &mut Window, cx: &mut App) -> AnyElement {
         let p = P(r);
-        let key = (self.slot, id);
-        let state = self.m.inputs.get(&key);
-        let focused = state.is_some_and(|s| s.focus.is_focused(window));
-        let value = p.str("value").unwrap_or_default();
-        let text = match state {
-            Some(s) if focused && s.sent == value => s.text.clone(),
-            Some(s) if s.text != value || s.sent != value => {
-                let (model, adopted) = (self.model.clone(), value.clone());
-                window.defer(cx, move |_, cx| {
-                    model.update(cx, |m, _| {
-                        if let Some(s) = m.inputs.get_mut(&key) {
-                            s.text = adopted.clone();
-                            s.sent = adopted;
-                        }
-                    });
-                });
-                value
-            }
-            _ => value,
+        let props = field::Props {
+            key: (self.slot, id),
+            element_id: eid(self.slot, id),
+            value: p.str("value").unwrap_or_default(),
+            secret: p.bool("secret"),
+            size: p.f32("size").unwrap_or(13.0),
+            color: self
+                .m
+                .color(&p.str("color").unwrap_or_else(|| "$text".into())),
+            placeholder: p.str("placeholder").unwrap_or_default(),
+            placeholder_color: self.m.token_or("textFaint", 0x707a8c),
+            caret: self.m.token_or("yellow", 0xffcc66),
+            autofocus: p.bool("autofocus"),
+            on_change: p.handler("on_change"),
+            on_submit: p.handler("on_submit"),
+            on_key: p.handler("on_key"),
+            send: {
+                let ui = self.ui().clone();
+                Rc::new(move |e| ui.send(e))
+            },
         };
-        let text = if p.bool("secret") {
-            "•".repeat(text.chars().count())
-        } else {
-            text
-        };
-        let size = p.f32("size").unwrap_or(13.0);
-        let color = self
-            .m
-            .color(&p.str("color").unwrap_or_else(|| "$text".into()));
-        let muted = self.m.token_or("textFaint", 0x707a8c);
-        let caret = self.m.token_or("yellow", 0xffcc66);
-        let (on_change, on_submit, on_key) = (p.handler("on_change"), p.handler("on_submit"), p.handler("on_key"));
-        let model = self.model.clone();
-        let ui = self.ui().clone();
-        let initial = p.str("value").unwrap_or_default();
-        let autofocus = p.bool("autofocus");
-        // The focus handle lives in the model so it survives re-renders.
-        let focus = match state {
-            Some(s) => s.focus.clone(),
-            None => {
-                let f = cx.focus_handle();
-                let f2 = f.clone();
-                let init = initial.clone();
-                window.defer(cx, move |window, cx| {
-                    model.update(cx, |m, _| {
-                        m.inputs.entry(key).or_insert(InputState {
-                            text: init.clone(),
-                            sent: init,
-                            focus: f2.clone(),
-                        });
-                    });
-                    if autofocus {
-                        window.focus(&f2, cx);
-                    }
-                });
-                f
-            }
-        };
-        let model = self.model.clone();
-        let shown: AnyElement = if text.is_empty() && !focused {
-            div()
-                .text_color(muted)
-                .child(p.str("placeholder").unwrap_or_default())
-                .into_any_element()
-        } else {
-            div()
-                .flex()
-                .items_center()
-                .text_color(color)
-                .child(text.clone())
-                .when(focused, |d| {
-                    d.child(div().w(px(1.5)).h(px(size * 1.2)).bg(caret))
-                })
-                .into_any_element()
-        };
-        let f = focus.clone();
-        div()
-            .id(eid(self.slot, id))
-            .track_focus(&focus)
-            .flex_grow(1.0)
-            .min_w(px(20.0))
-            .text_size(px(size))
-            .whitespace_nowrap()
-            .overflow_hidden()
-            .cursor_text()
-            .on_click(move |_, window, cx| window.focus(&f, cx))
-            .on_key_down(move |e: &KeyDownEvent, window, cx| {
-                let ks = &e.keystroke;
-                let mods = &ks.modifiers;
-                let chord = mods.control || mods.platform || mods.alt;
-                let mut submit = None;
-                let mut changed = None;
-                let mut pressed = None;
-                // Ctrl+V (Super+V on macOS): one line of the clipboard.
-                let paste = (ks.key == "v" && (mods.control || mods.platform) && !mods.alt)
-                    .then(|| cx.read_from_clipboard().and_then(|c| c.text()))
-                    .flatten()
-                    .map(|t| t.lines().next().unwrap_or_default().to_string());
-                model.update(cx, |m, _| {
-                    let Some(s) = m.inputs.get_mut(&key) else {
-                        return;
-                    };
-                    let before = s.text.clone();
-                    match ks.key.as_str() {
-                        "v" if paste.is_some() => s.text.push_str(paste.as_deref().unwrap_or_default()),
-                        // Ctrl+Backspace, Alt+Backspace, Ctrl+W: the last word.
-                        "backspace" if chord => delete_word(&mut s.text),
-                        "w" if mods.control && !mods.alt && !mods.shift => delete_word(&mut s.text),
-                        "backspace" => {
-                            s.text.pop();
-                        }
-                        "enter" if !chord && !mods.shift => submit = Some(s.text.clone()),
-                        "escape" | "up" | "down" | "tab" | "pageup" | "pagedown" | "enter" => {
-                            pressed = Some(key_name(ks))
-                        }
-                        _ if chord => pressed = Some(key_name(ks)),
-                        _ => {
-                            if let Some(ch) = &ks.key_char {
-                                s.text.push_str(ch);
-                            }
-                        }
-                    }
-                    if s.text != before {
-                        changed = Some(s.text.clone());
-                        s.sent = s.text.clone();
-                    }
-                });
-                if ks.key == "escape" && on_key.is_none() {
-                    window.blur(cx);
-                }
-                if let (Some(v), Some(h)) = (changed, &on_change) {
-                    send(&ui, h, json!({ "value": v }));
-                }
-                if let (Some(v), Some(h)) = (submit, &on_submit) {
-                    send(&ui, h, json!({ "value": v }));
-                }
-                if let (Some(k), Some(h)) = (pressed, &on_key) {
-                    let value = model.read(cx).inputs.get(&key).map(|s| s.text.clone()).unwrap_or_default();
-                    send(&ui, h, json!({ "key": k, "value": value }));
-                }
-                cx.stop_propagation();
-            })
-            .child(shown)
-            .into_any_element()
+        field::input(&self.m.inputs, props, window, cx)
     }
 
     /// Core components, themed.
@@ -1759,7 +1628,6 @@ fn draw_window(
         m,
         tree,
         slot,
-        model,
         measure: m.inspect.active().then(|| {
             measure.borrow_mut().clear();
             measure.clone()
@@ -2175,7 +2043,7 @@ impl Renderer for Shell {
                     images,
                     dev: dev_placement,
                     anchors: Rc::default(),
-                    inputs: HashMap::new(),
+                    inputs: Rc::default(),
                     drag: Rc::default(),
                     motion: Rc::default(),
                     regions: Rc::default(),
@@ -2203,6 +2071,9 @@ impl Renderer for Shell {
                             }
                             let trees = &m.trees;
                             m.motion.borrow_mut().retain(|(slot, node), _| {
+                                trees.tree(*slot).is_some_and(|t| t.get(*node).is_some())
+                            });
+                            m.inputs.borrow_mut().retain(|(slot, node), _| {
                                 trees.tree(*slot).is_some_and(|t| t.get(*node).is_some())
                             });
                             cx.notify();
@@ -2248,30 +2119,4 @@ impl Renderer for Shell {
             });
         Ok(())
     }
-}
-
-/// `ctrl+shift+tab`: modifiers in a fixed order, then the key.
-fn key_name(ks: &gpui::Keystroke) -> String {
-    let m = &ks.modifiers;
-    let mut out = String::new();
-    for (on, name) in [(m.control, "ctrl+"), (m.alt, "alt+"), (m.shift, "shift+"), (m.platform, "super+")] {
-        if on {
-            out.push_str(name);
-        }
-    }
-    out.push_str(&ks.key);
-    out
-}
-
-/// Drop trailing spaces, then the word before them.
-fn delete_word(text: &mut String) {
-    let trimmed = text.trim_end().len();
-    text.truncate(trimmed);
-    let cut = text
-        .char_indices()
-        .rev()
-        .find(|(_, c)| c.is_whitespace() || "/.-_:".contains(*c))
-        .map(|(i, c)| i + c.len_utf8())
-        .unwrap_or(0);
-    text.truncate(if cut == text.len() { cut.saturating_sub(1) } else { cut });
 }
