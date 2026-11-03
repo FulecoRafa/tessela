@@ -64,9 +64,9 @@ function Permissions() {
   return (
     <Box direction="column" gap={4}>
       {all.map((g) => (
-        <Box key={`${g.app}/${g.permission}/${g.scope}`} height={46} padding={[0, 12]} gap={12} align="center" radius={12} hoverBg="$hover">
+        <Box key={`${g.app}/${g.provider}/${g.permission}/${g.scope}`} height={46} padding={[0, 12]} gap={12} align="center" radius={12} hoverBg="$hover">
           <Box direction="column" gap={1} grow>
-            <Label text={`${g.app} · ${g.permission}`} size={13} color="$textBright" />
+            <Label text={`${g.app} · ${g.provider} · ${g.permission}`} size={13} color="$textBright" />
             <Label text={g.scope || "em tudo"} size={11} color="$textFaint" maxWidth={420} />
           </Box>
           <Label text={g.allow ? "permitido" : "negado"} size={11} color={g.allow ? "$green" : "$red"} />

@@ -22,7 +22,9 @@
 //! `{"op":"grant","app","provider","permission","scope"}`, `{"op":"state"}`,
 //! `{"op":"trace","app"}`,
 //! `{"op":"watch"}`, `{"op":"decide","id","decision":"once|always|deny"}`,
-//! `{"op":"revoke","app","permission","scope"}` (no scope: in all of them),
+//! `{"op":"revoke","app","provider","permission","scope"}` (no scope: in all of them),
+//! `{"op":"decided","app","provider","permission","scope"}`,
+//! `{"op":"refused","app","provider","method","permission","scope","why"}`,
 //! `{"op":"settings-watch","app"}`, `{"op":"settings-set","space","key","value","layer"}`,
 //! `{"op":"settings-reset","space","key","layer"}`.
 
@@ -97,11 +99,26 @@ struct Db(Connection);
 impl Db {
     fn open(path: &Path) -> anyhow::Result<Self> {
         let c = open_private(path)?;
+        // Grants used to belong to the permission's name alone, and only `files` asked.
+        let old = c.prepare("PRAGMA table_info(grants)")?.query_map([], |r| r.get::<_, String>(1))?.collect::<Result<Vec<_>, _>>()?;
+        if !old.is_empty() && !old.iter().any(|column| column == "provider") {
+            c.execute_batch(
+                "BEGIN;
+                 ALTER TABLE grants RENAME TO grants_old;
+                 CREATE TABLE grants (
+                    app TEXT NOT NULL, provider TEXT NOT NULL, permission TEXT NOT NULL, scope TEXT NOT NULL,
+                    allow INTEGER NOT NULL, at INTEGER NOT NULL,
+                    PRIMARY KEY (app, provider, permission, scope));
+                 INSERT INTO grants SELECT app, 'files', permission, scope, allow, at FROM grants_old;
+                 DROP TABLE grants_old;
+                 COMMIT;",
+            )?;
+        }
         c.execute_batch(
             "CREATE TABLE IF NOT EXISTS grants (
-                app TEXT NOT NULL, permission TEXT NOT NULL, scope TEXT NOT NULL,
+                app TEXT NOT NULL, provider TEXT NOT NULL, permission TEXT NOT NULL, scope TEXT NOT NULL,
                 allow INTEGER NOT NULL, at INTEGER NOT NULL,
-                PRIMARY KEY (app, permission, scope));
+                PRIMARY KEY (app, provider, permission, scope));
              CREATE TABLE IF NOT EXISTS trace (
                 id INTEGER PRIMARY KEY, at INTEGER NOT NULL, app TEXT NOT NULL,
                 provider TEXT NOT NULL, method TEXT NOT NULL, permission TEXT NOT NULL,
@@ -116,10 +133,11 @@ impl Db {
     }
 
     /// The saved answer for this scope: the nearest grant at or above it wins,
-    /// so a picked folder can sit inside a denied one.
-    fn lookup(&self, app: &str, permission: &str, scope: &str) -> rusqlite::Result<Option<bool>> {
-        let mut q = self.0.prepare_cached("SELECT scope, allow FROM grants WHERE app = ?1 AND permission = ?2")?;
-        let rows = q.query_map(params![app, permission], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))?;
+    /// so a picked folder can sit inside a denied one. A permission belongs to
+    /// its provider: another one using the same name has no grant from this.
+    fn lookup(&self, app: &str, provider: &str, permission: &str, scope: &str) -> rusqlite::Result<Option<bool>> {
+        let mut q = self.0.prepare_cached("SELECT scope, allow FROM grants WHERE app = ?1 AND provider = ?2 AND permission = ?3")?;
+        let rows = q.query_map(params![app, provider, permission], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))?;
         let mut best: Option<(String, bool)> = None;
         for row in rows {
             let (grant, allow) = row?;
@@ -130,16 +148,19 @@ impl Db {
         Ok(best.map(|(_, allow)| allow))
     }
 
-    fn save(&self, app: &str, permission: &str, scope: &str, allow: bool) -> rusqlite::Result<()> {
+    fn save(&self, app: &str, provider: &str, permission: &str, scope: &str, allow: bool) -> rusqlite::Result<()> {
         self.0.execute(
-            "INSERT OR REPLACE INTO grants (app, permission, scope, allow, at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![app, permission, scope, allow, now()],
+            "INSERT OR REPLACE INTO grants (app, provider, permission, scope, allow, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![app, provider, permission, scope, allow, now()],
         )?;
         Ok(())
     }
 
-    fn revoke(&self, app: &str, permission: &str, scope: Option<&str>) -> rusqlite::Result<usize> {
-        self.0.execute("DELETE FROM grants WHERE app = ?1 AND permission = ?2 AND (?3 IS NULL OR scope = ?3)", params![app, permission, scope])
+    fn revoke(&self, app: &str, provider: &str, permission: &str, scope: Option<&str>) -> rusqlite::Result<usize> {
+        self.0.execute(
+            "DELETE FROM grants WHERE app = ?1 AND provider = ?2 AND permission = ?3 AND (?4 IS NULL OR scope = ?4)",
+            params![app, provider, permission, scope],
+        )
     }
 
     fn trace(&self, a: &Ask, decision: &str) {
@@ -159,10 +180,10 @@ impl Db {
     }
 
     fn grants(&self) -> rusqlite::Result<Vec<Value>> {
-        let mut q = self.0.prepare_cached("SELECT app, permission, scope, allow, at FROM grants ORDER BY app, permission, scope")?;
+        let mut q = self.0.prepare_cached("SELECT app, provider, permission, scope, allow, at FROM grants ORDER BY app, provider, permission, scope")?;
         let rows = q.query_map([], |r| {
-            Ok(json!({ "app": r.get::<_, String>(0)?, "permission": r.get::<_, String>(1)?, "scope": r.get::<_, String>(2)?,
-                       "allow": r.get::<_, bool>(3)?, "at": r.get::<_, i64>(4)? }))
+            Ok(json!({ "app": r.get::<_, String>(0)?, "provider": r.get::<_, String>(1)?, "permission": r.get::<_, String>(2)?,
+                       "scope": r.get::<_, String>(3)?, "allow": r.get::<_, bool>(4)?, "at": r.get::<_, i64>(5)? }))
         })?;
         rows.collect()
     }
@@ -329,7 +350,7 @@ fn check(broker: &Mutex<Inner>, ask: Ask) -> anyhow::Result<bool> {
         b.lock().unwrap().db.trace(&ask, why);
         false
     };
-    if !well_formed(&ask.scope) || ask.app.is_empty() || ask.permission.is_empty() {
+    if !well_formed(&ask.scope) || ask.app.is_empty() || ask.provider.is_empty() || ask.permission.is_empty() {
         return Ok(refused(broker, "malformed"));
     }
     if !confined(&ask.app) {
@@ -339,13 +360,13 @@ fn check(broker: &Mutex<Inner>, ask: Ask) -> anyhow::Result<bool> {
     let (tx, rx) = bounded(1);
     let id = {
         let mut b = broker.lock().unwrap();
-        if let Some(allow) = b.db.lookup(&ask.app, &ask.permission, &ask.scope)? {
+        if let Some(allow) = b.db.lookup(&ask.app, &ask.provider, &ask.permission, &ask.scope)? {
             b.db.trace(&ask, if allow { "allowed" } else { "denied" });
             b.publish();
             return Ok(allow);
         }
         // The same question from a window and its widget is one question.
-        let same = |p: &&mut Pending| p.ask.app == ask.app && p.ask.permission == ask.permission && p.ask.scope == ask.scope;
+        let same = |p: &&mut Pending| p.ask.app == ask.app && p.ask.provider == ask.provider && p.ask.permission == ask.permission && p.ask.scope == ask.scope;
         if let Some(p) = b.pending.iter_mut().find(|p| same(p)) {
             p.waiters.push(Waiter { ask: ask.clone(), asked: now(), reply: tx });
             p.id
@@ -394,8 +415,9 @@ fn answer(broker: &Mutex<Inner>, req: &Value, conn: &UnixStream) -> anyhow::Resu
                 ..Default::default()
             };
             anyhow::ensure!(well_formed(&ask.scope) && !ask.scope.is_empty(), "a grant needs a resolved scope");
+            anyhow::ensure!(!ask.provider.is_empty(), "a grant needs a provider");
             let mut b = broker.lock().unwrap();
-            b.db.save(&ask.app, &ask.permission, &ask.scope, true)?;
+            b.db.save(&ask.app, &ask.provider, &ask.permission, &ask.scope, true)?;
             b.db.trace(&ask, "picked");
             b.publish();
             json!({ "ok": true })
@@ -449,11 +471,11 @@ fn answer(broker: &Mutex<Inner>, req: &Value, conn: &UnixStream) -> anyhow::Resu
             let (allow, how) = match text("decision") {
                 "once" => (true, "allowed once"),
                 "always" => {
-                    b.db.save(&ask.app, &ask.permission, &ask.scope, true)?;
+                    b.db.save(&ask.app, &ask.provider, &ask.permission, &ask.scope, true)?;
                     (true, "allowed always")
                 }
                 "deny" => {
-                    b.db.save(&ask.app, &ask.permission, &ask.scope, false)?;
+                    b.db.save(&ask.app, &ask.provider, &ask.permission, &ask.scope, false)?;
                     (false, "denied by the user")
                 }
                 other => anyhow::bail!("unknown decision '{other}'"),
@@ -464,9 +486,26 @@ fn answer(broker: &Mutex<Inner>, req: &Value, conn: &UnixStream) -> anyhow::Resu
         }
         "revoke" => {
             let mut b = broker.lock().unwrap();
-            let n = b.db.revoke(text("app"), text("permission"), req["scope"].as_str())?;
+            let n = b.db.revoke(text("app"), text("provider"), text("permission"), req["scope"].as_str())?;
             b.publish();
             json!({ "ok": n > 0 })
+        }
+        // What is saved, without asking: how a gate learns a subscription lost its grant.
+        "decided" => {
+            let saved = if confined(text("app")) {
+                broker.lock().unwrap().db.lookup(text("app"), text("provider"), text("permission"), text("scope"))?
+            } else {
+                None
+            };
+            json!({ "allow": saved })
+        }
+        // A call a gate turned away before it could ask: only the trace hears of it.
+        "refused" => {
+            let ask: Ask = serde_json::from_value(req.clone())?;
+            let mut b = broker.lock().unwrap();
+            b.db.trace(&ask, text("why"));
+            b.publish();
+            json!({ "ok": true })
         }
         other => anyhow::bail!("unknown op '{other}'"),
     }))
@@ -632,8 +671,8 @@ pub fn client(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
             print(&request(&json!({ "op": "decide", "id": id, "decision": decision })).map_err(anyhow::Error::msg)?);
         }
         "revoke" => {
-            let (app, permission) = (next("an app")?, next("a permission")?);
-            let mut ask = json!({ "op": "revoke", "app": app, "permission": permission });
+            let (app, provider, permission) = (next("an app")?, next("a provider")?, next("a permission")?);
+            let mut ask = json!({ "op": "revoke", "app": app, "provider": provider, "permission": permission });
             if let Ok(scope) = next("a scope") {
                 ask["scope"] = scope.into();
             }
@@ -693,42 +732,76 @@ mod tests {
     #[test]
     fn the_nearest_decision_wins_and_apps_do_not_share() {
         let d = db();
-        d.save("files", "files.read", "/home/a", false).unwrap();
-        d.save("files", "files.read", "/home/a/picked", true).unwrap();
-        assert_eq!(d.lookup("files", "files.read", "/home/a/x").unwrap(), Some(false));
-        assert_eq!(d.lookup("files", "files.read", "/home/a/picked/x").unwrap(), Some(true));
-        assert_eq!(d.lookup("files", "files.read", "/home").unwrap(), None);
-        assert_eq!(d.lookup("other", "files.read", "/home/a/picked").unwrap(), None);
-        assert_eq!(d.lookup("files", "files.write", "/home/a/picked").unwrap(), None);
+        d.save("app", "files", "files.read", "/home/a", false).unwrap();
+        d.save("app", "files", "files.read", "/home/a/picked", true).unwrap();
+        assert_eq!(d.lookup("app", "files", "files.read", "/home/a/x").unwrap(), Some(false));
+        assert_eq!(d.lookup("app", "files", "files.read", "/home/a/picked/x").unwrap(), Some(true));
+        assert_eq!(d.lookup("app", "files", "files.read", "/home").unwrap(), None);
+        assert_eq!(d.lookup("other", "files", "files.read", "/home/a/picked").unwrap(), None);
+        assert_eq!(d.lookup("app", "files", "files.write", "/home/a/picked").unwrap(), None);
+    }
+
+    #[test]
+    fn a_provider_gets_nothing_from_another_using_the_same_name() {
+        let d = db();
+        d.save("app", "files", "files.read", "/x", true).unwrap();
+        assert_eq!(d.lookup("app", "mine", "files.read", "/x").unwrap(), None);
+        d.save("app", "mine", "files.read", "/x", false).unwrap();
+        assert_eq!(d.lookup("app", "files", "files.read", "/x").unwrap(), Some(true), "nor can it undo one");
+        assert_eq!(d.revoke("app", "mine", "files.read", "/x").unwrap(), 1);
+        assert_eq!(d.lookup("app", "files", "files.read", "/x").unwrap(), Some(true));
+    }
+
+    #[test]
+    fn grants_saved_before_providers_had_any_stay_with_files() {
+        let path = std::env::temp_dir().join(format!("tessela-perm-old-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(
+            "CREATE TABLE grants (app TEXT NOT NULL, permission TEXT NOT NULL, scope TEXT NOT NULL,
+                allow INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (app, permission, scope));
+             INSERT INTO grants VALUES ('app', 'files.read', '/x', 1, 5);",
+        )
+        .unwrap();
+        drop(old);
+        for _ in 0..2 {
+            let d = Db::open(&path).unwrap();
+            assert_eq!(d.lookup("app", "files", "files.read", "/x/y").unwrap(), Some(true));
+            assert_eq!(d.lookup("app", "mine", "files.read", "/x/y").unwrap(), None);
+            assert_eq!(d.grants().unwrap()[0]["provider"], "files");
+        }
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn revoking_asks_again() {
         let d = db();
-        d.save("files", "files.read", "/x", true).unwrap();
-        assert_eq!(d.lookup("files", "files.read", "/x/y").unwrap(), Some(true));
-        assert_eq!(d.revoke("files", "files.read", Some("/x")).unwrap(), 1);
-        assert_eq!(d.lookup("files", "files.read", "/x/y").unwrap(), None);
+        d.save("app", "files", "files.read", "/x", true).unwrap();
+        assert_eq!(d.lookup("app", "files", "files.read", "/x/y").unwrap(), Some(true));
+        assert_eq!(d.revoke("app", "files", "files.read", Some("/x")).unwrap(), 1);
+        assert_eq!(d.lookup("app", "files", "files.read", "/x/y").unwrap(), None);
     }
 
     #[test]
     fn revoking_without_a_scope_takes_all_of_them_and_only_those() {
         let d = db();
-        d.save("files", "files.read", "/x", true).unwrap();
-        d.save("files", "files.read", "/y", true).unwrap();
-        d.save("files", "files.launch", "/x", true).unwrap();
-        assert_eq!(d.revoke("files", "files.read", Some("")).unwrap(), 0);
-        assert_eq!(d.revoke("files", "files.read", None).unwrap(), 2);
-        assert_eq!(d.lookup("files", "files.read", "/y").unwrap(), None);
-        assert_eq!(d.lookup("files", "files.launch", "/x").unwrap(), Some(true));
+        d.save("app", "files", "files.read", "/x", true).unwrap();
+        d.save("app", "files", "files.read", "/y", true).unwrap();
+        d.save("app", "files", "files.launch", "/x", true).unwrap();
+        d.save("app", "notes", "files.read", "/x", true).unwrap();
+        assert_eq!(d.revoke("app", "files", "files.read", Some("")).unwrap(), 0);
+        assert_eq!(d.revoke("app", "files", "files.read", None).unwrap(), 2);
+        assert_eq!(d.lookup("app", "files", "files.read", "/y").unwrap(), None);
+        assert_eq!(d.lookup("app", "files", "files.launch", "/x").unwrap(), Some(true));
+        assert_eq!(d.lookup("app", "notes", "files.read", "/x").unwrap(), Some(true));
     }
 
     #[test]
     fn a_decision_survives_a_restart() {
         let path = std::env::temp_dir().join(format!("tessela-perm-restart-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
-        Db::open(&path).unwrap().save("files", "files.read", "/x", true).unwrap();
-        assert_eq!(Db::open(&path).unwrap().lookup("files", "files.read", "/x").unwrap(), Some(true));
+        Db::open(&path).unwrap().save("app", "files", "files.read", "/x", true).unwrap();
+        assert_eq!(Db::open(&path).unwrap().lookup("app", "files", "files.read", "/x").unwrap(), Some(true));
         let _ = std::fs::remove_file(&path);
     }
 

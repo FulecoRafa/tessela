@@ -18,6 +18,7 @@ struct Decide {
 #[derive(Deserialize)]
 struct Revoke {
     app: String,
+    provider: String,
     permission: String,
     #[serde(default)]
     scope: String,
@@ -49,7 +50,7 @@ pub fn run() -> anyhow::Result<()> {
             .map_err(Error::msg)
     });
     svc.method("revoke", |a: Revoke| async move {
-        unblock(move || broker::request(&json!({ "op": "revoke", "app": a.app, "permission": a.permission, "scope": a.scope })))
+        unblock(move || broker::request(&json!({ "op": "revoke", "app": a.app, "provider": a.provider, "permission": a.permission, "scope": a.scope })))
             .await
             .map(drop)
             .map_err(Error::msg)

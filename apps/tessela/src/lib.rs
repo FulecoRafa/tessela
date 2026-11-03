@@ -6,7 +6,7 @@
 //! tessela run <project> [--dev | --nested[=WxH@SCALE]] [--devtools] [--name NAME] [--headless [--seconds N]]
 //! tessela provider <name>   (started by the runner: an official provider)
 //! tessela broker            (started on demand: permissions, see broker.rs)
-//! tessela permissions list|trace|pending|decide ID once|always|deny|revoke APP PERM [SCOPE]
+//! tessela permissions list|trace|pending|decide ID once|always|deny|revoke APP PROVIDER PERM [SCOPE]
 //! tessela settings list|set SPACE KEY JSON|reset SPACE KEY [--system]
 //! tessela devtools [--project NAME] <command>     (see devtools.rs)
 //! ```
@@ -51,7 +51,7 @@ const USAGE: &str = "\
 tessela run <project> [--dev | --nested[=WxH@SCALE]] [--devtools] [--name NAME] [--headless [--seconds N]]
 tessela provider <name>   (started by the runner: an official provider)
 tessela broker            (started on demand: permissions)
-tessela permissions list|trace|pending|decide ID once|always|deny|revoke APP PERM [SCOPE]
+tessela permissions list|trace|pending|decide ID once|always|deny|revoke APP PROVIDER PERM [SCOPE]
 tessela settings list|set SPACE KEY JSON|reset SPACE KEY [--system]
 tessela devtools [--project NAME] <command>   (tessela devtools --help)";
 
