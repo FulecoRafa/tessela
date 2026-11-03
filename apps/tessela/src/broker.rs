@@ -48,6 +48,13 @@ use crate::project::{Project, Trust};
 use crate::settings::{self, Store, Tab};
 
 const MAX_REQUEST: u64 = 64 << 10;
+/// What a client reads of an answer, and what the state may take of that.
+const MAX_REPLY: u64 = 16 << 20;
+const MAX_STATE: usize = 8 << 20;
+/// No path is longer. A longer scope is refused, not cut: cut, it would name
+/// something above what was asked for, and could fall under a grant it should not.
+const MAX_SCOPE: usize = 4096;
+const MAX_FIELD: usize = 256;
 /// Unanswered, a call is denied and nothing is saved: it will ask again.
 const ANSWER_WITHIN: Duration = Duration::from_secs(120);
 /// One app cannot bury the user in requests.
@@ -107,6 +114,43 @@ fn covers(grant: &str, scope: &str) -> bool {
 /// A scope is what the provider really resolved; `..` means it did not.
 fn well_formed(scope: &str) -> bool {
     !Path::new(scope).components().any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+}
+
+fn fits(a: &Ask) -> bool {
+    a.scope.len() <= MAX_SCOPE && [&a.app, &a.provider, &a.method, &a.permission, &a.title].iter().all(|f| f.len() <= MAX_FIELD)
+}
+
+/// The same, shortened to where it can be written down.
+fn clipped(a: &Ask) -> Ask {
+    let clip = |text: &str, max: usize| {
+        let mut end = text.len().min(max);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text[..end].to_string()
+    };
+    Ask {
+        app: clip(&a.app, MAX_FIELD),
+        provider: clip(&a.provider, MAX_FIELD),
+        method: clip(&a.method, MAX_FIELD),
+        permission: clip(&a.permission, MAX_FIELD),
+        title: clip(&a.title, MAX_FIELD),
+        scope: clip(&a.scope, MAX_SCOPE),
+    }
+}
+
+/// What must arrive, whatever piled up. The part least needed goes first, and it
+/// is said that something went.
+fn fit(mut state: Value) -> Value {
+    for part in ["trace", "grants", "settings"] {
+        if state.to_string().len() <= MAX_STATE {
+            break;
+        }
+        log::warn!("broker: the state is too large, leaving out {part}");
+        state[part] = json!([]);
+        state["truncated"] = true.into();
+    }
+    state
 }
 
 struct Db(Connection);
@@ -373,7 +417,7 @@ impl Inner {
             Ok(described) => state["settings"] = described.into(),
             Err(e) => state["settings_error"] = format!("{e:#}").into(),
         }
-        state
+        fit(state)
     }
 
     /// Without its store an app still runs, on what its schema says.
@@ -474,6 +518,10 @@ fn check(broker: &Broker, ask: Ask, conn: &UnixStream) -> anyhow::Result<bool> {
         broker.inner.lock().unwrap().trace(&ask, why);
         false
     };
+    if !fits(&ask) {
+        broker.inner.lock().unwrap().trace(&clipped(&ask), "too long");
+        return Ok(false);
+    }
     if !well_formed(&ask.scope) || ask.app.is_empty() || ask.provider.is_empty() || ask.permission.is_empty() {
         return Ok(refused("malformed"));
     }
@@ -582,6 +630,7 @@ fn answer(broker: &Broker, req: &Value, conn: &Arc<UnixStream>) -> anyhow::Resul
             };
             anyhow::ensure!(well_formed(&ask.scope) && !ask.scope.is_empty(), "a grant needs a resolved scope");
             anyhow::ensure!(!ask.provider.is_empty(), "a grant needs a provider");
+            anyhow::ensure!(fits(&ask), "a grant on something this long is refused");
             let mut b = broker.inner.lock().unwrap();
             b.db()?.save(&ask.app, &ask.provider, &ask.permission, &ask.scope, true)?;
             b.trace(&ask, "picked");
@@ -673,7 +722,8 @@ fn answer(broker: &Broker, req: &Value, conn: &Arc<UnixStream>) -> anyhow::Resul
         // A call a gate turned away before it could ask: only the trace hears of it.
         "refused" => {
             let ask: Ask = serde_json::from_value(req.clone())?;
-            broker.inner.lock().unwrap().trace(&ask, text("why"));
+            let why: String = text("why").chars().take(200).collect();
+            broker.inner.lock().unwrap().trace(&clipped(&ask), &why);
             broker.publish();
             json!({ "ok": true })
         }
@@ -819,7 +869,7 @@ fn exchange(mut conn: UnixStream, req: &Value) -> Result<Value, String> {
     // A broker that refuses says why, and it may do so before this gets written.
     let sent = writeln!(conn, "{req}");
     let mut line = String::new();
-    BufReader::new(conn).take(16 << 20).read_line(&mut line).map_err(|e| match e.kind() {
+    BufReader::new(conn).take(MAX_REPLY).read_line(&mut line).map_err(|e| match e.kind() {
         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => format!("broker: no answer within {}s", within.as_secs()),
         _ => format!("broker: {e}"),
     })?;
@@ -886,13 +936,22 @@ pub fn grant(provider: &str, permission: &str, scope: &str) -> Result<(), String
     request(&json!({ "op": "grant", "app": app, "provider": provider, "permission": permission, "scope": scope })).map(drop)
 }
 
+/// The state for a person or a script, who are told if some was left out.
+fn state_to_show() -> anyhow::Result<Value> {
+    let state = request(&json!({ "op": "state" })).map_err(anyhow::Error::msg)?;
+    if state["truncated"] == true {
+        eprintln!("broker: the state is too large: part of it was left out");
+    }
+    Ok(state)
+}
+
 /// `tessela permissions`: the same questions, for a person or a script.
 pub fn client(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
     let mut next = |what: &str| args.next().with_context(|| format!("expected {what}"));
     let cmd = next("list, trace, pending, decide or revoke")?;
     // A list that is empty only because its database is broken is not an answer.
     let state = || {
-        let state = request(&json!({ "op": "state" })).map_err(anyhow::Error::msg)?;
+        let state = state_to_show()?;
         match state["permissions_error"].as_str() {
             Some(e) => Err(anyhow::anyhow!("{e}")),
             None => Ok(state),
@@ -902,7 +961,7 @@ pub fn client(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
     match cmd.as_str() {
         "list" => print(&state()?["grants"]),
         "trace" => print(&state()?["trace"]),
-        "pending" => print(&request(&json!({ "op": "state" })).map_err(anyhow::Error::msg)?["pending"]),
+        "pending" => print(&state_to_show()?["pending"]),
         "decide" => {
             let id: u64 = next("a request id")?.parse()?;
             let decision = next("once, always or deny")?;
@@ -934,7 +993,7 @@ pub fn settings_client(args: impl Iterator<Item = String>) -> anyhow::Result<()>
     };
     match arg(0)? {
         "list" => {
-            let state = request(&json!({ "op": "state" })).map_err(anyhow::Error::msg)?;
+            let state = state_to_show()?;
             if let Some(e) = state["settings_error"].as_str() {
                 anyhow::bail!("{e}");
             }
@@ -1015,7 +1074,7 @@ mod tests {
         let late = reply(&open(&b, json!({ "op": "decide", "id": id, "decision": "always" })));
         assert_eq!(late["error"], "no such request");
         let mut i = b.inner.lock().unwrap();
-        assert_eq!(i.db().unwrap().lookup("no-such-app", "files.read", "/x").unwrap(), None);
+        assert_eq!(i.db().unwrap().lookup("no-such-app", "files", "files.read", "/x").unwrap(), None);
         assert_eq!(i.db().unwrap().recent(None).unwrap()[0]["decision"], "asker gone");
     }
 
@@ -1046,6 +1105,35 @@ mod tests {
         drop(askers);
         until("they leave", || waiting(&b) == 1);
         drop(other);
+    }
+
+    #[test]
+    fn a_scope_too_long_is_refused_even_under_a_grant() {
+        let b = broker("scope");
+        b.inner.lock().unwrap().db().unwrap().save("no-such-app", "files", "files.read", "/x", true).unwrap();
+        assert_eq!(reply(&open(&b, question()))["allow"], true);
+        let long = format!("/x/{}", "é".repeat(MAX_SCOPE));
+        let mut asked = question();
+        asked["scope"] = long.clone().into();
+        assert_eq!(reply(&open(&b, asked))["allow"], false);
+        let granted = reply(&open(&b, json!({ "op": "grant", "app": "no-such-app", "provider": "files", "permission": "files.read", "scope": long })));
+        assert!(granted["error"].is_string());
+        let mut i = b.inner.lock().unwrap();
+        let trace = i.db().unwrap().recent(None).unwrap();
+        assert_eq!(trace[0]["decision"], "too long");
+        assert!(trace[0]["scope"].as_str().unwrap().len() <= MAX_SCOPE, "and the trace keeps it short");
+        assert_eq!(i.db().unwrap().grants().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_state_too_large_loses_what_is_least_needed_and_says_so() {
+        let big = "x".repeat(MAX_STATE);
+        let small = fit(json!({ "pending": [], "grants": [1], "trace": [2], "settings": [3] }));
+        assert_eq!(small, json!({ "pending": [], "grants": [1], "trace": [2], "settings": [3] }));
+        let fitted = fit(json!({ "pending": [], "grants": [1], "trace": [big], "settings": [3] }));
+        assert_eq!(fitted, json!({ "pending": [], "grants": [1], "trace": [], "settings": [3], "truncated": true }));
+        let fitted = fit(json!({ "pending": [], "grants": [big], "trace": [big], "settings": [3] }));
+        assert_eq!(fitted, json!({ "pending": [], "grants": [], "trace": [], "settings": [3], "truncated": true }));
     }
 
     #[test]
