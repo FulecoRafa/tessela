@@ -1,9 +1,17 @@
 # 0024 — Ecossistema: níveis de confiança, broker, contribuições e permissões
 
-Estado: aceita. Nada disto está implementado. Complementa as ADRs
-[0004](0004-capacidades.md), [0006](0006-pontos-de-extensao-sob-demanda.md) e
-[0022](0022-sdk-rust-e-servicos-num-processo.md), e antecipa partes da fase 4
-do [roteiro](../ARCHITECTURE.md#roteiro).
+Estado: aceita, implementada em parte. O corte vertical existe e roda no macOS:
+intents, widgets como superfícies remotas, broker (`tessela broker`),
+`permissions.db`, `settings.db`, o app Settings e a cadeia de chamadas no devtools.
+**O nível confinado ainda não confina nada:** não há sandbox do sistema, a identidade
+vem de `TESSELA_APP`, definido pelo runner, e os sockets estão ao alcance de qualquer
+processo do mesmo usuário. O manifesto declara a própria confiança, e o padrão no
+código é `Trusted`, não Confinado como decidido aqui. O estado de cada parte está no
+[roteiro](../ARCHITECTURE.md#roteiro), fases 2a e 2b.
+
+Complementa as ADRs [0004](0004-capacidades.md),
+[0006](0006-pontos-de-extensao-sob-demanda.md) e
+[0022](0022-sdk-rust-e-servicos-num-processo.md).
 
 ## Contexto
 O tessela quer ser uma plataforma de ferramentas de desktop, primeiro no Linux:
@@ -254,8 +262,8 @@ instalação; `context` separado.
 - Farol e adwaita-shell seguem funcionando como confiáveis e migram aos poucos.
 - Apps de terceiros passam a depender de uma política de compatibilidade para
   vocabulário, SDK e protocolo, porque não dá mais para corrigir tudo junto.
-- O roteiro em `ARCHITECTURE.md` precisa ser reescrito: permissões saem da fase 4 e
-  vêm junto com os providers.
+- O roteiro em `ARCHITECTURE.md` foi reescrito: permissões saíram da fase 4 e vieram
+  junto com os providers.
 - A regra da ADR 0006 continua: cada contribuição entra com um app que a usa. Por
   isso o corte vertical vem antes de qualquer outro tipo de contribuição.
 

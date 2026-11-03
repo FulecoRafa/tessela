@@ -115,8 +115,72 @@ caminho para isso é rodar o engine em WASM, sem mudar a API do guest.
 | **0** ✓ | camadas, contratos, features, docs | marathon rodando sobre o framework |
 | **1** ✓ | ids estáveis e patches, schemas e componentes de app com fallback, eventos de ponteiro, ações declarativas, timers, pool de workers, quotas, `persist` | marathon usando tudo isso, benchmark igual |
 | **1.5** ✓ | projetos com entradas e pacotes, primitivos estilizados e temas, superfícies e popups, módulos de dados, `memo`, runner com plugins, devtools (CLI e gráfico, com destaque e seleção na shell) e `--nested` | adwaita-shell (barra, gaveta, launcher) |
-| 2 | extensões não-UI (providers, comandos), schemas → tipos, navegação por teclado | launcher completo |
-| 3 | modo remoto (patches + eventos pela rede), renderer HTML para celular | launchpad, controle de jogo |
-| 4 | pacotes assinados, rede P2P, prompts de capacidade; mensageria interna | "Malha", mensageria |
+| **2a** ✓ só no macOS | corte vertical da [ADR 0024](adr/0024-ecossistema-broker-e-confinamento.md): providers oficiais, intents, widgets como superfícies remotas, broker e permissões em runtime, configurações, app Settings, cadeia de chamadas no devtools | `examples/files`, `examples/sidebar`, `examples/settings` |
+| **2b** | confinamento: sandbox do sistema, identidade dada pela instalação, broker no caminho das chamadas, permissões de providers de terceiros, testes adversários | `examples/files` confinado de fato, com um provider de miniaturas |
+| **2c** | catálogo de providers (apps, janelas, timers), contribuições de busca, schemas → tipos, navegação por teclado | launcher completo; farol e adwaita-shell sobre os providers |
+| **3** | modo remoto (patches + eventos pela rede), renderer HTML para celular | launchpad, controle de jogo |
+| **4** | pacotes assinados, rede P2P; mensageria interna | "Malha", mensageria |
+
+Permissões saíram da fase 4 e vieram com os providers, como a ADR 0024 pede. As fases
+3 e 4 mantêm os números citados nas ADRs.
+
+### O que a fase 2a entrega
+
+- **Intents.** `[[intents]]` no manifesto, com parâmetros validados pelo esquema,
+  `onIntent` e `intent()` no guest, e o provider `registry` para descobrir e
+  executar. O intent roda no app que o oferece, iniciado se não estiver rodando.
+  O launcher do farol (branch `shared-runner`) os encontra e executa.
+- **Widgets.** `[[widgets]]` e `<Widget app name />`. O código roda em
+  `tessela run <app> --widget <nome>`, e quem desenha valida a árvore de novo,
+  com vocabulário restrito.
+- **Broker.** `tessela broker`, não `tesselad`: um por usuário, iniciado por quem
+  pergunta primeiro. Uma chamada sem decisão fica pendente até o usuário escolher
+  entre permitir uma vez, permitir sempre e negar; sem resposta em 120 s, é negada.
+  A decisão fica em `permissions.db`. Só app confinado é perguntado; o que os
+  outros fazem fica apenas no trace. Para mostrar um pedido, o broker inicia o
+  Settings.
+- **`files`.** Cada caminho passa por `files.read`, decidido pela pasta real. `pick`
+  concede só o que foi escolhido no seletor do sistema.
+- **Configurações.** `settings.db`, escrito só pelo broker, em três camadas (padrão
+  do esquema, sistema, usuário). Esquemas são dados, as mudanças chegam em tempo
+  real, e o provider `settings` dá a cada app o próprio espaço e o global.
+- **Settings.** Desenha os pedidos de permissão, as abas vindas dos esquemas, as
+  permissões revogáveis e a atividade recente. Está em `examples/settings`, e nenhum
+  pacote o entrega ainda: precisa de `$TESSELA_SYSTEM_APPS` ou `share/tessela/apps`.
+- **Debug.** O broker guarda as últimas 2000 decisões, sem o conteúdo das chamadas.
+  Num app rodando com `--devtools`, `tessela devtools chain` junta cada uma à chamada
+  que a causou: superfície, provider e método, decisão, espera pelo usuário, resultado
+  e tempo total. Também mostra intents saindo e chegando. O processo de um widget não
+  tem devtools, então a cadeia dele não aparece.
+
+### O que ainda não é verdade
+
+- **O nível confinado não confina.** Não há bubblewrap nem Landlock em lugar nenhum.
+  `trust = "confined"` só faz o runner recusar `plugins` e `provider:registry` e
+  avisar no log; o processo roda como qualquer outro.
+- **A identidade é declarada.** Vem de `TESSELA_APP`, definido pelo runner e trocável
+  com `--name`. Até haver confinamento, os sockets (broker, providers, `intents.sock`)
+  estão ao alcance de qualquer processo do mesmo usuário. O broker decide para apps
+  que cooperam.
+- **O manifesto declara a própria confiança.** Só `system` depende de onde o app está.
+  `trusted` vale para quem escrever `trusted`, e sem o campo o padrão no código é
+  `Trusted`, enquanto a ADR diz Confinado.
+- **O broker só responde.** Ele não inicia processos confinados (só o Settings) nem
+  roteia chamadas: é o provider quem pergunta antes de agir, e hoje só `files` pergunta.
+  O protocolo não tem versão nem `caller`.
+- **Providers de terceiros não têm permissões.** `[provider.permissions]` não existe, e
+  os oficiais são só quatro: `files`, `permissions`, `registry` e `settings`.
+- **Intents não têm permissão.** `intent:<app>/<nome>` não existe, por isso um app
+  confinado não pode usar `provider:registry`. Entregar um intent não passa pelo
+  broker, e o app de destino não sabe quem chamou.
+- **Widgets não são sob demanda.** O processo vive enquanto o widget é mostrado, um
+  runner por widget, e `refresh` é lido do manifesto e ignorado.
+- **Revogar vale só para as próximas chamadas.** Assinaturas ativas não são encerradas.
+- **`context` não foi separado:** relógio continua junto com usuário, hostname e home.
+- **Nada disto foi verificado no Linux ou no Wayland.** O corte rodou no macOS, sem
+  layer-shell nem Hyprland.
+- **Validação da ADR 0024:** faltam o provider de miniaturas, os testes adversários e a
+  migração do farol para os providers de apps, janelas e arquivos. O SIGSEGV do QuickJS
+  segue em aberto, e nenhum teste o reproduz.
 
 Decisões registradas em [`docs/adr/`](adr/).
