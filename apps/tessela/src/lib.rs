@@ -177,6 +177,14 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
     }
     let runtime = project.runtime_dir();
     let services = runtime.join("services");
+    // Found at bind time, in a provider, it says only "path must be shorter than SUN_LEN".
+    let sun_path = if cfg!(target_os = "macos") { 104 } else { 108 };
+    let longest = services.join("permissions.sock");
+    anyhow::ensure!(
+        longest.as_os_str().len() < sun_path,
+        "{} does not fit a Unix socket ({sun_path} bytes): shorten XDG_RUNTIME_DIR or the app's name",
+        longest.display()
+    );
     std::fs::create_dir_all(&services)?;
     // Before any thread starts: it changes this process's environment.
     let _nested = match &args.nested {
