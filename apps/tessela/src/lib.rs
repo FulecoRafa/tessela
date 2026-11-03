@@ -3,7 +3,7 @@
 //! it to other executables.
 //!
 //! ```text
-//! tessela run <project> [--dev | --nested[=WxH@SCALE]] [--devtools] [--name NAME] [--headless [--seconds N]]
+//! tessela run <project> [--dev | --nested[=WxH@SCALE]] [--devtools] [--name NAME] [--widget NAME] [--headless [--seconds N]]
 //! tessela provider <name>   (started by the runner: an official provider)
 //! tessela broker            (started on demand: permissions, see broker.rs)
 //! tessela gate <project>    (started by the runner: see gate.rs)
@@ -116,6 +116,8 @@ struct RunArgs {
     name: Option<String>,
     /// Run one of the project's widgets for whoever started this (widgets.rs).
     widget: Option<String>,
+    /// Started to receive this intent (intents.rs): it is on its way.
+    for_intent: Option<String>,
 }
 
 fn run_args(mut it: impl Iterator<Item = String>) -> anyhow::Result<RunArgs> {
@@ -128,6 +130,7 @@ fn run_args(mut it: impl Iterator<Item = String>) -> anyhow::Result<RunArgs> {
         seconds: None,
         name: None,
         widget: None,
+        for_intent: None,
     };
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -138,6 +141,7 @@ fn run_args(mut it: impl Iterator<Item = String>) -> anyhow::Result<RunArgs> {
             "--headless" => a.headless = true,
             "--widget" => a.widget = Some(it.next().context("--widget needs a name")?),
             "--name" => a.name = Some(it.next().context("--name needs a name")?),
+            "--for-intent" => a.for_intent = Some(it.next().context("--for-intent needs a name")?),
             "--seconds" => {
                 a.seconds = Some(it.next().context("--seconds needs a number")?.parse()?)
             }
@@ -255,7 +259,7 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
 
     let mut manifest = Project::load(&args.project)?;
     manifest.name = project.name.clone();
-    let offers = intents::Intents::new(manifest);
+    let offers = intents::Intents::new(manifest, args.for_intent.clone());
     if args.widget.is_none() {
         offers.serve(runtime.join("intents.sock"))?;
     }

@@ -11,7 +11,9 @@
 //! front of it yet: any process of the same user can reach it.
 //!
 //! ```tsx
-//! onIntent("open-folder", ({ path }) => go(path));
+//! // True in a run started for this intent, which is on its way.
+//! const opening = onIntent("open-folder", ({ path }) => go(path));
+//! if (!opening) go(lastFolder());
 //! ```
 
 use std::collections::HashMap;
@@ -36,7 +38,7 @@ const STARTS_WITHIN: Duration = Duration::from_secs(10);
 
 const LUAU: &str = r#"
 local rt = __rt
-function on_intent(name, fn) rt.invoke("intents", "on", { name = name, cb = fn }) end
+function on_intent(name, fn) return rt.invoke("intents", "on", { name = name, cb = fn }) end
 function intent(name, params) return rt.action("intents", "run", { name = name, params = params or {} }) end
 "#;
 
@@ -44,7 +46,9 @@ const JS: &str = r#"
 "use strict";
 (() => {
   const rt = globalThis.__rt;
-  rt.define("onIntent", (name, fn) => { rt.invoke("intents", "on", { name, cb: fn }); });
+  // True when this run was started for this intent, which is on its way: what
+  // the app would show by itself would only be in front of it.
+  rt.define("onIntent", (name, fn) => rt.invoke("intents", "on", { name, cb: fn }));
   // For event props, in a widget: runs in the app, which starts if it must.
   rt.define("intent", (name, params) => rt.action("intents", "run", { name, params: params ?? {} }));
 })();
@@ -60,16 +64,19 @@ pub struct Intents {
     app: Arc<Project>,
     declared: Vec<IntentConfig>,
     handlers: Mutex<HashMap<String, Handler>>,
+    /// The intent this run was started for, until it arrives.
+    awaited: Mutex<Option<String>>,
     registered: Condvar,
     next_key: AtomicU64,
 }
 
 impl Intents {
-    pub fn new(app: Project) -> Arc<Self> {
+    pub fn new(app: Project, awaited: Option<String>) -> Arc<Self> {
         Arc::new(Self {
             declared: app.intents.clone(),
             app: Arc::new(app),
             handlers: Mutex::default(),
+            awaited: Mutex::new(awaited),
             registered: Condvar::new(),
             next_key: AtomicU64::new(1),
         })
@@ -87,6 +94,10 @@ impl Intents {
         loop {
             if let Some(h) = handlers.get(name) {
                 h.sink.send(Inbound::Callback { f: h.f, value: params });
+                let mut awaited = self.awaited.lock().unwrap();
+                if awaited.as_deref() == Some(name) {
+                    *awaited = None;
+                }
                 return Ok(());
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -141,7 +152,7 @@ pub fn deliver_or_start(app: &Project, name: &str, params: &Value) -> Result<(),
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut command = Command::new(exe);
-    command.arg("run").arg(&app.root).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    command.arg("run").arg(&app.root).arg("--for-intent").arg(name).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     {
         use std::os::unix::process::CommandExt;
         // It outlives whoever asked.
@@ -198,7 +209,7 @@ impl Module for Intents {
                 let handler = Handler { key, sink: cx.sink(), f };
                 self.handlers.lock().unwrap().insert(name.to_string(), handler);
                 self.registered.notify_all();
-                Ok(Value::Null)
+                Ok(json!(self.awaited.lock().unwrap().as_deref() == Some(name)))
             }
             "run" => {
                 let name = args["name"].as_str().ok_or("expected an intent name")?;

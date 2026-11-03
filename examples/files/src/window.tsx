@@ -26,7 +26,9 @@ function go(path: string) {
 
 const failed = (message: string) => listing.set({ state: "error", message });
 
-onIntent("open-folder", ({ path }: { path: string }) => go(path));
+// Started to open a folder, it does not ask for the last one first: that would
+// put a prompt for a folder nobody opened in front of the one that was.
+const opening = onIntent("open-folder", ({ path }: { path: string }) => go(path));
 
 const parent = (path: string) => path.split("/").slice(0, -1).join("/") || "/";
 
@@ -93,7 +95,7 @@ function Folder() {
 }
 
 export default function FilesWindow() {
-  go(current());
+  if (!opening) go(current());
   return (
     <Window title={() => `${current()} — Arquivos`} width={900} height={600} minWidth={480} minHeight={320}>
       <Box grow bg="$surface">
