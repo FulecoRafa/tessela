@@ -1358,17 +1358,23 @@ pub fn client(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
             let v = ask(&sock, json!({ "op": "chain", "limit": num("-n").unwrap_or(30) }))?;
             let mut calls = v["calls"].as_array().cloned().unwrap_or_default();
             let now = crate::broker::now();
-            match crate::broker::trace_of(v["project"].as_str().unwrap_or("")) {
-                Some(b) => chain_join(
+            let decisions = crate::broker::trace_of(v["project"].as_str().unwrap_or(""));
+            match &decisions {
+                Ok(Some(b)) => chain_join(
                     &mut calls,
                     b["trace"].as_array().map_or(&[], Vec::as_slice),
                     b["waiting"].as_array().map_or(&[], Vec::as_slice),
                     now,
                 ),
-                None => println!("(no broker running: decisions not shown)"),
+                Ok(None) => println!("(no broker running: decisions not shown)"),
+                Err(_) => {}
             }
             for c in &calls {
                 println!("{}", chain_line(c, now));
+            }
+            // The calls are still worth having, but this is not a clean answer.
+            if let Err(e) = decisions {
+                anyhow::bail!("the broker cannot say what it decided: {e}");
             }
         }
         "watch" => watch(&sock, rest[1..].to_vec())?,

@@ -974,9 +974,11 @@ fn exchange(mut conn: UnixStream, req: &Value) -> Result<Value, String> {
 }
 
 /// What the broker decided for `app` and who still waits on it. `None` when no
-/// broker is running: looking does not start one.
-pub fn trace_of(app: &str) -> Option<Value> {
-    exchange(UnixStream::connect(socket()).ok()?, &json!({ "op": "trace", "app": app })).ok()
+/// broker is running: looking does not start one. One that is running but cannot
+/// answer is something else, and says why.
+pub fn trace_of(app: &str) -> Result<Option<Value>, String> {
+    let Ok(conn) = UnixStream::connect(socket()) else { return Ok(None) };
+    exchange(conn, &json!({ "op": "trace", "app": app })).map(Some)
 }
 
 /// Keeps `on_state` told of what `req` watches, in a thread of its own. A broker
@@ -1053,7 +1055,7 @@ pub fn client(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
     match cmd.as_str() {
         "list" => print(&state()?["grants"]),
         "trace" => print(&state()?["trace"]),
-        "pending" => print(&state_to_show()?["pending"]),
+        "pending" => print(&state()?["pending"]),
         "decide" => {
             let id: u64 = next("a request id")?.parse()?;
             let decision = next("once, always or deny")?;
