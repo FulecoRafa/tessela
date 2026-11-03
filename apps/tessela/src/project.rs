@@ -555,7 +555,9 @@ impl Project {
 
     fn instance_name(&self) -> String {
         match &self.instance {
-            Some(i) => format!("{}-{i}", self.name),
+            // A dot, which no name has: an app called `files-widget-recent`
+            // is not that widget of `files`, and gets none of its sockets.
+            Some(i) => format!("{}.{i}", self.name),
             None => self.name.clone(),
         }
     }
@@ -758,6 +760,18 @@ mod tests {
         assert!(another.check_identity_among(&installed).is_err());
         another.rename("copy").unwrap();
         assert!(another.check_identity_among(&installed).is_ok());
+    }
+
+    #[test]
+    fn a_name_cannot_be_a_widget_of_another_app() {
+        let mut widget = project(
+            "name = \"app\"\n[surfaces]\n[[widgets]]\nname = \"w\"\ntitle = \"w\"\nentry = \"w.tsx\"\ncapabilities = []\n",
+        )
+        .unwrap();
+        widget.only_widget("w").unwrap();
+        let other = project("name = \"app-widget-w\"\n[surfaces]\n").unwrap();
+        assert_ne!(widget.runtime_dir(), other.runtime_dir());
+        assert_ne!(widget.state_file(), other.state_file());
     }
 
     #[test]
