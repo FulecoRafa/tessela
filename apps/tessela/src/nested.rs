@@ -106,6 +106,11 @@ pub fn start(dir: &Path, spec: &str) -> anyhow::Result<Nested> {
 
 impl Drop for Nested {
     fn drop(&mut self) {
+        // From a sandbox no signal reaches it, and waiting would never end. It
+        // stops with this process, as it would if this one were killed.
+        if crate::confine::active() {
+            return;
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }

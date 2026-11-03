@@ -96,10 +96,9 @@ pub struct Project {
     pub instance: Option<String>,
 }
 
-/// How much the system trusts a project (docs/adr/0024). The runner refuses
-/// what `Confined` may not declare, and the broker asks the user about the
-/// calls of a `Confined` app, and only of those. Nothing else holds it back:
-/// the OS confinement itself does not exist yet.
+/// How much the system trusts a project (docs/adr/0024). `Confined` is refused
+/// what it may not declare, the broker asks the user about its calls and, on
+/// Linux, it runs in a sandbox (confine.rs).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Trust {
@@ -192,6 +191,9 @@ pub struct PluginConfig {
     /// Where its sockets go, when not with the project's other services.
     #[serde(skip)]
     pub services_dir: Option<PathBuf>,
+    /// Its own sandbox, when it is the `[provider]` of a confined app.
+    #[serde(skip)]
+    pub sandbox: Option<crate::confine::PluginRules>,
 }
 
 /// What a plugin's guest may ask of it, and which permission each thing needs
@@ -595,6 +597,7 @@ impl Project {
                     env: HashMap::from([("TESSELA_APP".to_string(), self.name.clone())]),
                     services: vec![name.into()],
                     services_dir: None,
+                    sandbox: None,
                 },
             ));
         }
@@ -624,6 +627,7 @@ impl Project {
                     ]),
                     services: vec![name],
                     services_dir: None,
+                    sandbox: None,
                 },
             ));
         }

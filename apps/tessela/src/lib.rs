@@ -24,12 +24,14 @@
 //! `TESSELA_DEVTOOLS=1` is `--devtools` for this run and for what it starts.
 
 mod broker;
+mod confine;
 mod devtools;
 #[cfg(feature = "gpui")]
 mod devtools_ui;
 mod intents;
 mod nested;
 mod gate;
+mod outside;
 mod plugins;
 mod project;
 mod providers;
@@ -182,12 +184,6 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
         project.only_widget(widget)?;
     }
     project.add_providers()?;
-    if project.trust == project::Trust::Confined {
-        log::warn!(
-            "{}: trust = \"confined\" is not enforced by the OS yet: its calls ask the broker, its provider runs unsandboxed",
-            project.name
-        );
-    }
     let runtime = project.runtime_dir();
     let services = runtime.join("services");
     // Found at bind time, in a provider, it says only "path must be shorter than SUN_LEN".
@@ -235,7 +231,6 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
         std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700))?;
         std::fs::set_permissions(&services, std::fs::Permissions::from_mode(0o700))?;
     }
-    project.keep_stderr_log_short();
     log::info!(
         "{}: {} surfaces ({}), {} plugins, services in {}",
         project.name,
@@ -255,7 +250,29 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
         std::fs::create_dir_all(dir)?;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
-    let plugins = Arc::new(Plugins::start(&project.plugins, &project.root, &services));
+    let (statement, sandbox) = confine::prepare(&mut project, &services)?;
+    if project.trust != project::Trust::Confined {
+        log::debug!("{}: {}", project.name, statement.line());
+    } else if statement.confined && statement.open.is_empty() {
+        log::info!("{}: {}", project.name, statement.line());
+    } else {
+        log::warn!("{}: {}", project.name, statement.line());
+    }
+
+    let mut manifest = Project::load(&args.project)?;
+    manifest.name = project.name.clone();
+    let offers = intents::Intents::new(manifest, args.for_intent.clone());
+    let raises = offers.raises();
+
+    // In a sandbox the plugins are what stays out of it (outside.rs). Until going
+    // in, this stays one thread.
+    let (plugins, relay) = if sandbox.is_some() {
+        let lock = _instance.as_ref().map(std::os::fd::AsRawFd::as_raw_fd);
+        (None, Some(Arc::new(outside::start(&project, &offers, &services, lock)?)))
+    } else {
+        project.keep_stderr_log_short();
+        (Some(Arc::new(Plugins::start(&project.plugins, &project.root, &services))), None)
+    };
     // Give plugins a moment to create their sockets before the first render:
     // the declared ones are waited for (up to 3 s), the others get 300 ms.
     if !project.plugins.is_empty() {
@@ -275,15 +292,24 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
         }
     }
 
-    let mut manifest = Project::load(&args.project)?;
-    manifest.name = project.name.clone();
-    let offers = intents::Intents::new(manifest, args.for_intent.clone());
-    let raises = offers.raises();
-    if args.widget.is_none() {
-        offers.serve(intents::Intents::bind(runtime.join("intents.sock"))?)?;
+    // Made here: inside, the runtime directory cannot be written.
+    let intents_socket = args.widget.is_none().then(|| intents::Intents::bind(runtime.join("intents.sock"))).transpose()?;
+    let devtools_socket = args.devtools.then(|| Devtools::bind(runtime.join("devtools.sock"))).transpose()?;
+    if let Some(sandbox) = sandbox {
+        sandbox.enter()?;
+    }
+    if let Some(relay) = &relay {
+        relay.listen()?;
+        offers.deliver_through(relay.clone());
+    }
+    if let Some(socket) = intents_socket {
+        offers.serve(socket)?;
     }
 
     let desktop = Arc::new(Desktop::new());
+    if let Some(relay) = &relay {
+        desktop.context.scheme_from(relay.scheme());
+    }
     let state = Arc::new(SharedState::with_store(project.state_file()));
     end_of_run(state.clone(), plugins.clone());
     let mut builder = App::builder()
@@ -299,14 +325,24 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
             project: project.name.clone(),
             state: state.clone(),
             desktop: desktop.clone(),
-            plugins: plugins.clone(),
+            plugins: match (&plugins, &relay) {
+                (Some(plugins), _) => {
+                    let plugins = plugins.clone();
+                    Arc::new(move || plugins.status())
+                }
+                (None, Some(relay)) => {
+                    let relay = relay.clone();
+                    Arc::new(move || relay.plugins())
+                }
+                (None, None) => Arc::new(Default::default),
+            },
             screen: args.nested.as_deref().and_then(nested::logical_size),
         });
         let _ = DEVTOOLS.set(d.clone());
         d
     });
-    if let Some(d) = &devtools {
-        d.serve(Devtools::bind(runtime.join("devtools.sock"))?)?;
+    if let (Some(d), Some(socket)) = (&devtools, devtools_socket) {
+        d.serve(socket)?;
         builder = builder.probe(d.clone());
     }
     for m in desktop.modules() {
@@ -326,20 +362,29 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
         }
         app.run(r)
     } else {
+        // In a sandbox the broker is out of reach: what stayed out follows the
+        // setting, and what it tells is already the chosen scheme.
+        if relay.is_none() {
+            follow_scheme_setting(desktop.context.clone());
+        }
         run_gpui(app, &project, &desktop, args.dev, devtools, raises)
     };
-    plugins.stop();
+    if let Some(plugins) = plugins {
+        plugins.stop();
+    }
     result
 }
 
 /// A run can end without coming back from `app.run`: to a signal, and on the Mac
 /// always (quitting goes through `exit`). What it still has to do goes here.
-static ENDING: OnceLock<(Arc<SharedState>, Arc<Plugins>)> = OnceLock::new();
+static ENDING: OnceLock<(Arc<SharedState>, Option<Arc<Plugins>>)> = OnceLock::new();
 
 extern "C" fn finish() {
     if let Some((state, plugins)) = ENDING.get() {
         state.flush();
-        plugins.stop();
+        if let Some(plugins) = plugins {
+            plugins.stop();
+        }
     }
 }
 
@@ -357,7 +402,7 @@ extern "C" fn on_signal(sig: libc::c_int) {
 
 /// Have `finish` run at `exit` and on SIGTERM and SIGINT. After those the signal
 /// is raised again, so the process still dies of it, as whoever sent it expects.
-fn end_of_run(state: Arc<SharedState>, plugins: Arc<Plugins>) {
+fn end_of_run(state: Arc<SharedState>, plugins: Option<Arc<Plugins>>) {
     use std::io::Read;
     use std::os::fd::IntoRawFd;
     let _ = ENDING.set((state, plugins));
@@ -455,7 +500,6 @@ fn run_gpui(
     };
     shell.images = Arc::new(move |src| images.resolve(src));
     shell.dev_placement = dev;
-    follow_scheme_setting(desktop.context.clone());
     shell.scheme = Some(desktop.context.color_scheme());
     shell.raise = Some(raises);
     shell.inspector = devtools.map(|d| tessela::gpui::Inspector(d));
@@ -464,7 +508,6 @@ fn run_gpui(
 
 /// The desktop's `colorScheme` setting goes over what the system says, for the
 /// shell and for `ctx.colorScheme()` alike.
-#[cfg(feature = "gpui")]
 fn follow_scheme_setting(context: Arc<tessela::desktop::Context>) {
     let watch = broker::watching(serde_json::json!({ "op": "settings-watch", "app": "" }), move |s| {
         context.choose_scheme(s["global"]["colorScheme"].as_str().filter(|v| *v != "auto").map(str::to_string));

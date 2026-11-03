@@ -28,7 +28,7 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const HEALTHY: Duration = Duration::from_secs(10);
 
 /// What devtools shows per plugin.
-#[derive(Debug, Clone, Default, serde::Serialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct PluginStatus {
     pub pid: Option<u32>,
     pub starts: u32,
@@ -53,7 +53,10 @@ fn spawn(name: &str, cfg: &PluginConfig, root: &Path, services: &Path) -> std::i
         .split_first()
         .ok_or_else(|| std::io::Error::other("empty command"))?;
     let services = cfg.services_dir.as_deref().unwrap_or(services);
-    let mut cmd = Command::new(resolve(root, program));
+    let program = resolve(root, program);
+    let sandbox = cfg.sandbox.as_ref().map(|rules| crate::confine::Ruleset::for_plugin(rules, &program));
+    let sandbox = sandbox.transpose().map_err(std::io::Error::other)?;
+    let mut cmd = Command::new(&program);
     // The manifest's env first: it does not choose where a socket goes.
     cmd.args(args)
         .current_dir(root)
@@ -68,14 +71,18 @@ fn spawn(name: &str, cfg: &PluginConfig, root: &Path, services: &Path) -> std::i
         .process_group(0);
     // If the runner dies, even by SIGKILL, the kernel stops the plugin too.
     // Elsewhere a plugin on the Rust SDK watches its parent itself.
-    // SAFETY: prctl is async-signal-safe; nothing else runs before exec.
+    // SAFETY: prctl and restrict are only system calls; nothing else runs before
+    // exec. `sandbox` stays open until the spawn below is over.
     #[cfg(target_os = "linux")]
     unsafe {
-        cmd.pre_exec(|| {
+        let domain = sandbox.as_ref().map(|s| s.raw());
+        cmd.pre_exec(move || {
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-            Ok(())
+            domain.map_or(Ok(()), crate::confine::restrict)
         });
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = sandbox;
     let mut child = cmd.spawn()?;
     for stream in [
         child
@@ -284,6 +291,7 @@ mod tests {
             env: Default::default(),
             services: vec![],
             services_dir: None,
+            sandbox: None,
         };
         // The runner's own directory is elsewhere; the path still resolves.
         let mut child = spawn("hello", &cfg, &root, &services).unwrap();

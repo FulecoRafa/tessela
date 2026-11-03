@@ -92,7 +92,8 @@ pub struct Sources {
     pub project: String,
     pub state: Arc<tessela::state::SharedState>,
     pub desktop: Arc<tessela::desktop::Desktop>,
-    pub plugins: Arc<crate::plugins::Plugins>,
+    /// Every configured plugin, wherever they run (outside.rs).
+    pub plugins: Arc<dyn Fn() -> std::collections::BTreeMap<String, crate::plugins::PluginStatus> + Send + Sync>,
     /// Logical size of the screen surfaces are on, when it is not the
     /// desktop's (--nested).
     pub screen: Option<[f64; 2]>,
@@ -456,7 +457,7 @@ impl Devtools {
                     "uptime": self.t(),
                     "surfaces": surfaces,
                     "windows": st.windows,
-                    "plugins": src.as_ref().map(|s| s.plugins.status().into_iter().map(|(n, p)| json!({"name": n, "pid": p.pid, "starts": p.starts, "lastExit": p.last_exit, "services": p.services.iter().map(|(s, up)| json!({"name": s, "up": up})).collect::<Vec<_>>()})).collect::<Vec<_>>()),
+                    "plugins": src.as_ref().map(|s| (s.plugins)().into_iter().map(|(n, p)| json!({"name": n, "pid": p.pid, "starts": p.starts, "lastExit": p.last_exit, "services": p.services.iter().map(|(s, up)| json!({"name": s, "up": up})).collect::<Vec<_>>()})).collect::<Vec<_>>()),
                     "highlight": st.highlight.map(|(s, id)| json!({ "surface": Self::name(&st, s), "id": id })),
                 })
             }

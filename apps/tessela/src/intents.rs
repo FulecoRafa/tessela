@@ -22,7 +22,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, bounded};
@@ -70,6 +70,8 @@ pub struct Intents {
     registered: Condvar,
     next_key: AtomicU64,
     raise: (Sender<()>, Receiver<()>),
+    /// In a sandbox, delivering is done from outside it (outside.rs).
+    through: OnceLock<Arc<crate::outside::Relay>>,
 }
 
 impl Intents {
@@ -83,6 +85,7 @@ impl Intents {
             next_key: AtomicU64::new(1),
             // One is enough however many arrive, and it waits for nobody.
             raise: bounded(1),
+            through: OnceLock::new(),
         })
     }
 
@@ -90,6 +93,18 @@ impl Intents {
     /// The GPUI shell raises its windows; a renderer without any never reads it.
     pub fn raises(&self) -> Receiver<()> {
         self.raise.1.clone()
+    }
+
+    pub fn deliver_through(&self, relay: Arc<crate::outside::Relay>) {
+        let _ = self.through.set(relay);
+    }
+
+    /// What this app's own sandboxed runner asks, heard outside of it: checked
+    /// again here, since the runner may no longer be what it was.
+    pub fn deliver_from_outside(&self, name: &str, params: &Value) -> Result<(), String> {
+        let intent = self.declared.iter().find(|i| i.name == name).ok_or_else(|| format!("this app offers no intent '{name}'"))?;
+        intent.check(params)?;
+        deliver_or_start(&self.app, name, params)
     }
 
     fn deliver(&self, name: &str, params: Value) -> Result<(), String> {
@@ -242,10 +257,15 @@ impl Module for Intents {
                 intent.check(&args["params"])?;
                 // The app may have to start: not on the guest's thread.
                 let (app, name, params, sink) = (self.app.clone(), name.to_string(), args["params"].clone(), cx.sink());
+                let relay = self.through.get().cloned();
                 std::thread::Builder::new()
                     .name("intent".into())
                     .spawn(move || {
-                        let error = deliver_or_start(&app, &name, &params).err();
+                        let delivered = match &relay {
+                            Some(relay) => relay.ask(&name, &params),
+                            None => deliver_or_start(&app, &name, &params),
+                        };
+                        let error = delivered.err();
                         if let Some(e) = &error {
                             log::warn!("intent {name}: {e}");
                         }

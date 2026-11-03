@@ -966,6 +966,10 @@ pub fn connect() -> std::io::Result<UnixStream> {
     if let Ok(c) = UnixStream::connect(socket()) {
         return Ok(c);
     }
+    // A broker started from a sandbox would be in it, and it must decide for all.
+    if crate::confine::active() {
+        return Err(std::io::Error::other("a sandbox does not start the broker"));
+    }
     let mut c = Command::new(std::env::current_exe()?);
     // Not on behalf of the app that happened to ask first.
     c.arg("broker").env_remove("TESSELA_APP").stdin(Stdio::null()).stdout(Stdio::null()).stderr(log_file());
