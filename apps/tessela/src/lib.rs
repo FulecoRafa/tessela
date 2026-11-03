@@ -18,7 +18,10 @@
 //! previews and screenshots without a screen.
 //!
 //! Logs go to stderr; `TESSELA_LOG=debug` for more, `TESSELA_LOG=warn` for less.
-//! Other crates (GPUI, zbus...) only log warnings.
+//! Other crates (GPUI, zbus...) only log warnings. An app the system started has
+//! no terminal: its stderr is `stderr.log` in its runtime directory.
+//!
+//! `TESSELA_DEVTOOLS=1` is `--devtools` for this run and for what it starts.
 
 mod broker;
 mod devtools;
@@ -56,7 +59,10 @@ tessela broker            (started on demand: permissions)
 tessela gate <project>    (started by the runner: what stands before a declared provider)
 tessela permissions list|trace|pending|decide ID once|always|deny|revoke APP PROVIDER PERM [SCOPE]
 tessela settings list|set SPACE KEY JSON|reset SPACE KEY [--system]
-tessela devtools [--project NAME] <command>   (tessela devtools --help)";
+tessela devtools [--project NAME] <command>   (tessela devtools --help)
+
+TESSELA_DEVTOOLS=1 is --devtools for a run and for every app it starts.
+An app started by the system writes its stderr to stderr.log in its runtime directory.";
 
 /// Set when running with --devtools: log lines also go to its console.
 static DEVTOOLS: OnceLock<Arc<Devtools>> = OnceLock::new();
@@ -150,6 +156,9 @@ fn run_args(mut it: impl Iterator<Item = String>) -> anyhow::Result<RunArgs> {
         }
     }
     anyhow::ensure!(!a.project.as_os_str().is_empty(), "which project?\n{USAGE}");
+    // A whole session: what the runner starts inherits it, and nobody passes
+    // flags to an app that started for an intent.
+    a.devtools |= std::env::var("TESSELA_DEVTOOLS").as_deref() == Ok("1");
     Ok(a)
 }
 
@@ -218,6 +227,7 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
         std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700))?;
         std::fs::set_permissions(&services, std::fs::Permissions::from_mode(0o700))?;
     }
+    project.keep_stderr_log_short();
     log::info!(
         "{}: {} surfaces ({}), {} plugins, services in {}",
         project.name,

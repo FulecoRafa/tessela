@@ -21,7 +21,7 @@
 //! (docs/adr/0024) is still to come, and with it a `refresh` in the manifest.
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -139,12 +139,17 @@ impl Module for Widgets {
                 let key = self.next_key.fetch_add(1, Ordering::Relaxed) + 1;
                 let sig = cx.signal(Value::Null, Some(key))?;
                 let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+                let project = project.as_widget(name);
+                // Someone at a terminal reads it there; otherwise it would be
+                // lost in, or lost with, whatever its host does with its own.
+                let stderr = if std::io::stderr().is_terminal() { Stdio::inherit() } else { project.fresh_stderr() };
                 let mut child = Command::new(exe)
                     .arg("run")
                     .arg(&project.root)
                     .args(["--widget", name])
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
+                    .stderr(stderr)
                     .spawn()
                     .map_err(|e| format!("cannot start {app}: {e}"))?;
                 let stdin = child.stdin.take().ok_or("no stdin")?;

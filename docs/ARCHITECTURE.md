@@ -152,7 +152,15 @@ Permissões saíram da fase 4 e vieram com os providers, como a ADR 0024 pede. A
   Num app rodando com `--devtools`, `tessela devtools chain` junta cada uma à chamada
   que a causou: superfície, provider e método, decisão, espera pelo usuário, resultado
   e tempo total. Também mostra intents saindo e chegando. O processo de um widget não
-  tem devtools, então a cadeia dele não aparece.
+  tem devtools a menos que `TESSELA_DEVTOOLS=1`.
+- **Apps que ninguém abriu à mão.** O que é aberto por um intent, o Settings aberto pelo
+  broker e o processo de um widget escrevem o stderr em `stderr.log`, no diretório de
+  runtime do app (`$XDG_RUNTIME_DIR/tessela/<app>/`, ou `<app>.widget-<nome>/`). O arquivo
+  recomeça a cada partida e fica em torno de 1 MiB. Um widget sob uma shell aberta num
+  terminal escreve no terminal. `TESSELA_DEVTOOLS=1` no ambiente vale por `--devtools`
+  e é herdado pelo que o runner abre: `tessela devtools --project files` alcança um app
+  aberto por um intent, e `--project files.widget-recent` um widget. Quem é aberto pelo
+  broker herda o ambiente do broker, não o de quem pediu.
 
 ### O que ainda não é verdade
 

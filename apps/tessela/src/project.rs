@@ -53,6 +53,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -650,7 +651,7 @@ impl Project {
                 max_resources: None,
             },
         )]);
-        self.instance = Some(format!("widget-{name}"));
+        self.instance = Some(widget_instance(name));
         self.check_capabilities()
     }
 
@@ -728,6 +729,67 @@ impl Project {
         PathBuf::from(runtime).join("tessela").join(self.instance_name())
     }
 
+    /// The same app as `only_widget` will make of it, as far as its files go.
+    pub fn as_widget(mut self, name: &str) -> Project {
+        self.instance = Some(widget_instance(name));
+        self
+    }
+
+    /// What this app said on stderr when nobody started it by hand (see
+    /// `fresh_stderr`). One file per instance, beside its sockets.
+    pub fn stderr_log(&self) -> PathBuf {
+        self.runtime_dir().join("stderr.log")
+    }
+
+    /// A stderr for a child about to run this app: nobody is looking, so a crash
+    /// has to land somewhere. Empty, because only the last run is of interest;
+    /// the run itself keeps it from growing (`keep_stderr_log_short`).
+    pub fn fresh_stderr(&self) -> Stdio {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        let path = self.stderr_log();
+        let file = std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(self.runtime_dir())
+            // Appending, so that whoever cuts it does not leave the others writing
+            // past the end, with a hole behind them.
+            .and_then(|()| std::fs::File::options().create(true).append(true).mode(0o600).open(&path))
+            .and_then(|file| file.set_len(0).map(|()| file));
+        file.map_or_else(
+            |e| {
+                log::warn!("{}: {e}", path.display());
+                Stdio::null()
+            },
+            Stdio::from,
+        )
+    }
+
+    /// Keeps this run's stderr log short while the run lasts, for an app that
+    /// logs for weeks into a directory that is often memory. Only when stderr
+    /// really is that file: someone's `2> my.log` is theirs.
+    pub fn keep_stderr_log_short(&self) {
+        use std::os::fd::AsFd;
+        use std::os::unix::fs::MetadataExt;
+        let path = self.stderr_log();
+        let ours = || -> std::io::Result<bool> {
+            let stderr = std::fs::File::from(std::io::stderr().as_fd().try_clone_to_owned()?).metadata()?;
+            let log = std::fs::metadata(&path)?;
+            Ok((stderr.dev(), stderr.ino()) == (log.dev(), log.ino()))
+        };
+        if !ours().unwrap_or(false) {
+            return;
+        }
+        let _ = std::thread::Builder::new().name("stderr-log".into()).spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_secs(2));
+                if let Err(e) = cut_log(&path, MAX_STDERR_LOG) {
+                    log::warn!("{}: {e}", path.display());
+                    return;
+                }
+            }
+        });
+    }
+
     fn instance_name(&self) -> String {
         match &self.instance {
             // A dot, which no name has: an app called `files-widget-recent`
@@ -764,9 +826,54 @@ impl Project {
     }
 }
 
+/// A log this size holds the last crash and what led to it, many times over.
+const MAX_STDERR_LOG: u64 = 1 << 20;
+
+fn widget_instance(name: &str) -> String {
+    format!("widget-{name}")
+}
+
+/// Past `max` bytes, keeps the last half, from a line's start. The writers append,
+/// so what they write next lands after it.
+fn cut_log(path: &Path, max: u64) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut file = std::fs::File::options().read(true).append(true).open(path)?;
+    let len = file.metadata()?.len();
+    if len <= max {
+        return Ok(());
+    }
+    file.seek(SeekFrom::Start(len - max / 2))?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail)?;
+    let line = tail.iter().position(|b| *b == b'\n').map_or(0, |at| at + 1);
+    file.set_len(0)?;
+    file.write_all(b"(older lines were dropped)\n")?;
+    file.write_all(&tail[line..])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stderr_log_starts_empty_and_stays_short() {
+        let dir = std::env::temp_dir().join(format!("tessela-stderr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("stderr.log");
+        let lines: String = (0..1000).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(&path, &lines).unwrap();
+
+        cut_log(&path, lines.len() as u64).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), lines, "under the limit it is left alone");
+
+        cut_log(&path, 1000).unwrap();
+        let kept = std::fs::read_to_string(&path).unwrap();
+        assert!(kept.len() < 600, "{}", kept.len());
+        assert!(kept.starts_with("(older lines were dropped)\nline "), "{kept}");
+        assert!(kept.ends_with("line 999\n"), "{kept}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn project(toml: &str) -> anyhow::Result<Project> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

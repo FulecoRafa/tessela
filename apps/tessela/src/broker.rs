@@ -564,7 +564,7 @@ fn surface(ask: &Ask) -> bool {
     };
     let started = std::env::current_exe().and_then(|exe| {
         let mut c = Command::new(exe);
-        c.arg("run").arg(&app.root).stdin(Stdio::null()).stdout(Stdio::null()).stderr(log_file());
+        c.arg("run").arg(&app.root).stdin(Stdio::null()).stdout(Stdio::null()).stderr(app.fresh_stderr());
         for (var, value) in [("WAYLAND_DISPLAY", &ask.wayland), ("DISPLAY", &ask.x11)] {
             if value.is_empty() {
                 c.env_remove(var);

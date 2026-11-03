@@ -1,6 +1,8 @@
 //! The command line as a person or a script meets it: the real binary, what it
 //! prints and how it exits.
 
+use std::io::Write;
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -15,6 +17,10 @@ entry = "src/window.tsx"
 [[settings]]
 title = "Plain"
 schema = "settings.schema.toml"
+
+[[intents]]
+name = "show"
+title = "Mostrar"
 "#;
 
 const SCHEMA: &str = r#"
@@ -23,6 +29,23 @@ key = "loud"
 title = "Loud"
 type = "bool"
 default = false
+"#;
+
+/// An app of the system that, on opening, asks another for its intent `show`:
+/// nobody started that one, so the registry does.
+const ASKER: &str = r#"
+name = "asker"
+trust = "system"
+[surfaces.window]
+entry = "src/window.tsx"
+capabilities = ["provider:registry"]
+"#;
+
+const ASKER_WINDOW: &str = r#"
+provider("registry").call("run", { app: "plain", name: "show", params: {} }, () => {});
+export default function W() {
+  return <Window title="asker"><Label text="asked" /></Window>;
+}
 "#;
 
 const WINDOW: &str = r#"
@@ -43,6 +66,9 @@ impl Drop for World {
             let _ = c.kill();
             let _ = c.wait();
         }
+        // What the registry started outlives its asker, on purpose. Only this
+        // world's: the path is in its command line.
+        let _ = Command::new("pkill").arg("-f").arg(&self.dir).status();
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -67,6 +93,7 @@ impl World {
             .env("XDG_STATE_HOME", self.dir.join("state"))
             .env("XDG_DATA_HOME", self.dir.join("data"))
             .env("TESSELA_APPS", self.dir.join("apps"))
+            .env("TESSELA_SYSTEM_APPS", self.dir.join("system"))
             .env_remove("TESSELA_DEVTOOLS")
             .stdin(Stdio::null());
         c
@@ -90,7 +117,28 @@ impl World {
     fn broker(&mut self) {
         self.start(&["broker"]);
         let socket = self.dir.join("tessela/broker.sock");
-        wait_for("the broker", || std::os::unix::net::UnixStream::connect(&socket).is_ok());
+        wait_for("the broker", || UnixStream::connect(&socket).is_ok());
+    }
+
+    /// `asker` opens with this environment, and with it `plain`.
+    fn ask(&mut self, env: &[(&str, &str)]) {
+        let asker = self.dir.join("system/asker");
+        std::fs::create_dir_all(asker.join("src")).unwrap();
+        std::fs::write(asker.join("tessela.toml"), ASKER).unwrap();
+        std::fs::write(asker.join("src/window.tsx"), ASKER_WINDOW).unwrap();
+        let child = self
+            .tessela()
+            .envs(env.iter().copied())
+            .args(["run", asker.to_str().unwrap(), "--headless"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        self.children.push(child);
+    }
+
+    fn log(&self, instance: &str) -> String {
+        std::fs::read_to_string(self.dir.join("tessela").join(instance).join("stderr.log")).unwrap_or_default()
     }
 
     fn app(&self) -> PathBuf {
@@ -210,4 +258,78 @@ fn settings_answers_like_permissions_does() {
     let o = w.run(&["settings", "set", "plain", "nope", "1"]);
     assert!(!o.status.success(), "{}", out(&o));
     assert_eq!(out(&o), "");
+}
+
+#[test]
+fn an_app_started_for_an_intent_leaves_a_trace_of_how_it_went() {
+    let mut w = World::new();
+    w.broker();
+    w.ask(&[]);
+    wait_for("the log of the app", || w.log("plain").contains("plain: 1 surfaces"));
+    assert!(!w.devtools_answers("plain"), "nobody asked for devtools");
+}
+
+#[test]
+fn an_app_that_cannot_start_says_why_in_its_log() {
+    let mut w = World::new();
+    w.broker();
+    std::fs::write(w.app().join("src/window.tsx"), "export default function {").unwrap();
+    w.ask(&[]);
+    wait_for("the reason in the log of the app", || w.log("plain").contains("window.tsx"));
+}
+
+#[test]
+fn the_log_starts_over_with_each_start() {
+    let mut w = World::new();
+    w.broker();
+    let log = w.dir.join("tessela/plain/stderr.log");
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    std::fs::write(&log, "from the last run\n").unwrap();
+    w.ask(&[]);
+    wait_for("the new log", || w.log("plain").contains("plain: 1 surfaces"));
+    assert!(!w.log("plain").contains("from the last run"), "{}", w.log("plain"));
+}
+
+#[test]
+fn someone_elses_stderr_is_not_taken_for_the_log() {
+    let w = World::new();
+    let mine = w.dir.join("mine.log");
+    let file = std::fs::File::create(&mine).unwrap();
+    let app = w.app();
+    let mut run = w.tessela().args(["run", app.to_str().unwrap(), "--headless", "--seconds", "1"]).stdout(Stdio::null()).stderr(file).spawn().unwrap();
+    run.wait().unwrap();
+    assert!(std::fs::read_to_string(&mine).unwrap().contains("plain: 1 surfaces"));
+    assert_eq!(w.log("plain"), "");
+}
+
+#[test]
+fn the_environment_stands_for_the_flag_and_is_inherited() {
+    let mut w = World::new();
+    w.broker();
+    w.ask(&[("TESSELA_DEVTOOLS", "1")]);
+    wait_for("devtools on the app it asked", || w.devtools_answers("plain"));
+    assert!(w.run(&["devtools", "--project", "asker", "tree", "window", "--compact"]).status.success());
+}
+
+#[test]
+fn a_log_that_grows_is_cut_while_the_app_runs() {
+    let mut w = World::new();
+    w.broker();
+    w.ask(&[]);
+    wait_for("the log of the app", || w.log("plain").contains("plain: 1 surfaces"));
+    let path = w.dir.join("tessela/plain/stderr.log");
+    let mut log = std::fs::File::options().append(true).open(&path).unwrap();
+    log.write_all(&b"a line of someone talking too much\n".repeat(60_000)).unwrap();
+    wait_for("the cut", || w.log("plain").len() < 1 << 20);
+    assert!(w.log("plain").starts_with("(older lines were dropped)\n"), "cut mid-line");
+}
+
+#[test]
+fn only_one_turns_devtools_on() {
+    let mut w = World::new();
+    let app = w.app();
+    let child = w.tessela().env("TESSELA_DEVTOOLS", "0").args(["run", app.to_str().unwrap(), "--headless"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    w.children.push(child);
+    wait_for("the app", || UnixStream::connect(w.dir.join("tessela/plain/intents.sock")).is_ok());
+    assert!(!w.devtools_answers("plain"));
 }

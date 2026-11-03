@@ -163,7 +163,7 @@ pub fn deliver_or_start(app: &Project, name: &str, params: &Value) -> Result<(),
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut command = Command::new(exe);
-    command.arg("run").arg(&app.root).arg("--for-intent").arg(name).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    command.arg("run").arg(&app.root).arg("--for-intent").arg(name).stdin(Stdio::null()).stdout(Stdio::null()).stderr(app.fresh_stderr());
     {
         use std::os::unix::process::CommandExt;
         // It outlives whoever asked.
@@ -177,7 +177,7 @@ pub fn deliver_or_start(app: &Project, name: &str, params: &Value) -> Result<(),
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    Err(format!("{} did not start", app.name))
+    Err(format!("{} did not start, see {}", app.name, app.stderr_log().display()))
 }
 
 /// Connects to a running app and delivers; `None` when nothing listens.
