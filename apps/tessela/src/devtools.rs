@@ -94,6 +94,8 @@ pub struct Sources {
     pub desktop: Arc<tessela::desktop::Desktop>,
     /// Every configured plugin, wherever they run (outside.rs).
     pub plugins: Arc<dyn Fn() -> std::collections::BTreeMap<String, crate::plugins::PluginStatus> + Send + Sync>,
+    /// What keeps this app in, and what does not.
+    pub confinement: crate::confine::Statement,
     /// Logical size of the screen surfaces are on, when it is not the
     /// desktop's (--nested).
     pub screen: Option<[f64; 2]>,
@@ -459,6 +461,7 @@ impl Devtools {
                     "windows": st.windows,
                     "plugins": src.as_ref().map(|s| (s.plugins)().into_iter().map(|(n, p)| json!({"name": n, "pid": p.pid, "starts": p.starts, "lastExit": p.last_exit, "services": p.services.iter().map(|(s, up)| json!({"name": s, "up": up})).collect::<Vec<_>>()})).collect::<Vec<_>>()),
                     "highlight": st.highlight.map(|(s, id)| json!({ "surface": Self::name(&st, s), "id": id })),
+                    "confinement": src.as_ref().map(|s| s.confinement.clone()),
                 })
             }
             "tree" => {
@@ -863,7 +866,7 @@ impl tessela::gpui::RenderProbe for Devtools {
 
 pub const USAGE: &str = "\
 tessela devtools [--project NAME] <command>
-  overview                      surfaces, windows, plugins (default)
+  overview                      surfaces, windows, plugins, what confines it (default)
   perf                          render and draw times per surface
   tree <surface> [--depth N] [--id N] [--compact]
   find <surface> <text>         nodes whose kind or props contain text
@@ -1319,6 +1322,9 @@ pub fn client(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
                     })
                     .collect();
                 println!("  plugins: {}", plugins.join(", "));
+                if let Ok(statement) = serde_json::from_value::<crate::confine::Statement>(v["confinement"].clone()) {
+                    println!("  {}", statement.line());
+                }
             }
         }
         "tree" => {

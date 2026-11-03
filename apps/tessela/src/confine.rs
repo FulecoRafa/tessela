@@ -81,14 +81,14 @@ pub fn active() -> bool {
 }
 
 /// What is enforced on this run, for the log and for `tessela devtools overview`.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Statement {
     pub confined: bool,
     /// By what, or why not.
     pub how: String,
-    pub enforced: Vec<&'static str>,
+    pub enforced: Vec<String>,
     /// What stays open on this kernel, and what that means.
-    pub open: Vec<&'static str>,
+    pub open: Vec<String>,
 }
 
 impl Statement {
@@ -97,13 +97,13 @@ impl Statement {
     }
 
     fn at(abi: u32) -> Self {
-        let mut enforced = vec!["files read, written and executed"];
+        let mut enforced = vec!["files read, written and executed".to_string()];
         let mut open = vec![];
         let mut by = |abi_needed: u32, what: &'static str, otherwise: &'static str| {
             if abi >= abi_needed {
-                enforced.push(what);
+                enforced.push(what.to_string());
             } else {
-                open.push(otherwise);
+                open.push(otherwise.to_string());
             }
         };
         by(

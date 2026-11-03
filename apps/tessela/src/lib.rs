@@ -336,6 +336,7 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
                 }
                 (None, None) => Arc::new(Default::default),
             },
+            confinement: statement.clone(),
             screen: args.nested.as_deref().and_then(nested::logical_size),
         });
         let _ = DEVTOOLS.set(d.clone());
