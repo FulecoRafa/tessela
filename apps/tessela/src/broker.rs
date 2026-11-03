@@ -20,6 +20,7 @@
 //! Line JSON, one request per connection except `watch`:
 //! `{"op":"check","app","provider","method","permission","title","scope"}`,
 //! `{"op":"grant","app","provider","permission","scope"}`, `{"op":"state"}`,
+//! `{"op":"trace","app"}`,
 //! `{"op":"watch"}`, `{"op":"decide","id","decision":"once|always|deny"}`,
 //! `{"op":"revoke","app","permission","scope"}`,
 //! `{"op":"settings-watch","app"}`, `{"op":"settings-set","space","key","value","layer"}`.
@@ -103,8 +104,13 @@ impl Db {
              CREATE TABLE IF NOT EXISTS trace (
                 id INTEGER PRIMARY KEY, at INTEGER NOT NULL, app TEXT NOT NULL,
                 provider TEXT NOT NULL, method TEXT NOT NULL, permission TEXT NOT NULL,
-                scope TEXT NOT NULL, decision TEXT NOT NULL);",
+                scope TEXT NOT NULL, decision TEXT NOT NULL, waited INTEGER NOT NULL DEFAULT 0);",
         )?;
+        // A database from before `waited`: `IF NOT EXISTS` leaves its table alone.
+        let waited = c.query_row("SELECT COUNT(*) FROM pragma_table_info('trace') WHERE name = 'waited'", [], |r| r.get::<_, i64>(0))?;
+        if waited == 0 {
+            c.execute_batch("ALTER TABLE trace ADD COLUMN waited INTEGER NOT NULL DEFAULT 0;")?;
+        }
         Ok(Self(c))
     }
 
@@ -136,9 +142,14 @@ impl Db {
     }
 
     fn trace(&self, a: &Ask, decision: &str) {
+        self.trace_waited(a, decision, 0);
+    }
+
+    /// `waited`: how long the call stood waiting for the user, in ms.
+    fn trace_waited(&self, a: &Ask, decision: &str, waited: i64) {
         let done = self.0.execute(
-            "INSERT INTO trace (at, app, provider, method, permission, scope, decision) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![now(), a.app, a.provider, a.method, a.permission, a.scope, decision],
+            "INSERT INTO trace (at, app, provider, method, permission, scope, decision, waited) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![now(), a.app, a.provider, a.method, a.permission, a.scope, decision, waited],
         );
         let trimmed = self.0.execute("DELETE FROM trace WHERE id <= (SELECT MAX(id) FROM trace) - ?1", params![TRACE_KEPT]);
         if let Err(e) = done.and(trimmed) {
@@ -155,12 +166,17 @@ impl Db {
         rows.collect()
     }
 
-    fn recent(&self) -> rusqlite::Result<Vec<Value>> {
-        let mut q = self.0.prepare_cached("SELECT at, app, provider, method, permission, scope, decision FROM trace ORDER BY id DESC LIMIT ?1")?;
-        let rows = q.query_map([TRACE_SHOWN], |r| {
+    /// Newest first; of one app, or of all of them.
+    fn recent(&self, app: Option<&str>) -> rusqlite::Result<Vec<Value>> {
+        let mut q = self.0.prepare_cached(
+            "SELECT at, app, provider, method, permission, scope, decision, waited, id FROM trace
+             WHERE ?1 IS NULL OR app = ?1 ORDER BY id DESC LIMIT ?2",
+        )?;
+        let rows = q.query_map(params![app, TRACE_SHOWN], |r| {
             Ok(json!({ "at": r.get::<_, i64>(0)?, "app": r.get::<_, String>(1)?, "provider": r.get::<_, String>(2)?,
                        "method": r.get::<_, String>(3)?, "permission": r.get::<_, String>(4)?,
-                       "scope": r.get::<_, String>(5)?, "decision": r.get::<_, String>(6)? }))
+                       "scope": r.get::<_, String>(5)?, "decision": r.get::<_, String>(6)?,
+                       "waited": r.get::<_, i64>(7)?, "id": r.get::<_, i64>(8)? }))
         })?;
         rows.collect()
     }
@@ -181,10 +197,18 @@ pub struct Ask {
     pub scope: String,
 }
 
+/// A call standing on a question. Several can stand on one, each with its own
+/// method and its own wait.
+struct Waiter {
+    ask: Ask,
+    asked: i64,
+    reply: Sender<bool>,
+}
+
 struct Pending {
     id: u64,
     ask: Ask,
-    replies: Vec<Sender<bool>>,
+    waiters: Vec<Waiter>,
 }
 
 /// Who is told of changes: Settings sees everything, an app (`for_app`) only
@@ -224,7 +248,7 @@ impl Inner {
             .map(|p| json!({ "id": p.id, "app": p.ask.app, "provider": p.ask.provider, "permission": p.ask.permission,
                              "title": p.ask.title, "scope": p.ask.scope }))
             .collect();
-        Ok(json!({ "pending": pending, "grants": self.db.grants()?, "trace": self.db.recent()?,
+        Ok(json!({ "pending": pending, "grants": self.db.grants()?, "trace": self.db.recent(None)?,
                     "settings": self.settings.described(&tabs)? }))
     }
 
@@ -254,9 +278,9 @@ impl Inner {
     fn settle(&mut self, id: u64, allow: bool, how: &str) -> bool {
         let Some(at) = self.pending.iter().position(|p| p.id == id) else { return false };
         let p = self.pending.remove(at);
-        self.db.trace(&p.ask, how);
-        for reply in p.replies {
-            let _ = reply.send(allow);
+        for w in p.waiters {
+            self.db.trace_waited(&w.ask, how, (now() - w.asked).max(0));
+            let _ = w.reply.send(allow);
         }
         true
     }
@@ -322,7 +346,7 @@ fn check(broker: &Mutex<Inner>, ask: Ask) -> anyhow::Result<bool> {
         // The same question from a window and its widget is one question.
         let same = |p: &&mut Pending| p.ask.app == ask.app && p.ask.permission == ask.permission && p.ask.scope == ask.scope;
         if let Some(p) = b.pending.iter_mut().find(|p| same(p)) {
-            p.replies.push(tx);
+            p.waiters.push(Waiter { ask: ask.clone(), asked: now(), reply: tx });
             p.id
         } else {
             if b.pending.iter().filter(|p| p.ask.app == ask.app).count() >= MAX_PENDING_PER_APP {
@@ -337,7 +361,8 @@ fn check(broker: &Mutex<Inner>, ask: Ask) -> anyhow::Result<bool> {
             }
             b.next_id += 1;
             let id = b.next_id;
-            b.pending.push(Pending { id, ask: ask.clone(), replies: vec![tx] });
+            let first = Waiter { ask: ask.clone(), asked: now(), reply: tx };
+            b.pending.push(Pending { id, ask: ask.clone(), waiters: vec![first] });
             b.publish();
             id
         }
@@ -375,6 +400,15 @@ fn answer(broker: &Mutex<Inner>, req: &Value, conn: &UnixStream) -> anyhow::Resu
             json!({ "ok": true })
         }
         "state" => broker.lock().unwrap().state()?,
+        "trace" => {
+            let b = broker.lock().unwrap();
+            let waiting: Vec<Value> = (b.pending.iter().flat_map(|p| &p.waiters))
+                .filter(|w| w.ask.app == text("app"))
+                .map(|w| json!({ "provider": w.ask.provider, "method": w.ask.method, "permission": w.ask.permission,
+                                 "scope": w.ask.scope, "asked": w.asked }))
+                .collect();
+            json!({ "trace": b.db.recent(Some(text("app")))?, "waiting": waiting })
+        }
         "watch" => {
             let mut b = broker.lock().unwrap();
             let mut out = conn.try_clone()?;
@@ -508,7 +542,10 @@ pub fn connect() -> std::io::Result<UnixStream> {
 }
 
 pub fn request(req: &Value) -> Result<Value, String> {
-    let mut conn = connect().map_err(|e| format!("broker: {e}"))?;
+    exchange(connect().map_err(|e| format!("broker: {e}"))?, req)
+}
+
+fn exchange(mut conn: UnixStream, req: &Value) -> Result<Value, String> {
     writeln!(conn, "{req}").map_err(|e| format!("broker: {e}"))?;
     let mut line = String::new();
     BufReader::new(conn).take(16 << 20).read_line(&mut line).map_err(|e| format!("broker: {e}"))?;
@@ -517,6 +554,12 @@ pub fn request(req: &Value) -> Result<Value, String> {
         Some(e) => Err(e.to_string()),
         None => Ok(v),
     }
+}
+
+/// What the broker decided for `app` and who still waits on it. `None` when no
+/// broker is running: looking does not start one.
+pub fn trace_of(app: &str) -> Option<Value> {
+    exchange(UnixStream::connect(socket()).ok()?, &json!({ "op": "trace", "app": app })).ok()
 }
 
 /// Keeps `on_state` told of what `req` watches, in a thread of its own. A broker
@@ -668,9 +711,79 @@ mod tests {
         let d = db();
         let ask = Ask { app: "files".into(), provider: "files".into(), method: "list".into(), permission: "files.read".into(), scope: "/x".into(), ..Default::default() };
         d.trace(&ask, "denied");
-        let t = d.recent().unwrap();
+        let t = d.recent(None).unwrap();
         assert_eq!(t[0]["app"], "files");
         assert_eq!(t[0]["method"], "list");
         assert_eq!(t[0]["decision"], "denied");
+        assert_eq!(t[0]["waited"], 0);
+    }
+
+    #[test]
+    fn a_database_from_before_waited_is_kept_and_grows_the_column() {
+        let path = std::env::temp_dir().join(format!("tessela-perm-old-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE trace (
+                    id INTEGER PRIMARY KEY, at INTEGER NOT NULL, app TEXT NOT NULL,
+                    provider TEXT NOT NULL, method TEXT NOT NULL, permission TEXT NOT NULL,
+                    scope TEXT NOT NULL, decision TEXT NOT NULL);
+                 INSERT INTO trace (at, app, provider, method, permission, scope, decision)
+                    VALUES (1, 'files', 'files', 'list', 'files.read', '/x', 'denied');",
+            )
+            .unwrap();
+        let d = Db::open(&path).unwrap();
+        let ask = Ask { app: "files".into(), provider: "files".into(), method: "open".into(), ..Default::default() };
+        d.trace_waited(&ask, "allowed once", 1200);
+        let t = d.recent(None).unwrap();
+        assert_eq!((&t[0]["method"], &t[0]["waited"]), (&json!("open"), &json!(1200)));
+        assert_eq!((&t[1]["decision"], &t[1]["waited"]), (&json!("denied"), &json!(0)));
+        drop(d);
+        assert_eq!(Db::open(&path).unwrap().recent(None).unwrap().len(), 2, "opening twice migrates once");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn one_app_is_asked_about_without_the_others() {
+        let d = db();
+        let ask = |app: &str| Ask { app: app.into(), provider: "files".into(), method: "list".into(), ..Default::default() };
+        d.trace(&ask("files"), "allowed");
+        d.trace(&ask("other"), "denied");
+        let t = d.recent(Some("files")).unwrap();
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0]["decision"], "allowed");
+        assert_eq!(d.recent(None).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn every_call_on_one_question_leaves_its_own_row_and_its_own_wait() {
+        let store = std::env::temp_dir().join(format!("tessela-perm-settings-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&store);
+        let mut inner = Inner {
+            db: db(),
+            settings: Store::open(&store).unwrap(),
+            catalog: None,
+            pending: Vec::new(),
+            next_id: 0,
+            watchers: Vec::new(),
+            surface_started: None,
+        };
+        let ask = |method: &str| Ask { app: "files".into(), provider: "files".into(), method: method.into(), permission: "files.read".into(), scope: "/x".into(), ..Default::default() };
+        let (first, second) = (bounded(1), bounded(1));
+        let waiters = vec![
+            Waiter { ask: ask("list"), asked: now() - 5000, reply: first.0 },
+            Waiter { ask: ask("open"), asked: now() - 1000, reply: second.0 },
+        ];
+        inner.pending.push(Pending { id: 1, ask: ask("list"), waiters });
+        assert!(inner.settle(1, true, "allowed once"));
+        assert!(first.1.try_recv().unwrap() && second.1.try_recv().unwrap());
+        let t = inner.db.recent(None).unwrap();
+        assert_eq!(t.len(), 2);
+        let row = |m: &str| t.iter().find(|r| r["method"] == m).unwrap();
+        assert!(row("list")["waited"].as_i64().unwrap() >= 5000);
+        let open = row("open")["waited"].as_i64().unwrap();
+        assert!((1000..5000).contains(&open));
+        let _ = std::fs::remove_file(&store);
     }
 }

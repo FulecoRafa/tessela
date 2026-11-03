@@ -81,7 +81,7 @@ function Activity() {
   return (
     <Box direction="column" gap={2}>
       {permissions.trace().slice(0, 40).map((t) => (
-        <Label key={`${t.at}${t.method}${t.scope}`} size={11} color="$textMuted" text={`${t.app} → ${t.provider}.${t.method} · ${t.permission} ${t.scope} · ${t.decision}`} maxWidth={560} />
+        <Label key={`${t.id}`} size={11} color="$textMuted" text={`${t.app} → ${t.provider}.${t.method} · ${t.permission} ${t.scope} · ${t.decision}${t.waited > 0 ? ` · esperou ${(t.waited / 1000).toFixed(1)}s` : ""}`} maxWidth={560} />
       ))}
     </Box>
   );
