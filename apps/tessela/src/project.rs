@@ -458,31 +458,39 @@ impl Project {
         self.check_capabilities()
     }
 
-    /// The projects installed on this system (docs/adr/0024): under
+    /// The projects installed on this system (docs/adr/0024): the system's
+    /// own first, so that nothing can stand in for them, then under
     /// `$TESSELA_APPS` (a list, like `PATH`), `$XDG_DATA_HOME/tessela/apps` or
-    /// `share/tessela/apps` next to the binary. The first with a name wins, and
-    /// a broken manifest is one app missing, not an error.
+    /// `share/tessela/apps` next to the binary.
     pub fn installed() -> Vec<Project> {
         let listed = std::env::var_os("TESSELA_APPS");
         let data = std::env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)
             .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/share")));
         let bundled = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.parent()?.join("share")));
-        let dirs = listed
-            .iter()
-            .flat_map(std::env::split_paths)
+        let dirs = Self::system_dirs()
+            .into_iter()
+            .chain(listed.iter().flat_map(std::env::split_paths))
             .chain([data, bundled].into_iter().flatten().map(|d| d.join("tessela/apps")));
+        Self::first_with_each_name(dirs)
+    }
+
+    /// In the order of `dirs`, by path inside each. The first with a name wins,
+    /// and a broken manifest is one app missing, not an error.
+    fn first_with_each_name(dirs: impl Iterator<Item = PathBuf>) -> Vec<Project> {
+        let mut seen = std::collections::BTreeSet::new();
         let mut apps: BTreeMap<String, Project> = BTreeMap::new();
-        let entries = dirs
-            .filter_map(|d| std::fs::read_dir(d).ok())
-            .flat_map(|d| d.flatten())
-            .filter(|e| e.path().join("tessela.toml").is_file());
-        for entry in entries {
-            match Project::load(&entry.path()) {
-                Ok(p) => {
-                    apps.entry(p.name.clone()).or_insert(p);
+        for dir in dirs.filter_map(|d| d.canonicalize().ok()).filter(|d| seen.insert(d.clone())) {
+            let Ok(read) = std::fs::read_dir(dir) else { continue };
+            let mut entries: Vec<PathBuf> = read.flatten().map(|e| e.path()).collect();
+            entries.sort();
+            for entry in entries.iter().filter(|e| e.join("tessela.toml").is_file()) {
+                match Project::load(entry) {
+                    Ok(p) => {
+                        apps.entry(p.name.clone()).or_insert(p);
+                    }
+                    Err(e) => log::warn!("{}: {e:#}", entry.display()),
                 }
-                Err(e) => log::warn!("{}: {e:#}", entry.path().display()),
             }
         }
         apps.into_values().collect()
@@ -688,6 +696,31 @@ mod tests {
         assert_eq!(p.name, "copy");
         assert!(check_reserved("settings", Trust::System).is_ok());
         assert!(check_reserved("global", Trust::System).is_err());
+    }
+
+    #[test]
+    fn the_first_directory_keeps_the_name() {
+        let base = std::env::temp_dir().join(format!("tessela-installed-{}", std::process::id()));
+        let app = |dir: &str, folder: &str, name: &str| {
+            let at = base.join(dir).join(folder);
+            std::fs::create_dir_all(&at).unwrap();
+            std::fs::write(at.join("tessela.toml"), format!("name = \"{name}\"\n[surfaces]\n")).unwrap();
+        };
+        app("system", "a", "a");
+        app("user", "z", "a");
+        app("user", "b", "b");
+        app("user", "c", "b");
+        std::fs::create_dir_all(base.join("user/broken")).unwrap();
+        std::fs::write(base.join("user/broken/tessela.toml"), "nope").unwrap();
+        let dirs = [base.join("system"), base.join("user"), base.join("system"), base.join("none")];
+        let apps = Project::first_with_each_name(dirs.into_iter());
+        let found: Vec<(&str, &str)> = apps
+            .iter()
+            .map(|p| (p.name.as_str(), p.root.parent().unwrap().file_name().unwrap().to_str().unwrap()))
+            .collect();
+        assert_eq!(found, [("a", "system"), ("b", "user")]);
+        assert!(apps[1].root.ends_with("b"), "by path inside a directory");
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
