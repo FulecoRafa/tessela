@@ -34,7 +34,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -497,7 +497,7 @@ fn surface() -> bool {
             use std::os::unix::process::CommandExt;
             c.process_group(0);
         }
-        c.spawn().map(drop)
+        c.spawn().map(|child| reap(child, "settings"))
     });
     if let Err(e) = started {
         log::warn!("broker: cannot start settings: {e}");
@@ -829,6 +829,15 @@ fn log_tail() -> String {
     String::from_utf8_lossy(&log[log.len().saturating_sub(300)..]).trim().to_string()
 }
 
+/// For a child left to run: it does not stay a zombie, and its failure is logged.
+pub fn reap(mut child: Child, what: &'static str) {
+    std::thread::spawn(move || match child.wait() {
+        Ok(status) if !status.success() => log::warn!("{what}: {status}"),
+        Err(e) => log::warn!("{what}: {e}"),
+        Ok(_) => {}
+    });
+}
+
 /// A connection to the broker, starting it if nobody listens.
 pub fn connect() -> std::io::Result<UnixStream> {
     if let Ok(c) = UnixStream::connect(socket()) {
@@ -844,17 +853,19 @@ pub fn connect() -> std::io::Result<UnixStream> {
     }
     let mut started = c.spawn()?;
     let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
+    let connected = loop {
         match UnixStream::connect(socket()) {
-            Ok(c) => return Ok(c),
-            Err(e) if Instant::now() > deadline => return Err(e),
+            Ok(c) => break Ok(c),
+            Err(e) if Instant::now() > deadline => break Err(e),
             // Quietly means that another one holds the lock and is about to listen.
             Err(_) if matches!(started.try_wait(), Ok(Some(status)) if !status.success()) => {
-                return Err(std::io::Error::other(format!("it did not start: {}", log_tail())));
+                break Err(std::io::Error::other(format!("it did not start: {}", log_tail())));
             }
             Err(_) => std::thread::sleep(Duration::from_millis(20)),
         }
-    }
+    };
+    reap(started, "broker");
+    connected
 }
 
 pub fn request(req: &Value) -> Result<Value, String> {
