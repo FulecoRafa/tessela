@@ -83,14 +83,21 @@ const NotInstalled = () => <Label text="app não instalado" size={11} color="$ye
 function Permissions() {
   const all = permissions.grants();
   const gone = permissions.leftBehind();
-  if (all.length === 0 && gone.length === 0) return <Label text="Nenhum app pediu nada ainda" color="$textMuted" />;
+  if (all.length === 0 && gone.length === 0) {
+    return (
+      <Box direction="column" gap={4}>
+        <Label text="Nenhuma decisão guardada" color="$textMuted" />
+        <Label text="Permitir sempre e Negar ficam aqui até você esquecer." size={11} color="$textFaint" />
+      </Box>
+    );
+  }
   return (
     <Box direction="column" gap={4}>
       {all.map((g) => (
         <Box key={`${g.app}/${g.provider}/${g.permission}/${g.scope}`} height={46} padding={[0, 12]} gap={12} align="center" radius={12} hoverBg="$hover">
           <Box direction="column" gap={1} grow>
-            <Label text={`${g.app} · ${g.provider} · ${g.permission}`} size={13} color="$textBright" />
-            <Label text={(g.shown_scope ?? g.scope) || "em tudo"} size={11} color="$textFaint" maxWidth={420} />
+            <Label text={`${g.app} · ${permissions.titleOf(g)}`} size={13} color="$textBright" maxWidth={420} />
+            {g.scope ? <Label text={g.shown_scope ?? g.scope} size={11} color="$textFaint" maxWidth={420} /> : null}
           </Box>
           {g.installed ? null : <NotInstalled />}
           <Label text={g.allow ? "permitido" : "negado"} size={11} color={g.allow ? "$green" : "$red"} />
@@ -120,7 +127,7 @@ function Activity() {
           color="$textMuted"
           text={[
             `${t.app} → ${t.provider}.${t.method}`,
-            [t.permission, t.scope].filter(Boolean).join(" "),
+            [t.permission && permissions.titleOf(t), t.scope].filter(Boolean).join(" "),
             permissions.decisionText(t.decision),
             t.waited > 0 ? `esperou ${(t.waited / 1000).toFixed(1)}s` : "",
           ].filter(Boolean).join(" · ")}

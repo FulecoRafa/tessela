@@ -30,6 +30,7 @@
 //! A connection stays open until its answer: closing it, or only its sending
 //! half, withdraws the question.
 
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -45,7 +46,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::project::{hidden, Project, Trust};
-use crate::settings::{self, Catalog, Store, Tab};
+use crate::settings::{self, Store, Tab};
 
 const MAX_REQUEST: u64 = 64 << 10;
 /// What a client reads of an answer, and what the state may take of that.
@@ -158,15 +159,49 @@ fn clipped(a: &Ask) -> Ask {
 /// What must arrive, whatever piled up. The part least needed goes first, and it
 /// is said that something went.
 fn fit(mut state: Value) -> Value {
-    for part in ["trace", "left_behind", "grants", "settings"] {
+    for part in ["trace", "titles", "left_behind", "grants", "settings"] {
         if state.to_string().len() <= MAX_STATE {
             break;
         }
+        let Some(left) = state.get(part) else { continue };
         log::warn!("broker: the state is too large, leaving out {part}");
-        state[part] = json!([]);
+        state[part] = if left.is_object() { json!({}) } else { json!([]) };
         state["truncated"] = true.into();
     }
     state
+}
+
+/// What the installed apps declare, from one walk over them.
+#[derive(Default)]
+struct Catalog {
+    tabs: Vec<Tab>,
+    titles: Value,
+    /// To tell what was left by an app that is gone.
+    apps: HashSet<String>,
+}
+
+impl Catalog {
+    fn of(apps: &[Project]) -> Self {
+        Self { tabs: settings::tabs_of(apps), titles: titles_of(apps), apps: apps.iter().map(|p| p.name.clone()).collect() }
+    }
+}
+
+/// What each permission is called, once per provider, because grants repeat
+/// them and outlive who asked: a row looks its title up and may find none. An
+/// app's own provider goes under `app/provider`, since two apps may give the
+/// same name to theirs and neither gets to title the other's grants.
+fn titles_of(apps: &[Project]) -> Value {
+    let mut all = serde_json::Map::new();
+    for (provider, titles) in crate::providers::TITLES {
+        all.insert(provider.to_string(), titles.iter().copied().collect());
+    }
+    for p in apps {
+        if let Some(provider) = &p.provider {
+            let titles = provider.permissions.iter().map(|(id, permission)| (id.as_str(), permission.title.as_str()));
+            all.insert(format!("{}/{}", p.name, provider.name), titles.collect());
+        }
+    }
+    all.into()
 }
 
 struct Db(Connection);
@@ -351,22 +386,22 @@ impl Broker {
         let publisher = broker.clone();
         std::thread::Builder::new().name("broker-publish".into()).spawn(move || {
             while publisher.changed.1.recv().is_ok() {
-                let tabs = publisher.tabs();
-                publisher.inner.lock().unwrap().tell_watchers(&tabs);
+                let catalog = publisher.catalog();
+                publisher.inner.lock().unwrap().tell_watchers(&catalog);
                 std::thread::sleep(PUBLISH_EVERY);
             }
         })?;
         Ok(broker)
     }
 
-    fn tabs(&self) -> Arc<Catalog> {
-        let mut catalog = self.catalog.lock().unwrap();
-        match &*catalog {
-            Some((at, tabs)) if at.elapsed() < CATALOG_FOR => tabs.clone(),
+    fn catalog(&self) -> Arc<Catalog> {
+        let mut cached = self.catalog.lock().unwrap();
+        match &*cached {
+            Some((at, catalog)) if at.elapsed() < CATALOG_FOR => catalog.clone(),
             _ => {
-                let tabs = Arc::new(settings::catalog());
-                *catalog = Some((Instant::now(), tabs.clone()));
-                tabs
+                let catalog = Arc::new(Catalog::of(&Project::installed()));
+                *cached = Some((Instant::now(), catalog.clone()));
+                catalog
             }
         }
     }
@@ -431,7 +466,7 @@ impl Inner {
             .map(|p| json!({ "id": p.id, "app": p.ask.app, "provider": p.ask.provider, "permission": p.ask.permission,
                              "title": p.ask.title, "scope": shown(&p.ask.scope) }))
             .collect();
-        let mut state = json!({ "pending": pending, "grants": [], "trace": [], "settings": [], "left_behind": [] });
+        let mut state = json!({ "pending": pending, "grants": [], "trace": [], "titles": catalog.titles, "settings": [], "left_behind": [] });
         match self.db().and_then(|db| Ok((db.grants()?, db.recent(None)?))) {
             Ok((mut grants, trace)) => {
                 for g in &mut grants {
@@ -442,7 +477,7 @@ impl Inner {
             }
             Err(e) => state["permissions_error"] = format!("{e:#}").into(),
         }
-        match self.settings().and_then(|s| Ok((s.described(catalog)?, s.left_behind(&catalog.apps)?))) {
+        match self.settings().and_then(|s| Ok((s.described(&catalog.tabs)?, s.left_behind(&catalog.apps)?))) {
             Ok((described, left_behind)) => {
                 state["settings"] = described.into();
                 state["left_behind"] = left_behind.into();
@@ -462,16 +497,16 @@ impl Inner {
     }
 
     /// Tells whoever draws, by leaving it for the thread that writes to it.
-    fn tell_watchers(&mut self, tabs: &Catalog) {
+    fn tell_watchers(&mut self, catalog: &Catalog) {
         if self.watchers.is_empty() {
             return;
         }
-        let everything: Arc<str> = if self.watchers.iter().any(|w| w.for_app.is_none()) { format!("{}\n", self.state(tabs)).into() } else { "".into() };
+        let everything: Arc<str> = if self.watchers.iter().any(|w| w.for_app.is_none()) { format!("{}\n", self.state(catalog)).into() } else { "".into() };
         let watchers = std::mem::take(&mut self.watchers);
         for w in &watchers {
             w.offer(match &w.for_app {
                 None => everything.clone(),
-                Some(app) => format!("{}\n", self.settings_of(tabs, app)).into(),
+                Some(app) => format!("{}\n", self.settings_of(&catalog.tabs, app)).into(),
             });
         }
         self.watchers = watchers;
@@ -682,8 +717,8 @@ fn answer(broker: &Broker, req: &Value, conn: &Arc<UnixStream>) -> anyhow::Resul
             json!({ "ok": true })
         }
         "state" => {
-            let tabs = broker.tabs();
-            broker.inner.lock().unwrap().state(&tabs)
+            let catalog = broker.catalog();
+            broker.inner.lock().unwrap().state(&catalog)
         }
         "trace" => {
             let mut b = broker.inner.lock().unwrap();
@@ -696,13 +731,13 @@ fn answer(broker: &Broker, req: &Value, conn: &Arc<UnixStream>) -> anyhow::Resul
         }
         op @ ("watch" | "settings-watch") => {
             let for_app = (op == "settings-watch").then(|| text("app").to_string());
-            let tabs = broker.tabs();
+            let catalog = broker.catalog();
             let (tx, rx) = bounded(1);
             {
                 let mut b = broker.inner.lock().unwrap();
                 let first = match &for_app {
-                    None => b.state(&tabs),
-                    Some(app) => b.settings_of(&tabs, app),
+                    None => b.state(&catalog),
+                    Some(app) => b.settings_of(&catalog.tabs, app),
                 };
                 let w = Watcher { conn: conn.clone(), tx, rx: rx.clone(), for_app };
                 w.offer(format!("{first}\n").into());
@@ -712,18 +747,18 @@ fn answer(broker: &Broker, req: &Value, conn: &Arc<UnixStream>) -> anyhow::Resul
             return Ok(None);
         }
         "settings-set" => {
-            let tabs = broker.tabs();
+            let catalog = broker.catalog();
             let mut b = broker.inner.lock().unwrap();
             let layer = req["layer"].as_str().unwrap_or("user");
-            b.settings()?.set(&tabs, text("space"), text("key"), layer, &req["value"])?;
+            b.settings()?.set(&catalog.tabs, text("space"), text("key"), layer, &req["value"])?;
             broker.publish();
             json!({ "ok": true })
         }
         "settings-reset" => {
-            let tabs = broker.tabs();
+            let catalog = broker.catalog();
             let mut b = broker.inner.lock().unwrap();
             let layer = req["layer"].as_str().unwrap_or("user");
-            b.settings()?.reset(&tabs, text("space"), text("key"), layer)?;
+            b.settings()?.reset(&catalog.tabs, text("space"), text("key"), layer)?;
             broker.publish();
             json!({ "ok": true })
         }
@@ -1189,8 +1224,30 @@ mod tests {
         assert_eq!(small, json!({ "pending": [], "grants": [1], "trace": [2], "settings": [3] }));
         let fitted = fit(json!({ "pending": [], "grants": [1], "trace": [big], "settings": [3] }));
         assert_eq!(fitted, json!({ "pending": [], "grants": [1], "trace": [], "settings": [3], "truncated": true }));
+        let fitted = fit(json!({ "pending": [], "grants": [1], "trace": [], "titles": { "files": big }, "settings": [3] }));
+        assert_eq!(fitted, json!({ "pending": [], "grants": [1], "trace": [], "titles": {}, "settings": [3], "truncated": true }));
         let fitted = fit(json!({ "pending": [], "grants": [big], "trace": [big], "settings": [3] }));
-        assert_eq!(fitted, json!({ "pending": [], "grants": [], "trace": [], "left_behind": [], "settings": [3], "truncated": true }));
+        assert_eq!(fitted, json!({ "pending": [], "grants": [], "trace": [], "settings": [3], "truncated": true }));
+    }
+
+    #[test]
+    fn titles_are_kept_once_per_provider_and_only_for_who_declares_them() {
+        let dir = self::dir("titles");
+        let app = |name: &str, title: &str| {
+            let root = dir.join(name);
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            std::fs::write(root.join("src/window.tsx"), "").unwrap();
+            let manifest = format!(
+                "name = \"{name}\"\ntrust = \"confined\"\n[surfaces.window]\nentry = \"src/window.tsx\"\ncapabilities = [\"provider:notes\"]\n[plugins.notes]\ncommand = [\"true\"]\nservices = [\"notes\"]\n[provider]\nname = \"notes\"\n[provider.permissions.\"notes.read\"]\ntitle = \"{title}\"\n"
+            );
+            std::fs::write(root.join("tessela.toml"), manifest).unwrap();
+            Project::load(&root).unwrap()
+        };
+        let titles = titles_of(&[app("one", "Ler as notas de um"), app("two", "Ler as notas de dois")]);
+        assert_eq!(titles["one/notes"]["notes.read"], "Ler as notas de um");
+        assert_eq!(titles["two/notes"]["notes.read"], "Ler as notas de dois");
+        assert!(titles["notes"].is_null(), "no app speaks for a name it does not own alone");
+        assert_eq!(titles["files"]["files.read"], "Ler seus arquivos");
     }
 
     #[test]

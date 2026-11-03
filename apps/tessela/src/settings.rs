@@ -78,29 +78,8 @@ pub struct Tab {
     pub fields: Vec<Field>,
 }
 
-/// What is installed: the tabs to draw, and the names, to tell what was left by
-/// an app that is gone.
-#[derive(Debug, Default)]
-pub struct Catalog {
-    pub tabs: Vec<Tab>,
-    pub apps: HashSet<String>,
-}
-
-impl std::ops::Deref for Catalog {
-    type Target = [Tab];
-
-    fn deref(&self) -> &[Tab] {
-        &self.tabs
-    }
-}
-
 /// What the installed apps declare. One bad schema costs only that app its tab.
-pub fn catalog() -> Catalog {
-    let apps = Project::installed();
-    Catalog { tabs: tabs_of(&apps), apps: apps.into_iter().map(|p| p.name).collect() }
-}
-
-fn tabs_of(apps: &[Project]) -> Vec<Tab> {
+pub fn tabs_of(apps: &[Project]) -> Vec<Tab> {
     let mut tabs = Vec::new();
     for p in apps {
         if p.settings.len() > MAX_TABS_PER_APP {

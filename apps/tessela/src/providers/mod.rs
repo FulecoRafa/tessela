@@ -7,6 +7,10 @@ mod permissions;
 mod registry;
 mod settings;
 
+/// What the permissions of the official providers are called. The others say
+/// so in their manifests.
+pub const TITLES: &[(&str, &[(&str, &str)])] = &[("files", files::TITLES)];
+
 pub fn official(name: &str) -> bool {
     matches!(name, "files" | "permissions" | "registry" | "settings")
 }

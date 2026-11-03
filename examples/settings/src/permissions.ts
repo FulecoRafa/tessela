@@ -15,6 +15,14 @@ export const trace = () => broker.subscribe<TraceEntry[]>("trace")() ?? [];
 /** What the broker could not read or send: without it, an empty list looks like an answer. */
 export interface Problems { permissions?: string | null; settings?: string | null; truncated?: boolean }
 export const problems = () => broker.subscribe<Problems>("problems")() ?? {};
+const titles = () => broker.subscribe<Record<string, Record<string, string>>>("titles")() ?? {};
+
+// What a grant is about, in the words of who declares it. It may outlive that
+// app's manifest, and then its id is all there is.
+export function titleOf(g: { app: string; provider: string; permission: string }): string {
+  const known = titles();
+  return known[`${g.app}/${g.provider}`]?.[g.permission] ?? known[g.provider]?.[g.permission] ?? g.permission;
+}
 
 // Every decision the broker writes down (broker.rs). One not here shows as it is.
 const DECISIONS: Record<string, string> = {

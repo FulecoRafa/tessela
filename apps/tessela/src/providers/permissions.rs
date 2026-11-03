@@ -42,6 +42,7 @@ pub fn run() -> anyhow::Result<()> {
     let pending = svc.topic("pending", Value::Array(Vec::new()));
     let grants = svc.topic("grants", Value::Array(Vec::new()));
     let trace = svc.topic("trace", Value::Array(Vec::new()));
+    let titles = svc.topic("titles", json!({}));
     let settings = svc.topic("settings", Value::Array(Vec::new()));
     let left_behind = svc.topic("leftBehind", Value::Array(Vec::new()));
     let problems = svc.topic("problems", json!({ "truncated": false }));
@@ -73,6 +74,7 @@ pub fn run() -> anyhow::Result<()> {
         pending.publish(s["pending"].clone());
         grants.publish(s["grants"].clone());
         trace.publish(s["trace"].clone());
+        titles.publish(s["titles"].clone());
         settings.publish(s["settings"].clone());
         left_behind.publish(s["left_behind"].clone());
         problems.publish(json!({ "permissions": s["permissions_error"], "settings": s["settings_error"], "truncated": s["truncated"] == true }));

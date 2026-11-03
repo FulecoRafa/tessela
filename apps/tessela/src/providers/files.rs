@@ -20,6 +20,7 @@ const READ: &str = "files.read";
 const READ_TITLE: &str = "Ler seus arquivos";
 const LAUNCH: &str = "files.launch";
 const LAUNCH_TITLE: &str = "Abrir programas";
+pub const TITLES: &[(&str, &str)] = &[(READ, READ_TITLE), (LAUNCH, LAUNCH_TITLE)];
 const NO_CHOOSER: &str = "Este sistema não tem um seletor de pastas: instale xdg-desktop-portal ou zenity";
 const MAX_RECENT: usize = 20;
 const RECENT_POLL: Duration = Duration::from_secs(2);
