@@ -81,11 +81,13 @@ pub fn catalog() -> Vec<Tab> {
     for p in Project::installed() {
         for t in &p.settings {
             match read_schema(&p.root.join(&t.schema)) {
-                Ok(fields) => tabs.push(Tab {
-                    space: if t.global { GLOBAL.into() } else { p.name.clone() },
-                    title: t.title.clone(),
-                    fields,
-                }),
+                Ok(fields) => {
+                    let space = if t.global { GLOBAL.into() } else { p.name.clone() };
+                    match declared_again(&tabs, &space, &fields) {
+                        Some(key) => log::warn!("{}: {}: '{key}' is already declared in {space}", p.name, t.schema),
+                        None => tabs.push(Tab { space, title: t.title.clone(), fields }),
+                    }
+                }
                 Err(e) => log::warn!("{}: {}: {e:#}", p.name, t.schema),
             }
         }
@@ -95,11 +97,28 @@ pub fn catalog() -> Vec<Tab> {
     tabs
 }
 
+/// A space holds one value per key, so a key cannot be in two of its tabs.
+fn declared_again<'a>(tabs: &[Tab], space: &str, fields: &'a [Field]) -> Option<&'a str> {
+    let taken = |key: &str| tabs.iter().filter(|t| t.space == space).flat_map(|t| &t.fields).any(|f| f.key == key);
+    fields.iter().map(|f| f.key.as_str()).find(|key| taken(key))
+}
+
 fn read_schema(path: &Path) -> anyhow::Result<Vec<Field>> {
     use std::io::Read;
     let mut text = String::new();
     std::fs::File::open(path)?.take(MAX_SCHEMA).read_to_string(&mut text)?;
     parse(&text)
+}
+
+/// What is stored for one key, the layer that wins first.
+type Held = Vec<(Value, String)>;
+
+/// The value of a field and the layer it came from: the first layer holding one
+/// the field still takes. One it no longer takes (the app was updated) counts as
+/// not there, so it hides nothing under it.
+fn chosen<'a>(f: &'a Field, held: Option<&'a Held>) -> (&'a Value, &'a str) {
+    let valid = held.into_iter().flatten().find(|(v, _)| f.accepts(v));
+    valid.map_or((&f.default, "default"), |(v, l)| (v, l.as_str()))
 }
 
 pub struct Store(Connection);
@@ -116,15 +135,15 @@ impl Store {
         Ok(Self(c))
     }
 
-    /// What is stored for a space: per key the value and its layer, user over system.
-    fn stored(&self, space: &str) -> rusqlite::Result<HashMap<String, (Value, String)>> {
-        let mut q = self.0.prepare_cached("SELECT key, value, layer FROM settings WHERE space = ?1 ORDER BY layer = 'user'")?;
+    /// What is stored for a space: per key every layer's value, user over system.
+    fn stored(&self, space: &str) -> rusqlite::Result<HashMap<String, Held>> {
+        let mut q = self.0.prepare_cached("SELECT key, value, layer FROM settings WHERE space = ?1 ORDER BY layer = 'user' DESC")?;
         let rows = q.query_map([space], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
-        let mut out = HashMap::new();
+        let mut out: HashMap<String, Held> = HashMap::new();
         for row in rows {
             let (key, value, layer) = row?;
             if let Ok(value) = serde_json::from_str(&value) {
-                out.insert(key, (value, layer));
+                out.entry(key).or_default().push((value, layer));
             }
         }
         Ok(out)
@@ -147,14 +166,12 @@ impl Store {
         Ok(())
     }
 
-    /// What a space's values are now. A stored one its schema no longer takes
-    /// (the app was updated) counts as not there.
+    /// What a space's values are now.
     pub fn values(&self, tabs: &[Tab], space: &str) -> rusqlite::Result<Map<String, Value>> {
         let stored = self.stored(space)?;
         let mut out = Map::new();
         for f in tabs.iter().filter(|t| t.space == space).flat_map(|t| &t.fields) {
-            let chosen = stored.get(&f.key).map(|(v, _)| v).filter(|v| f.accepts(v));
-            out.insert(f.key.clone(), chosen.unwrap_or(&f.default).clone());
+            out.insert(f.key.clone(), chosen(f, stored.get(&f.key)).0.clone());
         }
         Ok(out)
     }
@@ -168,11 +185,10 @@ impl Store {
                 .fields
                 .iter()
                 .map(|f| {
-                    let held = stored.get(&f.key).filter(|(v, _)| f.accepts(v));
+                    let (value, layer) = chosen(f, stored.get(&f.key));
                     json!({
                         "key": f.key, "title": f.title, "type": f.kind, "options": f.options, "default": f.default,
-                        "value": held.map_or(&f.default, |(v, _)| v),
-                        "layer": held.map_or("default", |(_, l)| l.as_str()),
+                        "value": value, "layer": layer,
                     })
                 })
                 .collect();
@@ -241,6 +257,27 @@ mod tests {
         let mut newer = t.clone();
         newer[0].fields[0].options = vec!["auto".into()];
         assert_eq!(s.values(&newer, "files").unwrap()["scheme"], "auto");
+    }
+
+    #[test]
+    fn a_stale_user_value_does_not_hide_the_system_one() {
+        let (s, mut t) = (store("hidden"), tabs());
+        t[0].fields[0].options = vec!["auto".into(), "dark".into(), "neon".into()];
+        s.set(&t, "files", "scheme", "system", &json!("dark")).unwrap();
+        s.set(&t, "files", "scheme", "user", &json!("neon")).unwrap();
+        t[0].fields[0].options.pop();
+        assert_eq!(s.values(&t, "files").unwrap()["scheme"], "dark");
+        let drawn = s.described(&t).unwrap();
+        assert_eq!(drawn[0]["fields"][0]["value"], "dark");
+        assert_eq!(drawn[0]["fields"][0]["layer"], "system");
+    }
+
+    #[test]
+    fn a_key_goes_in_one_tab_of_a_space() {
+        let t = tabs();
+        let again = t[0].fields.clone();
+        assert_eq!(declared_again(&t, "files", &again), Some("scheme"));
+        assert_eq!(declared_again(&t, "other", &again), None);
     }
 
     #[test]
