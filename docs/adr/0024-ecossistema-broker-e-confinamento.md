@@ -3,13 +3,13 @@
 Estado: aceita, implementada em parte. O corte vertical existe: intents, widgets como
 superfícies remotas, broker (`tessela broker`), `permissions.db`, `settings.db`, o app
 Settings e a cadeia de chamadas no devtools.
-**O nível confinado confina só no Linux,** com Landlock e um filtro seccomp, e por
-inteiro só a partir do ABI 9 do Landlock (veja
-[Confinamento](../ARCHITECTURE.md#confinamento)). No macOS e num Linux sem Landlock, um
-app confinado roda sem sandbox, e o log e o devtools dizem isso. Entre os processos fora
-de um sandbox, a identidade ainda vem de `TESSELA_APP`, definido pelo runner. O manifesto
-ainda declara a própria confiança: sem o campo o app é confinado, como decidido aqui, mas
-quem escrever `trusted` é atendido, sem instalação que o aprove. O estado de cada parte está no [roteiro](../ARCHITECTURE.md#roteiro), fases 2a e 2b.
+**O nível confinado confina só no Linux,** com Landlock e um filtro seccomp, e exige o
+ABI 9 do Landlock: abaixo disso, ou sem Landlock, um app confinado não inicia (veja
+[Confinamento](../ARCHITECTURE.md#confinamento)). No macOS, um app confinado roda sem
+sandbox, e o log e o devtools dizem isso. Entre os processos fora de um sandbox, a
+identidade ainda vem de `TESSELA_APP`, definido pelo runner. O manifesto ainda declara a
+própria confiança: sem o campo o app é confinado, como decidido aqui, e um app que diz
+`trusted` só roda depois que alguém aprova, uma vez, aquele app naquela pasta. O estado de cada parte está no [roteiro](../ARCHITECTURE.md#roteiro), fases 2a e 2b.
 
 Complementa as ADRs [0004](0004-capacidades.md),
 [0006](0006-pontos-de-extensao-sob-demanda.md) e
@@ -69,8 +69,8 @@ Parâmetros de sandbox são fixados ao iniciar o processo. Acesso à rede, porta
 Enquanto não houver mecanismo equivalente em outra plataforma, o nível confinado
 não confina nela. Isto mudou o que se decidiu de início, que era deixá-lo indisponível:
 um app confinado roda sem sandbox, para que o mesmo projeto rode no macOS, e diz isso no
-log e em `tessela devtools overview`. Um Linux sem Landlock faz o mesmo, com um aviso.
-Se ali o app deve se recusar a iniciar continua em aberto.
+log e em `tessela devtools overview`. No Linux, um kernel sem Landlock ou abaixo do ABI 9
+recusa o app: ninguém lê um aviso no log, e confinado é o nível que ninguém escolheu.
 
 ### Um broker como centro
 O desenho põe o Tessela no centro, e isso passa a ser um processo: um broker
@@ -345,10 +345,11 @@ trazer só o plugin que é o seu `[provider]`, atrás do gate e em sandbox.
   o guest volta a depender só do sandbox do engine, e o caminho para WASM, citado na
   arquitetura, ganha prioridade.
 - **Kernels sem o ABI 9 do Landlock:** sem o direito de conectar por caminho, um runner
-  tomado alcança o barramento da sessão, e por ele inicia o que quiser fora do sandbox.
-  O app roda e diz isso no log. Falta decidir se deveria se recusar a iniciar, ou
-  receber os sockets já abertos, com um filtro que feche `connect`, ou usar outro meio
-  (bubblewrap, um namespace de montagem).
+  tomado alcançaria o barramento da sessão, e por ele iniciaria o que quisesse fora do
+  sandbox. Por isso o app confinado se recusa a iniciar, e boa parte das distribuições de
+  hoje fica sem apps confinados. Para alcançá-las, faltaria receber os sockets já abertos,
+  com um filtro que feche `connect`, ou usar outro meio (bubblewrap, um namespace de
+  montagem).
 - **Rede de um provider:** um provider confinado não tem rede nenhuma, e ainda não há
   como declará-la no manifesto.
 - **Protocolos privilegiados do Wayland:** um runner confinado com acesso ao Wayland

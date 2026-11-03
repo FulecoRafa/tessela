@@ -93,6 +93,10 @@ e `__rt.define`). `tessela-unix` é o exemplo de referência.
 
 O renderer `Headless` está sempre disponível (testes e benchmarks).
 
+`persist` guarda só na memória e vale enquanto o host vive, como a
+[ADR 0014](adr/0014-timers-persist-quotas.md) decidiu. O que precisa sobreviver a um
+reinício é `shared(key, initial, { store: true })`, da capacidade `state`.
+
 ## Garantias de sandbox
 
 Testadas em `crates/tessela/tests/sandbox.rs`:
@@ -202,8 +206,9 @@ mesmo num mundo só dele.
   Não executa nada, não tem TCP nem UDP, não sinaliza nem inspeciona outro processo, e
   de `/proc` lê só uma lista de entradas.
 - **O provider do próprio app** roda atrás do gate, num domínio dele: executa o sistema
-  e o projeto, lê `/proc`, escreve só em `<state>/.data/<app>` e cria seu socket em
-  `gated/`. Não tem rede nenhuma, como a ADR pede: ainda não há como declarar rede.
+  e o projeto, escreve só em `<state>/.data/<app>` e cria seu socket em `gated/`. De
+  `/proc` lê a mesma lista do runner, com `loadavg`, `uptime` e `version` a mais, que o
+  Node pede. Não tem rede nenhuma, como a ADR pede: ainda não há como declarar rede.
 - **Providers oficiais, gate e broker ficam de fora.** Quem é o app sai do ambiente que
   a metade de fora deu ao provider, nunca do guest. Apps `trusted` e `system` rodam
   como sempre.
@@ -213,16 +218,22 @@ mesmo num mundo só dele.
   mandar `decide`, nem nos kernels em que alcança o socket.
 - **O portal** é alcançado de fora: o esquema de cores chega ao runner pela metade de
   fora, e o seletor de pasta roda no provider `files`.
-- **O que depende do kernel:** sem Landlock, ou fora do Linux, o app roda como antes,
-  e o log e o overview dizem `NOT confined`. Abaixo do ABI 9, o log diz o que ficou de
-  fora (TCP no 4, sockets abstratos e sinais no 6, sockets Unix por caminho no 9).
+- **O que depende do kernel:** no Linux, sem Landlock ou abaixo do ABI 9, um app
+  confinado não inicia, e o erro diz o que falta. Não há opção para contornar: resta um
+  kernel mais novo ou um app `trusted`, com alguém aprovando. Fora do Linux o app roda
+  como antes, e o log e o overview dizem `NOT confined`.
+- **Dizer `trusted` não basta.** Nada de um app assim roda, nem os plugins, até alguém
+  concordar uma vez para aquele app naquela pasta. É uma pergunta comum ao broker,
+  `tessela/trust.run`, que aparece nas Configurações e se revoga como as outras. Sem
+  tela, `tessela permissions approve DIR` diz sim. Qualquer falha é recusa. "Permitir uma
+  vez" deixa a execução subir e não salva nada, então ela ainda ouve as outras perguntas
+  como um app confinado. `system` não pergunta: só o que vem com o Tessela pode dizer isso.
 
 ### O que ainda não é verdade
 
-- **Só o Linux com Landlock ABI 9 confina contra código nativo.** Abaixo disso, um
-  processo tomado alcança o barramento da sessão, que inicia qualquer coisa fora do
-  sandbox, e os sockets de outros apps. O token protege só o broker. Sem Landlock, e no
-  macOS, nada é imposto, embora o app rode.
+- **Só o Linux com Landlock ABI 9 confina contra código nativo, e nele um app confinado
+  depende disso para rodar.** Boa parte das distribuições de hoje tem kernel mais velho, e
+  ali apps confinados não iniciam. No macOS nada é imposto, embora o app rode.
 - **O Wayland não isola os apps.** O socket do compositor é todo o protocolo: nada usa
   `wp_security_context_v1`, então um runner tomado pode pedir layer-shell, captura de
   tela, teclado virtual ou a área de transferência, se o compositor os oferecer.
@@ -230,10 +241,10 @@ mesmo num mundo só dele.
   caminhada por caminhos mostram nomes e tamanhos do home. `/etc` e `/sys` são legíveis,
   e um dotfile que é link para a store (home-manager) também. `setpriority` e `prlimit`
   alcançam outros processos do usuário. O filtro só existe em x86_64 e aarch64.
-- **Um provider de terceiro ainda vê um pouco dos outros.** As regras do Landlock são por
-  inode, e o pid de um filho ainda não existe, então `/proc` fica legível para o provider.
-  `environ`, `mem` e `maps` de quem está fora do domínio são recusados pelo próprio
-  Landlock, mas `/proc/<pid>/cmdline` e `/proc/net` não.
+- **O que um provider de terceiro inicia tem menos `/proc` que ele.** As regras entram
+  entre o fork e o exec, com o pid do provider. Um filho é outro pid. O Node roda inteiro
+  iniciado direto, ou por um wrapper que faz `exec`. Sob um wrapper que não faz, ele sobe e
+  serve, mas `process.memoryUsage()` falha com `EACCES`.
 - **`--confine-check` tenta de verdade.** Para provar que não alcança, ele conecta nos
   sockets reais da sessão, inclusive no do compositor: as tentativas são recusadas e nada
   é enviado.
@@ -241,9 +252,8 @@ mesmo num mundo só dele.
   definido pelo runner e trocável com `--name`. Qualquer processo do mesmo usuário fora
   de um sandbox lê o token e alcança os sockets (broker, providers, `intents.sock`), e
   pode reescrever `permissions.db`. O broker decide para apps que cooperam.
-- **O manifesto declara a própria confiança.** Só `system` depende de onde o app está.
-  Sem o campo o app é confinado, mas `trusted` vale para quem escrever `trusted`, sem
-  uma instalação que aprove.
+- **A aprovação de `trusted` vale para a pasta, não para o conteúdo.** Quem troca o que
+  há numa pasta já aprovada continua aprovado. Só `system` depende de onde o app está.
 - **O broker só responde.** Ele não inicia processos confinados (só o Settings) nem
   roteia chamadas: quem pergunta antes de agir é o provider oficial, ou o gate diante de
   um provider de terceiro. O protocolo não tem versão nem `caller`.
@@ -264,19 +274,24 @@ mesmo num mundo só dele.
   pergunta volta. Por isso **Esquecer pergunta outra vez logo em seguida** quando o app
   está assinando: esquecer é voltar a não ter decisão, não negar. Quem quer parar nega.
 - **`context` não foi separado:** relógio continua junto com usuário, hostname e home.
-- **Parar um provider espera até 2 s, e não mata.** Um provider mais lento que isso ainda
-  segura o socket quando a próxima execução sobe, e ela pode perdê-lo.
 - **Uma execução à mão deixa o broker rodando.** O broker sobe quando alguém pergunta e
-  não sai quando quem perguntou sai.
-- **O que foi visto em tela é pouco.** As janelas foram vistas em pixels só num sway sem
-  tela, com ponteiro virtual. No macOS foram lidas pela árvore do devtools, e no Hyprland
-  de verdade só pelo `hyprctl`. Faltam teclado real, um portal clicado até o fim e o
-  `zenity`.
-- **O confinamento foi verificado numa máquina só:** NixOS, kernel 7.1.5, Landlock
-  ABI 9, GPU Intel com Mesa, sway sem tela. Não foram verificados Hyprland (o socket
-  dele é recusado, então o que `tessela-desktop` lê de lá deve ficar vazio num app
-  confinado), X11, NVIDIA, outra distro e kernels com ABI abaixo de 9. O caso sem
-  Landlock só foi simulado, com as chamadas respondendo `ENOSYS`.
+  não sai quando quem perguntou sai. Só termina quando o socket dele some, como ao fim
+  da sessão.
+- **O `Input` só acrescenta no fim.** Não há cursor (a seta para a esquerda não faz nada)
+  nem seleção. Ctrl+A vai para o guest como um atalho. Não há método de entrada: uma tecla
+  morta que compõe funciona, mas seguida de uma letra sem composição perde o acento.
+  Um guest que recusa uma tecla deixando o valor como estava só é ouvido quando o foco
+  sai do campo.
+- **Trazer uma janela para a frente depende do compositor.** O Tessela pede com
+  xdg-activation. No Hyprland, com `misc:focus_on_activate` no padrão (`false`), a janela
+  só fica marcada como urgente: um intent para um app em outro workspace não mostra nada.
+  Com a opção ligada, o Hyprland muda para o workspace dela e dá o foco.
+- **O confinamento foi verificado numa máquina só:** NixOS, kernel 7.1.5, Landlock ABI 9,
+  GPU Intel com Mesa, em sway sem tela e no Hyprland 0.56 de uma sessão real, onde files e
+  notes rodaram confinados com ponteiro e teclado reais, e o portal foi usado até o fim.
+  Não foram verificados o `zenity`, X11, NVIDIA, outra distro e um kernel de verdade abaixo
+  do ABI 9. Também falta conferir no Hyprland que o que `tessela-desktop` lê do socket
+  dele fica vazio num app confinado.
 - **Validação da ADR 0024:** faltam o provider de miniaturas e a migração do farol para
   os providers de apps, janelas e arquivos. Os testes adversários usam um provider em
   shell, no lugar do de miniaturas. O SIGSEGV do QuickJS segue em aberto, e nenhum teste
