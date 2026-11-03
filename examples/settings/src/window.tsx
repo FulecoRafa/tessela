@@ -168,6 +168,7 @@ function Problems() {
     p.permissions ? `As decisões de permissão não puderam ser lidas, então todo pedido de um app está sendo negado sem perguntar. ${moveAway(p.permissionsFile, "as decisões guardadas nele se perdem.")}` : "",
     p.settings ? `As configurações não puderam ser lidas: os apps seguem nos valores padrão, e nada do que mudar aqui será salvo. ${moveAway(p.settingsFile, "o que estava configurado nele se perde.")}` : "",
     p.truncated ? "Há dados demais para mostrar: parte da atividade, das permissões ou das configurações ficou de fora." : "",
+    ...(p.manifests ?? []).map((m) => `O app em ${m.path} não abre, porque não foi possível ler o manifesto dele. ${m.error}`),
   ].filter((l) => l !== "");
   if (lines.length === 0) return null;
   return (

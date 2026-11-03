@@ -21,6 +21,7 @@ export interface Problems {
   settings?: string | null;
   settingsFile?: string | null;
   truncated?: boolean;
+  manifests?: { path: string; error: string }[] | null;
 }
 export const problems = () => broker.subscribe<Problems>("problems")() ?? {};
 const titles = () => broker.subscribe<Record<string, Record<string, string>>>("titles")() ?? {};

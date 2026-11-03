@@ -47,7 +47,7 @@ use rusqlite::{Connection, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::project::{hidden, Project, Trust};
+use crate::project::{hidden, BrokenManifest, Project, Trust};
 use crate::settings::{self, Store, Tab};
 
 const MAX_REQUEST: u64 = 64 << 10;
@@ -74,6 +74,8 @@ const TRACE_KEPT: i64 = 2000;
 const TRACE_SHOWN: i64 = 200;
 /// How long the installed apps' settings schemas are taken as read.
 const CATALOG_FOR: Duration = Duration::from_secs(5);
+/// Broken manifests shown at a time.
+const MAX_MANIFESTS: usize = 20;
 /// Who takes longer than this to read what it is sent is dropped.
 const WRITE_WITHIN: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 5000 });
 /// Changes closer than this reach the watchers together.
@@ -184,11 +186,19 @@ struct Catalog {
     titles: Value,
     /// To tell what was left by an app that is gone.
     apps: HashSet<String>,
+    /// Manifests that would not load: to a person, an app that is just not there.
+    broken: Vec<BrokenManifest>,
 }
 
 impl Catalog {
-    fn of(apps: &[Project]) -> Self {
-        Self { tabs: settings::tabs_of(apps), titles: titles_of(apps), apps: apps.iter().map(|p| p.name.clone()).collect() }
+    fn of(apps: &[Project], broken: Vec<BrokenManifest>) -> Self {
+        Self { tabs: settings::tabs_of(apps), titles: titles_of(apps), apps: apps.iter().map(|p| p.name.clone()).collect(), broken }
+    }
+
+    /// A bounded part of the state: Settings has a banner to fit them in.
+    fn manifests(&self) -> Value {
+        let clipped = |error: &str| error.chars().take(MAX_FIELD).collect::<String>();
+        self.broken.iter().take(MAX_MANIFESTS).map(|b| json!({ "path": b.path.display().to_string(), "error": clipped(&b.error) })).collect()
     }
 }
 
@@ -453,18 +463,25 @@ impl Broker {
         let broker = Arc::new(Self { token: Default::default(), inner: Mutex::new(Inner::new(dir)), catalog: Mutex::new(None), changed: bounded(1) });
         let publisher = broker.clone();
         std::thread::Builder::new().name("broker-publish".into()).spawn(move || {
+            let mut told = Vec::new();
             loop {
-                // Fixing a store is moving a file, and nothing tells us of that:
-                // what Settings says about it would stay after it stopped being true.
-                match publisher.changed.1.recv_timeout(BROKEN_STORE_TRIED_EVERY) {
-                    Ok(()) => {}
-                    Err(RecvTimeoutError::Timeout) if publisher.inner.lock().unwrap().store_fixed() => {}
-                    Err(RecvTimeoutError::Timeout) => continue,
+                // Fixing a store is moving a file, and a manifest breaks with no
+                // write to the broker: nothing tells us of either, and what
+                // Settings says about them would stay after it stopped being true.
+                let asked = match publisher.changed.1.recv_timeout(BROKEN_STORE_TRIED_EVERY) {
+                    Ok(()) => true,
+                    Err(RecvTimeoutError::Timeout) => publisher.inner.lock().unwrap().store_fixed(),
                     Err(RecvTimeoutError::Disconnected) => break,
+                };
+                if !asked && publisher.inner.lock().unwrap().watchers.is_empty() {
+                    continue;
                 }
                 let catalog = publisher.catalog();
-                publisher.inner.lock().unwrap().tell_watchers(&catalog);
-                std::thread::sleep(PUBLISH_EVERY);
+                if asked || catalog.broken != told {
+                    told = catalog.broken.clone();
+                    publisher.inner.lock().unwrap().tell_watchers(&catalog);
+                    std::thread::sleep(PUBLISH_EVERY);
+                }
             }
         })?;
         Ok(broker)
@@ -475,7 +492,8 @@ impl Broker {
         match &*cached {
             Some((at, catalog)) if at.elapsed() < CATALOG_FOR => catalog.clone(),
             _ => {
-                let catalog = Arc::new(Catalog::of(&Project::installed()));
+                let (apps, broken) = Project::scan();
+                let catalog = Arc::new(Catalog::of(&apps, broken));
                 *cached = Some((Instant::now(), catalog.clone()));
                 catalog
             }
@@ -578,6 +596,9 @@ impl Inner {
         }
         self.db_broken = state["permissions_error"].is_string();
         self.settings_broken = state["settings_error"].is_string();
+        if !catalog.broken.is_empty() {
+            state["manifests"] = catalog.manifests();
+        }
         fit(state)
     }
 
@@ -1543,6 +1564,22 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(12), "{:?}", started.elapsed());
         until("the stuck one is dropped and the reader is not", || watchers() == 1);
         until("the reader goes on being told", || told.load(Ordering::Relaxed) >= 2);
+    }
+
+    #[test]
+    fn a_manifest_that_would_not_load_reaches_who_draws_the_state() {
+        let dir = self::dir("broken-manifest");
+        let mut b = Inner::new(dir);
+        assert!(b.state(&Catalog::default())["manifests"].is_null());
+        let broken = |n: usize, error: String| BrokenManifest { path: format!("/apps/{n}").into(), error };
+        let catalog = Catalog { broken: vec![broken(1, "line 1".into())], ..Catalog::default() };
+        assert_eq!(b.state(&catalog)["manifests"], json!([{ "path": "/apps/1", "error": "line 1" }]));
+        // However many, however long: a bad directory does not bury the rest.
+        let many = (0..MAX_MANIFESTS * 2).map(|n| broken(n, "x".repeat(MAX_FIELD * 2))).collect();
+        let state = b.state(&Catalog { broken: many, ..Catalog::default() });
+        let shown = state["manifests"].as_array().unwrap();
+        assert_eq!(shown.len(), MAX_MANIFESTS);
+        assert_eq!(shown[0]["error"].as_str().unwrap().len(), MAX_FIELD);
     }
 
     #[test]
