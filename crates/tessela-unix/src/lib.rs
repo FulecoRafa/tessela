@@ -233,17 +233,28 @@ impl Module for UnixServices {
                 }
                 let key = self.next_key.fetch_add(1, Ordering::Relaxed);
                 let sink = cx.sink();
+                let called = format!("{service}.{method}");
                 self.connector.call(
                     &service,
                     &method,
                     call_args,
                     DeliverySink::new(move |d| {
-                        if let (Delivery::CallResult { result, .. }, Some(f)) = (d, callback) {
-                            let value = match result {
-                                Ok(v) => json!({ "ok": true, "value": v }),
-                                Err(e) => json!({ "ok": false, "error": e }),
-                            };
-                            sink.send(Inbound::Reply { f, value });
+                        if let Delivery::CallResult { result, .. } = d {
+                            match callback {
+                                Some(f) => {
+                                    let value = match result {
+                                        Ok(v) => json!({ "ok": true, "value": v }),
+                                        Err(e) => json!({ "ok": false, "error": e }),
+                                    };
+                                    sink.send(Inbound::Reply { f, value });
+                                }
+                                // Nobody is listening, and it should not vanish.
+                                None => {
+                                    if let Err(e) = result {
+                                        log::warn!("{called}: {e}");
+                                    }
+                                }
+                            }
                         }
                         true
                     }),

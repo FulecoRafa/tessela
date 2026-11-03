@@ -17,7 +17,7 @@ use std::rc::Rc;
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::Declared;
 use rquickjs::{Context, Ctx, Function, Module, Persistent, Runtime, Type, Value as JsValue};
-use serde_json::{Map, Number, Value};
+use serde_json::{Map, Value};
 use tessela_core::{
     Engine, EngineFactory, FnId, GuestError, HostCtx, IMPORT_EXTENSIONS, Lang, Sources, fn_kind,
     marker, prop_key, resolve_import,
@@ -318,9 +318,7 @@ impl ToJson<'_> {
             Type::Uninitialized | Type::Undefined | Type::Null => Value::Null,
             Type::Bool => Value::Bool(v.as_bool().unwrap_or(false)),
             Type::Int => Value::Number(v.as_int().unwrap_or(0).into()),
-            Type::Float => Number::from_f64(v.as_float().unwrap_or(0.0))
-                .map(Value::Number)
-                .unwrap_or(Value::Null),
+            Type::Float => tessela_core::guest_number(v.as_float().unwrap_or(0.0)),
             Type::String => Value::String(
                 v.as_string()
                     .and_then(|s| s.to_string().ok())

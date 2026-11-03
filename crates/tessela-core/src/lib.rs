@@ -428,6 +428,17 @@ pub trait EngineFactory: Send + Sync + 'static {
 }
 
 pub const BIND: &str = "$bind";
+/// A guest's number as JSON. Lua and JavaScript numbers are doubles, and `1.0`
+/// is not an integer to whoever reads it on the other side of a socket, so a
+/// whole one that a double holds exactly travels as an integer.
+pub fn guest_number(n: f64) -> Value {
+    const EXACT: f64 = (1u64 << 53) as f64;
+    if n.fract() == 0.0 && n.abs() <= EXACT {
+        return Value::Number((n as i64).into());
+    }
+    serde_json::Number::from_f64(n).map_or(Value::Null, Value::Number)
+}
+
 pub const FN: &str = "$fn";
 pub const ACTION: &str = "$action";
 

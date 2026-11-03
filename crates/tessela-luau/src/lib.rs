@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use mlua::{Function, Lua, Table, Value as LuaValue, VmState};
-use serde_json::{Map, Number, Value};
+use serde_json::{Map, Value};
 use tessela_core::{Engine, EngineFactory, FnId, GuestError, HostCtx, Lang, fn_kind, marker};
 
 const PRELUDE: &str = include_str!("prelude.luau");
@@ -98,9 +98,7 @@ impl ToJson<'_> {
             LuaValue::Nil => Value::Null,
             LuaValue::Boolean(b) => Value::Bool(b),
             LuaValue::Integer(i) => Value::Number(i.into()),
-            LuaValue::Number(n) => Number::from_f64(n)
-                .map(Value::Number)
-                .unwrap_or(Value::Null),
+            LuaValue::Number(n) => tessela_core::guest_number(n),
             LuaValue::String(s) => Value::String(s.to_string_lossy()),
             LuaValue::Table(t) => self.table(t, depth)?,
             LuaValue::Function(f) => {
