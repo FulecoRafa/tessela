@@ -459,6 +459,42 @@ fn a_broken_manifest_is_said_once_however_often_the_registry_looks() {
     assert_eq!(said.matches("apps/broken: ").count(), 1, "{said}");
 }
 
+/// Asked to stop while it still waits for a provider's socket: what it started stops too.
+#[test]
+fn a_signal_while_starting_stops_what_was_started() {
+    let w = World::new();
+    let app = w.dir.join("apps/slow");
+    let pid = w.dir.join("provider.pid");
+    std::fs::create_dir_all(app.join("src")).unwrap();
+    std::fs::write(app.join("src/window.tsx"), WINDOW).unwrap();
+    std::fs::write(
+        app.join("provider.sh"),
+        // Not `exec`: the world finds what is left by the path in its command line.
+        format!("echo $$ > {0}.tmp\nmv {0}.tmp {0}\nwhile :; do sleep 1; done\n", pid.display()),
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("tessela.toml"),
+        "name = \"slow\"\ntrust = \"trusted\"\n[surfaces.window]\nentry = \"src/window.tsx\"\n[plugins.slow]\ncommand = [\"sh\", \"provider.sh\"]\nservices = [\"never-comes\"]\n",
+    )
+    .unwrap();
+    let mut run = w.tessela().args(["run", app.to_str().unwrap(), "--headless"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !pid.exists() {
+        assert!(Instant::now() < deadline, "the provider never started");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let provider: i32 = std::fs::read_to_string(&pid).unwrap().trim().parse().unwrap();
+    // SAFETY: plain calls, on pids this test started.
+    unsafe { libc::kill(run.id() as i32, libc::SIGTERM) };
+    run.wait().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while unsafe { libc::kill(provider, 0) } == 0 {
+        assert!(Instant::now() < deadline, "the provider outlived the run");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// A bar that shows one widget, and the app that offers it, with this entry.
 fn a_bar_with_a_widget(w: &mut World, widget: &str) {
     let bar = w.dir.join("apps/bar");

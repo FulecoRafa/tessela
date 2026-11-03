@@ -314,6 +314,12 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
         project.keep_stderr_log_short();
         (Some(Arc::new(Plugins::start(&project.plugins, &project.root, &services))), None)
     };
+    // A signal during the wait below has to stop what was just started. In a
+    // sandbox the half outside sees to that, and here it would be a second thread.
+    let early = plugins.is_some().then(|| Arc::new(SharedState::with_store(project.state_file())));
+    if let Some(state) = &early {
+        end_of_run(state.clone(), plugins.clone());
+    }
     // Give plugins a moment to create their sockets before the first render:
     // the declared ones are waited for (up to 3 s), the others get 300 ms.
     if !project.plugins.is_empty() {
@@ -357,8 +363,11 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
     if let Some(relay) = &relay {
         desktop.context.scheme_from(relay.scheme());
     }
-    let state = Arc::new(SharedState::with_store(project.state_file()));
-    end_of_run(state.clone(), plugins.clone());
+    let state = early.unwrap_or_else(|| {
+        let state = Arc::new(SharedState::with_store(project.state_file()));
+        end_of_run(state.clone(), None);
+        state
+    });
     let mut builder = App::builder()
         .engines(tessela::engines())
         .module(UnixServices::new([services.clone()]))
