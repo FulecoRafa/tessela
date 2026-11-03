@@ -3,7 +3,7 @@
 //! ```toml
 //! name = "my-shell"
 //! id = "io.github.me.MyShell"          # identity of an installed app (docs/adr/0024)
-//! trust = "trusted"                    # "system", "trusted" (default) or "confined"
+//! trust = "trusted"                    # "system", "trusted" or "confined" (default)
 //! font = "Inter"
 //! themes = ["../my-kit/theme.toml"]   # [dark] and [light] tokens, merged in order (confined: inside the project)
 //!
@@ -103,8 +103,8 @@ pub struct Project {
 #[serde(rename_all = "lowercase")]
 pub enum Trust {
     System,
-    #[default]
     Trusted,
+    #[default]
     Confined,
 }
 
@@ -560,7 +560,7 @@ impl Project {
             let own = self.provider.as_ref().is_some_and(|d| c.split_once(':').is_some_and(|(_, s)| s == d.name) && reaches(c, &d.name));
             anyhow::ensure!(
                 self.trust != Trust::Confined || own || CONFINED_MAY_ASK.contains(&c.as_str()),
-                "a confined project cannot use {c}: it may ask for {}, and its own [provider]",
+                "a confined project, which is what one without `trust` is, cannot use {c}: it may ask for {}, and its own [provider]",
                 CONFINED_MAY_ASK.join(", ")
             );
         }
@@ -912,12 +912,12 @@ mod tests {
     #[test]
     fn a_plugin_may_declare_several_services_once_each() {
         let ok = project(
-            "name = \"p\"\n[surfaces]\n[plugins.all]\ncommand = [\"bin/all\"]\nservices = [\"audio\", \"power\"]\n",
+            "name = \"p\"\ntrust = \"trusted\"\n[surfaces]\n[plugins.all]\ncommand = [\"bin/all\"]\nservices = [\"audio\", \"power\"]\n",
         )
         .unwrap();
         assert_eq!(ok.plugins["all"].services, ["audio", "power"]);
         let twice = project(
-            "name = \"p\"\n[surfaces]\n[plugins.a]\ncommand = [\"a\"]\nservices = [\"audio\"]\n[plugins.b]\ncommand = [\"b\"]\nservices = [\"audio\", \"x\"]\n",
+            "name = \"p\"\ntrust = \"trusted\"\n[surfaces]\n[plugins.a]\ncommand = [\"a\"]\nservices = [\"audio\"]\n[plugins.b]\ncommand = [\"b\"]\nservices = [\"audio\", \"x\"]\n",
         );
         assert!(
             twice
@@ -926,7 +926,7 @@ mod tests {
                 .contains("declared by two plugins")
         );
         let bad = project(
-            "name = \"p\"\n[surfaces]\n[plugins.a]\ncommand = [\"a\"]\nservices = [\"../x\"]\n",
+            "name = \"p\"\ntrust = \"trusted\"\n[surfaces]\n[plugins.a]\ncommand = [\"a\"]\nservices = [\"../x\"]\n",
         );
         assert!(bad.is_err());
     }
@@ -1043,13 +1043,21 @@ mod tests {
                 assert!(project(&widget).is_err(), "widget, {trust}, {cap}");
             }
         }
-        assert!(project("name = \"p\"\n[surfaces.a]\nentry = \"a.tsx\"\ncapabilities = [\"service:audio\"]\n").is_ok());
+        assert!(project("name = \"p\"\ntrust = \"trusted\"\n[surfaces.a]\nentry = \"a.tsx\"\ncapabilities = [\"service:audio\"]\n").is_ok());
+    }
+
+    #[test]
+    fn a_project_that_says_nothing_is_confined() {
+        let p = project("name = \"p\"\n[surfaces]\n").unwrap();
+        assert_eq!(p.trust, Trust::Confined);
+        let asked = project("name = \"p\"\n[surfaces.a]\nentry = \"a.tsx\"\ncapabilities = [\"service:audio\"]\n");
+        assert!(asked.unwrap_err().to_string().contains("without `trust`"));
     }
 
     #[test]
     fn a_widget_run_is_checked_too() {
         let mut p = project(
-            "name = \"p\"\n[surfaces]\n[[widgets]]\nname = \"w\"\ntitle = \"w\"\nentry = \"w.tsx\"\ncapabilities = [\"service:audio\"]\n",
+            "name = \"p\"\ntrust = \"trusted\"\n[surfaces]\n[[widgets]]\nname = \"w\"\ntitle = \"w\"\nentry = \"w.tsx\"\ncapabilities = [\"service:audio\"]\n",
         )
         .unwrap();
         p.widgets[0].capabilities = vec!["service:permissions".into()];
@@ -1191,7 +1199,7 @@ mod tests {
         assert!(far.unwrap_err().to_string().contains("inside the project"));
         let up = project("name = \"p\"\ntrust = \"confined\"\nthemes = [\"../kit/theme.toml\"]\n[surfaces]\n");
         assert!(up.unwrap_err().to_string().contains("inside the project"));
-        let device = project("name = \"p\"\nthemes = [\"/dev/zero\"]\n[surfaces]\n");
+        let device = project("name = \"p\"\ntrust = \"trusted\"\nthemes = [\"/dev/zero\"]\n[surfaces]\n");
         assert!(format!("{:#}", device.unwrap_err()).contains("regular"), "nor may a trusted one read a device");
     }
 
@@ -1210,7 +1218,7 @@ mod tests {
     #[test]
     fn unknown_providers_are_refused() {
         let mut p = project(
-            "name = \"p\"\n[surfaces.a]\nentry = \"a.tsx\"\ncapabilities = [\"provider:nope\"]\n",
+            "name = \"p\"\ntrust = \"trusted\"\n[surfaces.a]\nentry = \"a.tsx\"\ncapabilities = [\"provider:nope\"]\n",
         )
         .unwrap();
         assert!(p.add_providers().is_err());

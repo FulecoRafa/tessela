@@ -8,8 +8,8 @@ inteiro só a partir do ABI 9 do Landlock (veja
 [Confinamento](../ARCHITECTURE.md#confinamento)). No macOS e num Linux sem Landlock, um
 app confinado roda sem sandbox, e o log e o devtools dizem isso. Entre os processos fora
 de um sandbox, a identidade ainda vem de `TESSELA_APP`, definido pelo runner. O manifesto
-declara a própria confiança, e o padrão no código é `Trusted`, não Confinado como decidido
-aqui. O estado de cada parte está no [roteiro](../ARCHITECTURE.md#roteiro), fases 2a e 2b.
+ainda declara a própria confiança: sem o campo o app é confinado, como decidido aqui, mas
+quem escrever `trusted` é atendido, sem instalação que o aprove. O estado de cada parte está no [roteiro](../ARCHITECTURE.md#roteiro), fases 2a e 2b.
 
 Complementa as ADRs [0004](0004-capacidades.md),
 [0006](0006-pontos-de-extensao-sob-demanda.md) e
