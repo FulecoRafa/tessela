@@ -331,9 +331,7 @@ fn chosen_scheme(system: crossbeam_channel::Receiver<String>) -> crossbeam_chann
             return;
         }
         *held = setting.clone();
-        if let Some(scheme) = setting.or_else(|| last_system.lock().unwrap().clone()) {
-            let _ = tx.send(scheme);
-        }
+        let _ = tx.send(settings::shown_scheme(setting, last_system.lock().unwrap().clone()));
     });
     if let Err(e) = watch {
         log::warn!("settings: {e}");
