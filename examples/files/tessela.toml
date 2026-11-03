@@ -20,7 +20,6 @@ params = { path = "string" }
 name = "recent"
 title = "Pastas recentes"
 entry = "src/widgets/recent.tsx"
-refresh = "5m"
 capabilities = ["provider:files"]
 
 # A tab in Settings, from data alone.

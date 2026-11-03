@@ -43,7 +43,6 @@
 //! name = "recent"
 //! title = "Pastas recentes"
 //! entry = "src/widgets/recent.tsx"
-//! refresh = "5m"
 //! capabilities = ["provider:files"]
 //!
 //! [theme.dark]                         # tokens for "$name" colors (override the files)
@@ -161,8 +160,6 @@ pub struct WidgetConfig {
     pub name: String,
     pub title: String,
     pub entry: String,
-    #[serde(default)]
-    pub refresh: Option<String>,
     #[serde(default)]
     pub capabilities: Vec<String>,
 }

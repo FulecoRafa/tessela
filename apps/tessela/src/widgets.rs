@@ -17,8 +17,8 @@
 //! only ever call back into its own process and never names a function of the
 //! host. The vocabulary of the host's guest validates the rest.
 //!
-//! The process lives as long as the widget is shown. Evaluating it on demand,
-//! at the cadence of `refresh`, is still to come.
+//! The process lives as long as the widget is shown. Evaluating it on demand
+//! (docs/adr/0024) is still to come, and with it a `refresh` in the manifest.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};

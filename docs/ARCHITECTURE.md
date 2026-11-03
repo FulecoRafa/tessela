@@ -175,7 +175,7 @@ Permissões saíram da fase 4 e vieram com os providers, como a ADR 0024 pede. A
   confinado não pode usar `provider:registry`. Entregar um intent não passa pelo
   broker, e o app de destino não sabe quem chamou.
 - **Widgets não são sob demanda.** O processo vive enquanto o widget é mostrado, um
-  runner por widget, e `refresh` é lido do manifesto e ignorado.
+  runner por widget. O `refresh` da ADR não existe no manifesto, que recusa o campo.
 - **Revogar vale só para as próximas chamadas.** Assinaturas ativas não são encerradas.
 - **`context` não foi separado:** relógio continua junto com usuário, hostname e home.
 - **Nada disto foi verificado no Linux ou no Wayland.** O corte rodou no macOS, sem
