@@ -190,7 +190,24 @@ fn theme_tokens(tokens: &HashMap<String, String>) -> HashMap<String, u32> {
         .collect()
 }
 
+/// A run looks at the path it is given and nowhere else, and that is not what someone
+/// who typed an app's name expects. So what was there to find, and how to get at it.
+fn no_project_at(path: &std::path::Path) -> String {
+    let installed = Project::installed();
+    let named = |p: &&Project| path.as_os_str() == p.name.as_str();
+    let found = match installed.iter().find(named) {
+        Some(app) => format!("{} is installed: tessela run {}", app.name, app.root.display()),
+        None => {
+            let names: Vec<&str> = installed.iter().map(|p| p.name.as_str()).collect();
+            let names = if names.is_empty() { "none".to_string() } else { names.join(", ") };
+            format!("no installed app has that name either (in the system's, TESSELA_APPS or XDG_DATA_HOME/tessela/apps): {names}")
+        }
+    };
+    format!("no project at {}\n`tessela run` takes a project's directory, not an app's name; {found}", path.display())
+}
+
 fn run(args: RunArgs) -> anyhow::Result<()> {
+    anyhow::ensure!(args.project.exists(), "{}", no_project_at(&args.project));
     let mut project = Project::load(&args.project)?;
     if let Some(name) = &args.name {
         project.rename(name)?;

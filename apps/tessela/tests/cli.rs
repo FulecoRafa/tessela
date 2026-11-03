@@ -390,3 +390,26 @@ fn revoking_says_how_many_went() {
 
     assert!(out(&w.run(&["--help"])).contains("(no SCOPE: all of them)"));
 }
+
+#[test]
+fn a_project_that_is_not_there_says_what_was_looked_at() {
+    let w = World::new();
+    let run = |what: &str| w.tessela().current_dir(&w.dir).args(["run", what, "--headless"]).output().unwrap();
+
+    let nothing = run("kept");
+    assert!(!nothing.status.success());
+    let said = err(&nothing);
+    assert!(said.contains("no project at kept"), "{said}");
+    assert!(said.contains("a project's directory, not an app's name"), "{said}");
+    assert!(said.contains("TESSELA_APPS") && said.contains("plain"), "what there is: {said}");
+
+    let installed = run("plain");
+    assert!(!installed.status.success(), "a run takes a path: {}", out(&installed));
+    let said = err(&installed);
+    assert!(said.contains("plain is installed: tessela run /"), "{said}");
+    assert!(said.contains("apps/plain"), "{said}");
+
+    let elsewhere = w.dir.join("nothing-here");
+    let empty = w.tessela().env("TESSELA_APPS", &elsewhere).env("XDG_DATA_HOME", &elsewhere).args(["run", "kept"]).output().unwrap();
+    assert!(err(&empty).contains("apps): none"), "{}", err(&empty));
+}
