@@ -10,10 +10,11 @@ cargo test -q >/dev/null 2>&1
 
 echo "== go vet"
 (cd services/power && go vet ./...)
-(cd sdk/go && go vet ./...)
+(cd sdk/go && go vet ./... && go test ./...)
 
 echo "== python"
 python3 -m py_compile sdk/python/marathon_service.py services/sys/sys_service.py
+python3 sdk/python/test_marathon_service.py
 
 echo "== end to end (headless, 7s)"
 out=$(./demo.sh --headless --seconds 8 --click profile@2.5 --click clock@4 --scroll profile@5:-1 2>&1)

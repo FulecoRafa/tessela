@@ -138,12 +138,21 @@ func (s *Service) Serve() error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	_ = os.Remove(path) // stale socket from a previous run
+	if err := clearSocket(path); err != nil {
+		return err
+	}
 	ln, err := net.Listen("unix", path)
 	if err != nil {
 		return err
 	}
+	// Closing would remove whatever is at the path by then: see below.
+	ln.(*net.UnixListener).SetUnlinkOnClose(false)
 	_ = os.Chmod(path, 0o600) // only this user may connect
+	ours, err := os.Stat(path)
+	if err != nil {
+		ln.Close()
+		return err
+	}
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 	go func() {
@@ -154,7 +163,10 @@ func (s *Service) Serve() error {
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			_ = os.Remove(path)
+			// A newer instance may have replaced it; leave that one alone.
+			if now, statErr := os.Stat(path); statErr == nil && os.SameFile(ours, now) {
+				_ = os.Remove(path)
+			}
 			if errors.Is(err, net.ErrClosed) {
 				return nil
 			}
@@ -162,6 +174,20 @@ func (s *Service) Serve() error {
 		}
 		go s.handle(conn)
 	}
+}
+
+// clearSocket makes way for a new socket. Live: someone else serves it. Dead (a
+// crash left it behind): clean up.
+func clearSocket(path string) error {
+	conn, err := net.Dial("unix", path)
+	if err == nil {
+		conn.Close()
+		return fmt.Errorf("%s is served by another process", path)
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return os.Remove(path)
 }
 
 func (s *Service) handle(conn net.Conn) {

@@ -22,9 +22,11 @@ first, then every change.
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import signal
+import socket
 import sys
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -36,6 +38,19 @@ def socket_path(name: str) -> Path:
         runtime = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
         base = os.path.join(runtime, "marathon", "services")
     return Path(base) / f"{name}.sock"
+
+
+def _clear(path: Path) -> None:
+    """Live: someone else serves it. Dead (a crash left it behind): clean up."""
+    try:
+        with socket.socket(socket.AF_UNIX) as probe:
+            probe.connect(str(path))
+    except FileNotFoundError:
+        return
+    except OSError:
+        path.unlink(missing_ok=True)
+        return
+    raise OSError(errno.EADDRINUSE, f"{path} is served by another process")
 
 
 class _Client:
@@ -136,9 +151,10 @@ class Service:
     async def serve(self, *background: Awaitable[Any]) -> None:
         path = socket_path(self.name)
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        path.unlink(missing_ok=True)
+        _clear(path)
         server = await asyncio.start_unix_server(self._handle, path=str(path))
         os.chmod(path, 0o600)
+        ours = path.stat().st_ino
         print(f"{self.name}: listening on {path}", file=sys.stderr)
         stop = asyncio.Event()
         loop = asyncio.get_running_loop()
@@ -149,7 +165,12 @@ class Service:
             await stop.wait()
         for t in tasks:
             t.cancel()
-        path.unlink(missing_ok=True)
+        # A newer instance may have replaced it; leave that one alone.
+        try:
+            if path.stat().st_ino == ours:
+                path.unlink()
+        except FileNotFoundError:
+            pass
 
     def run(self, *background: Awaitable[Any]) -> None:
         asyncio.run(self.serve(*background))
