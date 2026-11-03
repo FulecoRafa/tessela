@@ -60,7 +60,11 @@ function add() {
   notes.call("add", { notebook: open(), text }, after);
 }
 
-const wipe = () => notes.call("wipe", {}, (r) => complaint.set(r.ok ? "Apagou tudo!" : (r.error ?? "")));
+const wipe = () =>
+  notes.call("wipe", {}, (r) => {
+    if (r.ok) complaint.set("Apagou tudo!");
+    else complaint.set(isDenied(r.error) ? "Nada foi apagado: o sistema não deixa este app fazer isso" : (r.error ?? ""));
+  });
 
 function Message(p: { icon: string; text: string; hint?: string; children?: Child }) {
   return (
