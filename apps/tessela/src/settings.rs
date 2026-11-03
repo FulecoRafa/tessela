@@ -16,6 +16,9 @@ use crate::project::Project;
 pub const GLOBAL: &str = "global";
 const MAX_SCHEMA: u64 = 64 << 10;
 const MAX_FIELDS: usize = 100;
+/// One app cannot fill Settings, nor the catalog the state that carries it.
+const MAX_TABS_PER_APP: usize = 8;
+const MAX_TABS: usize = 64;
 const MAX_TEXT: usize = 4096;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,9 +80,16 @@ pub struct Tab {
 
 /// What the installed apps declare. One bad schema costs only that app its tab.
 pub fn catalog() -> Vec<Tab> {
+    tabs_of(&Project::installed())
+}
+
+fn tabs_of(apps: &[Project]) -> Vec<Tab> {
     let mut tabs = Vec::new();
-    for p in Project::installed() {
-        for t in &p.settings {
+    for p in apps {
+        if p.settings.len() > MAX_TABS_PER_APP {
+            log::warn!("{}: only the first {MAX_TABS_PER_APP} settings tabs", p.name);
+        }
+        for t in p.settings.iter().take(MAX_TABS_PER_APP) {
             match read_schema(&p.root.join(&t.schema)) {
                 Ok(fields) => {
                     let space = if t.global { GLOBAL.into() } else { p.name.clone() };
@@ -94,6 +104,10 @@ pub fn catalog() -> Vec<Tab> {
     }
     // The desktop's own first; `sort_by_key` keeps the apps in the order they came.
     tabs.sort_by_key(|t| t.space != GLOBAL);
+    if tabs.len() > MAX_TABS {
+        log::warn!("{} settings tabs: only the first {MAX_TABS}", tabs.len());
+        tabs.truncate(MAX_TABS);
+    }
     tabs
 }
 
@@ -104,10 +118,7 @@ fn declared_again<'a>(tabs: &[Tab], space: &str, fields: &'a [Field]) -> Option<
 }
 
 fn read_schema(path: &Path) -> anyhow::Result<Vec<Field>> {
-    use std::io::Read;
-    let mut text = String::new();
-    std::fs::File::open(path)?.take(MAX_SCHEMA).read_to_string(&mut text)?;
-    parse(&text)
+    parse(&crate::project::read_limited(path, MAX_SCHEMA)?)
 }
 
 /// What the shell draws: the setting, or the system's while it is `auto`, or the
@@ -309,6 +320,27 @@ mod tests {
         assert_eq!(shown_scheme(Some("light".into()), Some("dark".into())), "light");
         assert_eq!(shown_scheme(None, Some("light".into())), "light");
         assert_eq!(shown_scheme(None, None), "dark");
+    }
+
+    #[test]
+    fn neither_an_app_nor_all_of_them_fill_the_catalog() {
+        let dir = std::env::temp_dir().join(format!("tessela-catalog-{}", std::process::id()));
+        let all: Vec<Project> = (0..20)
+            .map(|i| {
+                let at = dir.join(format!("p{i}"));
+                std::fs::create_dir_all(&at).unwrap();
+                let mut declared = format!("name = \"p{i}\"\n[surfaces]\n");
+                for t in 0..20 {
+                    std::fs::write(at.join(format!("s{t}.toml")), format!("[[field]]\nkey = \"k{t}\"\ntitle = \"A\"\ntype = \"bool\"\ndefault = true")).unwrap();
+                    declared += &format!("[[settings]]\ntitle = \"t\"\nschema = \"s{t}.toml\"\n");
+                }
+                std::fs::write(at.join("tessela.toml"), declared).unwrap();
+                Project::load(&at).unwrap()
+            })
+            .collect();
+        assert_eq!(tabs_of(&all[..1]).len(), MAX_TABS_PER_APP);
+        assert_eq!(tabs_of(&all).len(), MAX_TABS);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

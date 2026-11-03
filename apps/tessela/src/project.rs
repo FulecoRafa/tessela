@@ -5,7 +5,7 @@
 //! id = "io.github.me.MyShell"          # identity of an installed app (docs/adr/0024)
 //! trust = "trusted"                    # "system", "trusted" (default) or "confined"
 //! font = "Inter"
-//! themes = ["../my-kit/theme.toml"]   # [dark] and [light] tokens, merged in order
+//! themes = ["../my-kit/theme.toml"]   # [dark] and [light] tokens, merged in order (confined: inside the project)
 //!
 //! [surfaces.bar]                       # one extension per surface
 //! entry = "src/surfaces/bar.tsx"       # relative to the project
@@ -326,6 +326,24 @@ fn check_reserved(name: &str, trust: Trust) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A manifest or a theme, read by whoever scans the installed apps.
+const MAX_MANIFEST_FILE: u64 = 256 << 10;
+const MAX_THEMES: usize = 16;
+
+/// What a manifest names can be anything: only a regular file is read, and only
+/// so much of one. Opened without waiting, so that a FIFO is refused, not waited on.
+pub fn read_limited(path: &Path, max: u64) -> anyhow::Result<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::File::options().read(true).custom_flags(libc::O_NONBLOCK).open(path)?;
+    let meta = file.metadata()?;
+    anyhow::ensure!(meta.is_file(), "not a regular file");
+    anyhow::ensure!(meta.len() <= max, "larger than {max} bytes");
+    let mut text = String::new();
+    file.take(max).read_to_string(&mut text)?;
+    Ok(text)
+}
+
 fn inside_project(entry: &str) -> bool {
     !entry.starts_with('/') && !entry.split('/').any(|c| c == "..")
 }
@@ -350,7 +368,7 @@ impl Project {
             .canonicalize()
             .with_context(|| format!("no project at {}", dir.display()))?;
         let file = root.join("tessela.toml");
-        let text = std::fs::read_to_string(&file)
+        let text = read_limited(&file, MAX_MANIFEST_FILE)
             .with_context(|| format!("reading {}", file.display()))?;
         let mut p: Project =
             toml::from_str(&text).with_context(|| format!("parsing {}", file.display()))?;
@@ -455,10 +473,18 @@ impl Project {
                 .entry("tessela".into())
                 .or_insert(dir.canonicalize()?);
         }
+        anyhow::ensure!(p.themes.len() <= MAX_THEMES, "more than {MAX_THEMES} themes");
+        for f in &p.themes {
+            anyhow::ensure!(
+                p.trust != Trust::Confined || inside_project(&f.to_string_lossy()),
+                "a confined project's themes stay inside the project: {}",
+                f.display()
+            );
+        }
         let builtin = packages.iter().map(|d| d.join("kit/theme.toml"));
         let mut theme = ThemeConfig::default();
         for path in builtin.chain(p.themes.iter().map(|f| root.join(f))) {
-            let text = std::fs::read_to_string(&path)
+            let text = read_limited(&path, MAX_MANIFEST_FILE)
                 .with_context(|| format!("theme {}", path.display()))?;
             let t: ThemeConfig =
                 toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
@@ -665,6 +691,8 @@ impl Project {
             .iter()
             .map(|(name, s)| {
                 let d = Limits::default();
+                // These reach outside the app: a confined one may only ask for less.
+                let confined = self.trust == Trust::Confined;
                 Entry {
                     name: name.clone(),
                     root: self.root.clone(),
@@ -678,8 +706,8 @@ impl Project {
                     limits: Limits {
                         memory_bytes: s.memory_mb.map(|m| m << 20).unwrap_or(32 << 20),
                         budget: s.budget_ms.map(Duration::from_millis).unwrap_or(d.budget),
-                        calls_per_sec: s.calls_per_sec.unwrap_or(d.calls_per_sec),
-                        max_resources: s.max_resources.unwrap_or(d.max_resources),
+                        calls_per_sec: s.calls_per_sec.unwrap_or(d.calls_per_sec).min(if confined { d.calls_per_sec } else { u32::MAX }),
+                        max_resources: s.max_resources.unwrap_or(d.max_resources).min(if confined { d.max_resources } else { usize::MAX }),
                         ..d
                     },
                 }
@@ -1002,6 +1030,46 @@ mod tests {
         let other = project("name = \"app-widget-w\"\n[surfaces]\n").unwrap();
         assert_ne!(widget.runtime_dir(), other.runtime_dir());
         assert_ne!(widget.state_file(), other.state_file());
+    }
+
+    #[test]
+    fn only_a_regular_file_of_a_bounded_size_is_read() {
+        let dir = std::env::temp_dir().join(format!("tessela-read-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (file, fifo) = (dir.join("file"), dir.join("fifo"));
+        std::fs::write(&file, "12345").unwrap();
+        let _ = std::fs::remove_file(&fifo);
+        let name = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: a valid path, for a test.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert_eq!(read_limited(&file, 5).unwrap(), "12345");
+        assert!(read_limited(&file, 4).unwrap_err().to_string().contains("larger"));
+        assert!(read_limited(&fifo, 5).unwrap_err().to_string().contains("regular"), "a FIFO is not waited on");
+        assert!(read_limited(Path::new("/dev/zero"), 5).unwrap_err().to_string().contains("regular"));
+        assert!(read_limited(&dir, 5).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_confined_project_keeps_its_themes_at_home() {
+        let far = project("name = \"p\"\ntrust = \"confined\"\nthemes = [\"/dev/zero\"]\n[surfaces]\n");
+        assert!(far.unwrap_err().to_string().contains("inside the project"));
+        let up = project("name = \"p\"\ntrust = \"confined\"\nthemes = [\"../kit/theme.toml\"]\n[surfaces]\n");
+        assert!(up.unwrap_err().to_string().contains("inside the project"));
+        let device = project("name = \"p\"\nthemes = [\"/dev/zero\"]\n[surfaces]\n");
+        assert!(format!("{:#}", device.unwrap_err()).contains("regular"), "nor may a trusted one read a device");
+    }
+
+    #[test]
+    fn a_confined_project_may_only_ask_for_less() {
+        let ask = "[surfaces.a]\nentry = \"a.tsx\"\ncalls_per_sec = 1000000\nmax_resources = 1000000\n";
+        let d = Limits::default();
+        let limits = |trust: &str| project(&format!("name = \"p\"\ntrust = \"{trust}\"\n{ask}")).unwrap().entries()[0].limits.clone();
+        assert_eq!(limits("confined").calls_per_sec, d.calls_per_sec);
+        assert_eq!(limits("confined").max_resources, d.max_resources);
+        assert_eq!(limits("trusted").calls_per_sec, 1000000);
+        let less = project("name = \"p\"\ntrust = \"confined\"\n[surfaces.a]\nentry = \"a.tsx\"\ncalls_per_sec = 5\n").unwrap();
+        assert_eq!(less.entries()[0].limits.calls_per_sec, 5);
     }
 
     #[test]
