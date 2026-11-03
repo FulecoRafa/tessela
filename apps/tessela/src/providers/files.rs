@@ -3,6 +3,7 @@
 //! Every path goes through `files.read`, decided by the broker for the folder
 //! it really resolves to (docs/adr/0024). `pick` is the way that asks nothing:
 //! the user chose in the system's own dialog, and the app gets only that.
+//! Opening a program is not reading it: that also asks `files.launch`, per file.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
@@ -15,8 +16,27 @@ use crate::broker;
 
 const READ: &str = "files.read";
 const READ_TITLE: &str = "Ler seus arquivos";
+const LAUNCH: &str = "files.launch";
+const LAUNCH_TITLE: &str = "Abrir programas";
 const MAX_RECENT: usize = 20;
 const RECENT_POLL: Duration = Duration::from_secs(2);
+/// What the system's opener runs, installs or follows rather than shows.
+const LAUNCHERS: &[&str] = &[
+    "action", "app", "appimage", "applescript", "bash", "bat", "bin", "cmd", "command", "csh", "deb", "desktop", "dmg", "exe", "fileloc",
+    "fish", "flatpak", "flatpakref", "inetloc", "iso", "jar", "ksh", "mobileconfig", "mpkg", "msi", "osax", "pkg", "pl", "prefpane",
+    "ps1", "py", "rb", "rpm", "run", "scpt", "scptd", "sh", "snap", "terminal", "tool", "url", "webloc", "workflow", "zsh",
+];
+/// The same by how a file starts, whatever it is called: a script, ELF, Mach-O, a `.desktop`.
+const LAUNCHER_MAGIC: &[&[u8]] = &[
+    b"#!",
+    b"\x7fELF",
+    b"\xfe\xed\xfa\xce",
+    b"\xfe\xed\xfa\xcf",
+    b"\xce\xfa\xed\xfe",
+    b"\xcf\xfa\xed\xfe",
+    b"\xca\xfe\xba\xbe",
+    b"[Desktop Entry]",
+];
 
 #[derive(Serialize, Clone, PartialEq)]
 struct Place {
@@ -141,6 +161,23 @@ fn may_read(method: &str, real: &Path) -> bool {
     broker::allowed("files", method, READ, READ_TITLE, &real.to_string_lossy())
 }
 
+/// Whether the system's opener would run this instead of showing it. Asks the
+/// file itself too, so that a program does not pass for a document by its name.
+fn launches(path: &Path) -> bool {
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+    let named = path.extension().and_then(|e| e.to_str()).is_some_and(|e| LAUNCHERS.contains(&e.to_ascii_lowercase().as_str()));
+    match std::fs::metadata(path) {
+        _ if named => true,
+        Ok(meta) if meta.is_file() => {
+            let mut start = [0u8; 16];
+            let read = std::fs::File::open(path).and_then(|mut f| f.read(&mut start)).unwrap_or(0);
+            meta.permissions().mode() & 0o111 != 0 || LAUNCHER_MAGIC.iter().any(|m| start[..read].starts_with(m))
+        }
+        _ => false,
+    }
+}
+
 /// The system's folder chooser, on the desktop of the user.
 fn choose_folder() -> std::io::Result<Option<String>> {
     let mut c = if cfg!(target_os = "macos") {
@@ -219,6 +256,9 @@ pub fn run() -> anyhow::Result<()> {
             if !may_read("open", &real) {
                 return Err(Error::msg("denied"));
             }
+            if launches(&real) && !broker::allowed("files", "open", LAUNCH, LAUNCH_TITLE, &real.to_string_lossy()) {
+                return Err(Error::msg("denied"));
+            }
             open(&real).map_err(|e| Error::msg(e.to_string()))
         })
         .await
@@ -278,6 +318,36 @@ mod tests {
         assert_eq!(path, link.to_string_lossy());
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].path, link.join("a").to_string_lossy());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn what_runs_is_told_from_what_shows() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("tessela-launch-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Thing.app")).unwrap();
+        std::fs::create_dir_all(dir.join("folder")).unwrap();
+        let write = |name: &str, body: &[u8]| {
+            std::fs::write(dir.join(name), body).unwrap();
+            dir.join(name)
+        };
+        for shown in [write("notes.txt", b"hi"), write("photo.PNG", b"\x89PNG"), write("plain", b"hi"), dir.join("folder"), dir.join("missing")] {
+            assert!(!launches(&shown), "{shown:?}");
+        }
+        let exec = write("prog", b"hi");
+        std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for program in [
+            exec,
+            dir.join("Thing.app"),
+            write("run.SH", b"hi"),
+            write("x.desktop", b"hi"),
+            write("x.command", b"hi"),
+            write("script", b"#!/bin/sh\n"),
+            write("named.txt", b"\x7fELF"),
+            write("entry", b"[Desktop Entry]\n"),
+        ] {
+            assert!(launches(&program), "{program:?}");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
