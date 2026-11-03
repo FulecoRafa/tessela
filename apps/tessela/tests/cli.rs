@@ -442,3 +442,19 @@ fn a_project_that_is_not_there_says_what_was_looked_at() {
     let empty = w.tessela().env("TESSELA_APPS", &elsewhere).env("XDG_DATA_HOME", &elsewhere).args(["run", "kept"]).output().unwrap();
     assert!(err(&empty).contains("apps): none"), "{}", err(&empty));
 }
+
+#[test]
+fn a_broken_manifest_is_said_once_however_often_the_registry_looks() {
+    let mut w = World::new();
+    std::fs::create_dir_all(w.dir.join("apps/broken")).unwrap();
+    std::fs::write(w.dir.join("apps/broken/tessela.toml"), "nope").unwrap();
+    let said = w.dir.join("registry.log");
+    let log = std::fs::File::create(&said).unwrap();
+    let registry = w.tessela().args(["provider", "registry"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(log).spawn().unwrap();
+    w.children.push(registry);
+    // Long enough for it to look again.
+    std::thread::sleep(Duration::from_secs(11));
+    assert!(w.children[0].try_wait().unwrap().is_none(), "the registry went on: {}", std::fs::read_to_string(&said).unwrap());
+    let said = std::fs::read_to_string(&said).unwrap();
+    assert_eq!(said.matches("apps/broken: ").count(), 1, "{said}");
+}

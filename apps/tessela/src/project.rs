@@ -371,6 +371,21 @@ fn packages_dir() -> Option<PathBuf> {
         .find(|d| d.is_dir())
 }
 
+/// An app that is not there because its manifest would not load.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrokenManifest {
+    pub path: PathBuf,
+    pub error: String,
+}
+
+/// What of `now` has not been said since it was last so, keeping `told` for
+/// the next time. One that was fixed is forgotten: broken again, it is news.
+fn to_tell(told: &mut Vec<BrokenManifest>, now: &[BrokenManifest]) -> Vec<BrokenManifest> {
+    let news = now.iter().filter(|b| !told.contains(b)).cloned().collect();
+    *told = now.to_vec();
+    news
+}
+
 impl Project {
     pub fn load(dir: &Path) -> anyhow::Result<Self> {
         let root = dir
@@ -668,6 +683,14 @@ impl Project {
     /// `$TESSELA_APPS` (a list, like `PATH`), `$XDG_DATA_HOME/tessela/apps` or
     /// `share/tessela/apps` next to the binary.
     pub fn installed() -> Vec<Project> {
+        Self::scan().0
+    }
+
+    /// [`installed`](Self::installed), and the manifests that would not load.
+    /// A process rescans for as long as it lives and each answer may be the
+    /// same as the last: a problem is logged when it appears or changes.
+    pub fn scan() -> (Vec<Project>, Vec<BrokenManifest>) {
+        static TOLD: std::sync::Mutex<Vec<BrokenManifest>> = std::sync::Mutex::new(Vec::new());
         let listed = std::env::var_os("TESSELA_APPS");
         let data = std::env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)
@@ -677,14 +700,19 @@ impl Project {
             .into_iter()
             .chain(listed.iter().flat_map(std::env::split_paths))
             .chain([data, bundled].into_iter().flatten().map(|d| d.join("tessela/apps")));
-        Self::first_with_each_name(dirs)
+        let (apps, broken) = Self::first_with_each_name(dirs);
+        for b in to_tell(&mut TOLD.lock().unwrap(), &broken) {
+            log::warn!("{}: {}", b.path.display(), b.error);
+        }
+        (apps, broken)
     }
 
     /// In the order of `dirs`, by path inside each. The first with a name wins,
     /// and a broken manifest is one app missing, not an error.
-    fn first_with_each_name(dirs: impl Iterator<Item = PathBuf>) -> Vec<Project> {
+    fn first_with_each_name(dirs: impl Iterator<Item = PathBuf>) -> (Vec<Project>, Vec<BrokenManifest>) {
         let mut seen = std::collections::BTreeSet::new();
         let mut apps: BTreeMap<String, Project> = BTreeMap::new();
+        let mut broken = Vec::new();
         for dir in dirs.filter_map(|d| d.canonicalize().ok()).filter(|d| seen.insert(d.clone())) {
             let Ok(read) = std::fs::read_dir(dir) else { continue };
             let mut entries: Vec<PathBuf> = read.flatten().map(|e| e.path()).collect();
@@ -694,11 +722,11 @@ impl Project {
                     Ok(p) => {
                         apps.entry(p.name.clone()).or_insert(p);
                     }
-                    Err(e) => log::warn!("{}: {e:#}", entry.display()),
+                    Err(e) => broken.push(BrokenManifest { path: entry.clone(), error: format!("{e:#}") }),
                 }
             }
         }
-        apps.into_values().collect()
+        (apps.into_values().collect(), broken)
     }
 
     pub fn entries(&self) -> Vec<Entry> {
@@ -1139,7 +1167,10 @@ mod tests {
         std::fs::create_dir_all(base.join("user/broken")).unwrap();
         std::fs::write(base.join("user/broken/tessela.toml"), "nope").unwrap();
         let dirs = [base.join("system"), base.join("user"), base.join("system"), base.join("none")];
-        let apps = Project::first_with_each_name(dirs.into_iter());
+        let (apps, broken) = Project::first_with_each_name(dirs.into_iter());
+        assert_eq!(broken.len(), 1);
+        assert!(broken[0].path.ends_with("user/broken"), "{:?}", broken[0].path);
+        assert!(!broken[0].error.is_empty());
         let found: Vec<(&str, &str)> = apps
             .iter()
             .map(|p| (p.name.as_str(), p.root.parent().unwrap().file_name().unwrap().to_str().unwrap()))
@@ -1147,6 +1178,21 @@ mod tests {
         assert_eq!(found, [("a", "system"), ("b", "user")]);
         assert!(apps[1].root.ends_with("b"), "by path inside a directory");
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn a_broken_manifest_is_told_when_it_appears_or_changes_and_not_on_each_rescan() {
+        let broken = |path: &str, error: &str| BrokenManifest { path: path.into(), error: error.into() };
+        let (a, b) = (broken("/apps/a", "line 1"), broken("/apps/b", "line 2"));
+        let mut told = Vec::new();
+        assert_eq!(to_tell(&mut told, &[a.clone()]), [a.clone()], "it appears");
+        assert!(to_tell(&mut told, &[a.clone()]).is_empty(), "the next rescan");
+        assert!(to_tell(&mut told, &[a.clone()]).is_empty(), "and the next");
+        assert_eq!(to_tell(&mut told, &[a.clone(), b.clone()]), [b.clone()], "another, only that one");
+        let other = broken("/apps/a", "line 9");
+        assert_eq!(to_tell(&mut told, &[other.clone(), b.clone()]), [other.clone()], "another problem in it");
+        assert!(to_tell(&mut told, &[b.clone()]).is_empty(), "a fixed one is no news");
+        assert_eq!(to_tell(&mut told, &[other.clone(), b]), [other], "broken again, it is");
     }
 
     #[test]
