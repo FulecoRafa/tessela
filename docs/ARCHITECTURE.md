@@ -115,7 +115,7 @@ caminho para isso é rodar o engine em WASM, sem mudar a API do guest.
 | **0** ✓ | camadas, contratos, features, docs | marathon rodando sobre o framework |
 | **1** ✓ | ids estáveis e patches, schemas e componentes de app com fallback, eventos de ponteiro, ações declarativas, timers, pool de workers, quotas, `persist` | marathon usando tudo isso, benchmark igual |
 | **1.5** ✓ | projetos com entradas e pacotes, primitivos estilizados e temas, superfícies e popups, módulos de dados, `memo`, runner com plugins, devtools (CLI e gráfico, com destaque e seleção na shell) e `--nested` | adwaita-shell (barra, gaveta, launcher) |
-| **2a** ✓ só no macOS | corte vertical da [ADR 0024](adr/0024-ecossistema-broker-e-confinamento.md): providers oficiais, intents, widgets como superfícies remotas, broker e permissões em runtime, configurações, app Settings, cadeia de chamadas no devtools | `examples/files`, `examples/sidebar`, `examples/settings` |
+| **2a** ✓ macOS e Linux | corte vertical da [ADR 0024](adr/0024-ecossistema-broker-e-confinamento.md): providers oficiais, intents, widgets como superfícies remotas, broker e permissões em runtime, configurações, app Settings, cadeia de chamadas no devtools | `examples/files`, `examples/sidebar`, `examples/settings` |
 | **2b** em parte | confinamento: sandbox do sistema ✓ só no Linux, testes adversários ✓ (veja [Confinamento](#confinamento)); falta identidade dada pela instalação, broker no caminho das chamadas | `examples/files` confinado de fato, com um provider de miniaturas |
 | **2c** | catálogo de providers (apps, janelas, timers), contribuições de busca, schemas → tipos, navegação por teclado | launcher completo; farol e adwaita-shell sobre os providers |
 | **3** | modo remoto (patches + eventos pela rede), renderer HTML para celular | launchpad, controle de jogo |
@@ -158,10 +158,28 @@ Permissões saíram da fase 4 e vieram com os providers, como a ADR 0024 pede. A
   broker e o processo de um widget escrevem o stderr em `stderr.log`, no diretório de
   runtime do app (`$XDG_RUNTIME_DIR/tessela/<app>/`, ou `<app>.widget-<nome>/`). O arquivo
   recomeça a cada partida e fica em torno de 1 MiB. Um widget sob uma shell aberta num
-  terminal escreve no terminal. `TESSELA_DEVTOOLS=1` no ambiente vale por `--devtools`
-  (e `TESSELA_HEADLESS=1` por `--headless`) e é herdado pelo que o runner abre: `tessela devtools --project files` alcança um app
-  aberto por um intent, e `--project files.widget-recent` um widget. Quem é aberto pelo
-  broker herda o ambiente do broker, não o de quem pediu.
+  terminal escreve no terminal. `TESSELA_DEVTOOLS=1` no ambiente vale por `--devtools`,
+  `TESSELA_HEADLESS=1` por `--headless`, e os dois são herdados pelo que o runner abre:
+  `tessela devtools --project files` alcança um app aberto por um intent, e
+  `--project files.widget-recent` um widget. Quem é aberto pelo broker herda o ambiente
+  do broker, não o de quem pediu.
+- **Uma execução por app.** Os sockets são achados pelo nome, então a segunda execução
+  tomaria os da primeira. `instance.lock` fica preso enquanto ela vive, e quem chega
+  depois pede à primeira que abra o intent `open`, se houver, ou diz quem está rodando.
+  `--name` dá outra identidade. Widgets ficam de fora: cada shell que mostra um inicia o
+  seu.
+- **Providers de terceiros.** `[provider]` no manifesto declara métodos, tópicos e
+  permissões, com título e, se for o caso, o argumento que dá o escopo. O provider não
+  decide nada e nunca fala com o broker: o guest chama `services/<nome>.sock`, onde está
+  o gate (`gate.rs`), e o provider fica em `gated/`. O que não está no manifesto é negado
+  ali, e cada chamada do resto vai ao broker. `examples/notes` é um, em Node.
+- **O Settings é por tela.** Um pedido de permissão precisa aparecer onde o usuário está,
+  então o broker mantém um Settings por `WAYLAND_DISPLAY` ou `DISPLAY` de quem perguntou,
+  chamado `settings-wayland-2` e afins. Todos mostram os mesmos pedidos, e a primeira
+  resposta decide.
+- **Linux.** O Wayland é o caminho principal, com `zwlr_layer_shell_v1` e o Hyprland como
+  referência. O seletor de pasta usa o portal, depois `zenity`. Sem `WAYLAND_DISPLAY` nem
+  `DISPLAY`, o runner recusa partir, a menos que seja `--headless` ou `--nested`.
 
 ### Confinamento
 
@@ -212,25 +230,48 @@ mesmo num mundo só dele.
   caminhada por caminhos mostram nomes e tamanhos do home. `/etc` e `/sys` são legíveis,
   e um dotfile que é link para a store (home-manager) também. `setpriority` e `prlimit`
   alcançam outros processos do usuário. O filtro só existe em x86_64 e aarch64.
+- **Um provider de terceiro ainda vê um pouco dos outros.** As regras do Landlock são por
+  inode, e o pid de um filho ainda não existe, então `/proc` fica legível para o provider.
+  `environ`, `mem` e `maps` de quem está fora do domínio são recusados pelo próprio
+  Landlock, mas `/proc/<pid>/cmdline` e `/proc/net` não.
+- **`--confine-check` tenta de verdade.** Para provar que não alcança, ele conecta nos
+  sockets reais da sessão, inclusive no do compositor: as tentativas são recusadas e nada
+  é enviado.
 - **A identidade é declarada entre os que estão fora do sandbox.** Vem de `TESSELA_APP`,
   definido pelo runner e trocável com `--name`. Qualquer processo do mesmo usuário fora
   de um sandbox lê o token e alcança os sockets (broker, providers, `intents.sock`), e
   pode reescrever `permissions.db`. O broker decide para apps que cooperam.
 - **O manifesto declara a própria confiança.** Só `system` depende de onde o app está.
-  `trusted` vale para quem escrever `trusted`, e sem o campo o padrão no código é
-  `Trusted`, enquanto a ADR diz Confinado.
+  Sem o campo o app é confinado, mas `trusted` vale para quem escrever `trusted`, sem
+  uma instalação que aprove.
 - **O broker só responde.** Ele não inicia processos confinados (só o Settings) nem
-  roteia chamadas: é o provider quem pergunta antes de agir, e hoje só `files` pergunta.
-  O protocolo não tem versão nem `caller`.
-- **Providers de terceiros não têm permissões.** `[provider.permissions]` não existe, e
-  os oficiais são só quatro: `files`, `permissions`, `registry` e `settings`.
+  roteia chamadas: quem pergunta antes de agir é o provider oficial, ou o gate diante de
+  um provider de terceiro. O protocolo não tem versão nem `caller`.
+- **O catálogo de providers é pequeno.** Os oficiais são só quatro: `files`,
+  `permissions`, `registry` e `settings`. O `command` de um provider de terceiro só tem
+  limites no Linux, no domínio dele; no macOS roda como o usuário.
 - **Intents não têm permissão.** `intent:<app>/<nome>` não existe, por isso um app
   confinado não pode usar `provider:registry`. Entregar um intent não passa pelo
   broker, e o app de destino não sabe quem chamou.
 - **Widgets não são sob demanda.** O processo vive enquanto o widget é mostrado, um
   runner por widget. O `refresh` da ADR não existe no manifesto, que recusa o campo.
-- **Revogar vale só para as próximas chamadas.** Assinaturas ativas não são encerradas.
+- **O log de stderr de um app pode passar um pouco de 1 MiB.** O corte é uma conferência
+  a cada 2 s, então passa do limite o que o app escrever nesse intervalo. Um widget só
+  zera o log quando o host que sobe é o primeiro; outro host dele continua escrevendo no
+  mesmo arquivo.
+- **Revogar não alcança tudo o que já foi entregue.** Vale da próxima chamada em diante.
+  Diante do gate, a assinatura perdida tem a conexão fechada, o runner assina de novo e a
+  pergunta volta. Por isso **Esquecer pergunta outra vez logo em seguida** quando o app
+  está assinando: esquecer é voltar a não ter decisão, não negar. Quem quer parar nega.
 - **`context` não foi separado:** relógio continua junto com usuário, hostname e home.
+- **Parar um provider espera até 2 s, e não mata.** Um provider mais lento que isso ainda
+  segura o socket quando a próxima execução sobe, e ela pode perdê-lo.
+- **Uma execução à mão deixa o broker rodando.** O broker sobe quando alguém pergunta e
+  não sai quando quem perguntou sai.
+- **O que foi visto em tela é pouco.** As janelas foram vistas em pixels só num sway sem
+  tela, com ponteiro virtual. No macOS foram lidas pela árvore do devtools, e no Hyprland
+  de verdade só pelo `hyprctl`. Faltam teclado real, um portal clicado até o fim e o
+  `zenity`.
 - **O confinamento foi verificado numa máquina só:** NixOS, kernel 7.1.5, Landlock
   ABI 9, GPU Intel com Mesa, sway sem tela. Não foram verificados Hyprland (o socket
   dele é recusado, então o que `tessela-desktop` lê de lá deve ficar vazio num app
