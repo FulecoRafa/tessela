@@ -8,6 +8,7 @@
 //! | elements | live trees with node ids, props and handlers | a mirror fed by the same patches the renderer gets |
 //! | console | guest `log(...)`, load errors, host warnings | worker probe, logger |
 //! | calls | every module call: args, result, time | core invoke trace |
+//! | chain | a provider call or intent, whole: who, permission, result, total time | invoke and delivery probes, joined with the broker's trace by the client |
 //! | events | clicks/scrolls delivered to guest code | worker probe |
 //! | frames | renders: time, patches, live graph objects | worker probe |
 //! | perf | per surface: renders, render time, window draw time | worker + renderer probes |
@@ -29,13 +30,15 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use crossbeam_channel::{Sender, unbounded};
 use serde_json::{Value, json};
-use tessela::core::{Inbound, InvokeRecord};
+use tessela::core::{FN, Inbound, InvokeRecord};
 use tessela::host::{Frame, GraphStats, Probe, Slot, Trees, UiEvent};
 use tessela::view::{Handler, NodeId, ViewTree};
 
 const RING: usize = 1000;
 /// Signal values up to this size (JSON bytes) are kept with their delivery.
 const SIGNAL_VALUE_MAX: usize = 4096;
+/// A call's start and a broker row come from one clock, truncated to ms.
+const CHAIN_SLACK_MS: i64 = 2;
 pub(crate) const CHANNELS: &[&str] = &[
     "console",
     "calls",
@@ -72,6 +75,11 @@ struct State {
     windows: Value,
     /// (slot, signal) → where it comes from: "hyprland:clients", "service:audio/state".
     signal_names: std::collections::HashMap<(usize, u64), String>,
+    /// Provider calls and intents as they start and end: `invoke` returns
+    /// before the provider answers, so the `calls` channel only saw them leave.
+    chain: VecDeque<Value>,
+    /// (slot, handler) → the intent it answers.
+    intent_handlers: std::collections::HashMap<(usize, u64), String>,
     /// The outlined node, and where the renderer last drew it.
     highlight: Option<(usize, NodeId)>,
     measured: Option<(usize, NodeId, [f32; 4])>,
@@ -191,6 +199,8 @@ impl Devtools {
                 rings: CHANNELS.iter().map(|c| (*c, VecDeque::new())).collect(),
                 windows: json!([]),
                 signal_names: Default::default(),
+                chain: VecDeque::new(),
+                intent_handlers: Default::default(),
                 highlight: None,
                 measured: None,
             }),
@@ -231,6 +241,109 @@ impl Devtools {
                     .send(format!("{{\"channel\":\"{channel}\",\"record\":{line}}}"))
                     .is_ok()
         });
+    }
+
+    fn chain_push(&self, st: &mut State, record: Value) {
+        st.chain.push_back(record);
+        while st.chain.len() > RING {
+            st.chain.pop_front();
+        }
+    }
+
+    /// A call that went out, if it is one the chain follows.
+    fn chain_call(&self, st: &mut State, slot: usize, r: &InvokeRecord) {
+        let (provider, method, args, cb) = match (r.module.as_str(), r.func.as_str()) {
+            ("service", "call") => (
+                r.args["service"].as_str().unwrap_or("?"),
+                r.args["method"].as_str().unwrap_or("?"),
+                r.args.get("args").cloned().unwrap_or(Value::Null),
+                r.args["cb"].get(FN).and_then(Value::as_u64),
+            ),
+            ("intents", "run") => ("intents", "run", json!({ "name": r.args["name"], "params": r.args["params"] }), None),
+            ("intents", "on") => {
+                if let (Some(name), Some(f)) = (r.args["name"].as_str(), r.args["cb"].get(FN).and_then(Value::as_u64)) {
+                    st.intent_handlers.insert((slot, f), name.to_string());
+                }
+                return;
+            }
+            _ => return,
+        };
+        let took = r.took.as_millis() as i64;
+        let mut rec = json!({
+            "slot": slot, "surface": Self::name(st, slot), "provider": provider, "method": method,
+            "args": short(&args, 80), "fn": cb, "at": crate::broker::now() - took,
+            "t": self.t() - r.took.as_secs_f64(),
+        });
+        // Refused here (a capability, a bad argument): it never left.
+        if let Err(e) = &r.result {
+            end_call(&mut rec, crate::broker::now(), false, e.clone());
+        }
+        self.chain_push(st, rec);
+    }
+
+    /// The handler ran for `took` just now: the calls it made are its calls.
+    /// One that made none and failed is the click that did nothing.
+    fn chain_event(&self, st: &mut State, slot: usize, handler: &str, took: Duration, error: Option<&str>) {
+        let start = self.t() - took.as_secs_f64() - 0.001;
+        let mut any = false;
+        for c in st.chain.iter_mut().rev() {
+            if c["t"].as_f64().unwrap_or(0.0) < start {
+                break;
+            }
+            if c["slot"] == slot {
+                c["by"] = json!(handler);
+                any = true;
+            }
+        }
+        if let (false, Some(e)) = (any, error) {
+            let rec = json!({ "slot": slot, "surface": Self::name(st, slot), "by": handler, "threw": e,
+                              "at": crate::broker::now(), "t": self.t() });
+            self.chain_push(st, rec);
+        }
+    }
+
+    /// What came back for a call in the chain, or an intent arriving here.
+    fn chain_delivered(&self, st: &mut State, slot: usize, inbound: &Inbound, took: Duration, error: Option<&str>) {
+        let arrived = crate::broker::now() - took.as_millis() as i64;
+        let handler_ms = ms(took);
+        let open = |c: &Value| c["slot"] == slot && c["done"].is_null() && !c["provider"].is_null();
+        let call = match inbound {
+            Inbound::Reply { f, value } => {
+                let ok = value["ok"] == true;
+                let result = if ok { short(&value["value"], 80) } else { value["error"].as_str().unwrap_or("").to_string() };
+                st.chain.iter_mut().find(|c| open(c) && c["fn"] == *f).map(|c| (c, ok, result))
+            }
+            Inbound::Ended { called, error } => {
+                let same = |c: &Value| format!("{}.{}", c["provider"].as_str().unwrap_or(""), c["method"].as_str().unwrap_or("")) == *called;
+                let found = st.chain.iter_mut().find(|c| open(c) && c["fn"].is_null() && same(c));
+                found.map(|c| match error {
+                    Some(e) => (c, false, e.clone()),
+                    None => (c, true, String::new()),
+                })
+            }
+            Inbound::Callback { f, value } => {
+                let Some(name) = st.intent_handlers.get(&(slot, *f)).cloned() else { return };
+                let mut rec = json!({
+                    "slot": slot, "surface": Self::name(st, slot), "intent": name, "args": short(value, 80),
+                    "at": arrived, "t": self.t() - took.as_secs_f64(), "handlerMs": handler_ms,
+                });
+                if let Some(e) = error {
+                    rec["threw"] = json!(e);
+                }
+                self.chain_push(st, rec);
+                return;
+            }
+            _ => None,
+        };
+        if let Some((c, ok, result)) = call {
+            end_call(c, arrived, ok, result);
+            if matches!(inbound, Inbound::Reply { .. }) {
+                c["handlerMs"] = json!(handler_ms);
+            }
+            if let Some(e) = error {
+                c["threw"] = json!(e);
+            }
+        }
     }
 
     /// Host log lines (warnings and errors from everywhere, info from tessela).
@@ -344,6 +457,14 @@ impl Devtools {
                 let tree = st.trees.tree(slot).context("no tree yet")?;
                 let root = req["id"].as_u64().or(tree.root()).context("empty tree")?;
                 tree_json(tree, root, 0, req["depth"].as_u64().unwrap_or(64) as usize)
+            }
+            "chain" => {
+                let n = req["limit"].as_u64().unwrap_or(50) as usize;
+                let src = self.sources.lock().unwrap();
+                json!({
+                    "project": src.as_ref().map(|s| s.project.clone()),
+                    "calls": st.chain.iter().skip(st.chain.len().saturating_sub(n)).collect::<Vec<_>>(),
+                })
             }
             "console" | "calls" | "events" | "frames" | "deliveries" | "picks" => {
                 let n = req["limit"].as_u64().unwrap_or(50) as usize;
@@ -631,6 +752,7 @@ impl Probe for Devtools {
         };
         let rec = json!({ "surface": Self::name(&st, slot), "kind": kind, "detail": detail, "ms": ms(took), "error": error });
         self.push(&mut st, "deliveries", rec);
+        self.chain_delivered(&mut st, slot, inbound, took, error);
     }
 
     fn event(&self, slot: usize, event: &UiEvent, took: Duration, error: Option<&str>) {
@@ -639,6 +761,7 @@ impl Probe for Devtools {
             Handler::Fn(id) => format!("fn#{id}"),
             Handler::Action { action } => format!("action:{}.{}", action.module, action.func),
         };
+        self.chain_event(&mut st, slot, &handler, took, error);
         let rec = json!({ "surface": Self::name(&st, slot), "handler": handler, "payload": event.payload, "ms": ms(took), "error": error });
         self.push(&mut st, "events", rec);
         if let Some(e) = error {
@@ -674,6 +797,7 @@ impl Probe for Devtools {
             st.signal_names
                 .insert((slot, sig), format!("{}:{what}", r.module));
         }
+        self.chain_call(&mut st, slot, &r);
         let rec = json!({
             "surface": Self::name(&st, slot),
             "call": format!("{}.{}", r.module, r.func),
@@ -732,6 +856,8 @@ tessela devtools [--project NAME] <command>
   find <surface> <text>         nodes whose kind or props contain text
   click <surface> <id> [--right|--middle|--scroll ±1|--handler PROP [--payload JSON]]
   console|calls|events|frames|deliveries|picks [-n N] [-f]
+  chain [-n N]                  provider calls and intents, whole: who called,
+                                what the broker decided, how long it waited, result
   watch [channel...]            follow channels (all by default)
   state                         shared values and desktop topics
   set <key> <json>              change a shared value, as an extension would
@@ -794,6 +920,74 @@ fn short(v: &Value, max: usize) -> String {
     } else {
         s
     }
+}
+
+fn end_call(c: &mut Value, done: i64, ok: bool, result: String) {
+    c["done"] = json!(done);
+    c["ms"] = json!((done - c["at"].as_i64().unwrap_or(done)).max(0));
+    c["ok"] = json!(ok);
+    c["result"] = json!(result);
+}
+
+/// Gives each call the broker's answer to it: the oldest row for the same
+/// provider and method that was asked and decided while the call was open. A
+/// call that is still open may instead be one of those `waiting`.
+fn chain_join(calls: &mut [Value], trace: &[Value], waiting: &[Value], now: i64) {
+    let same = |c: &Value, r: &Value| c["provider"] == r["provider"] && c["method"] == r["method"];
+    let mut rows: Vec<&Value> = trace.iter().rev().collect();
+    let mut standing: Vec<&Value> = waiting.iter().collect();
+    for c in calls.iter_mut().filter(|c| !c["provider"].is_null()) {
+        let at = c["at"].as_i64().unwrap_or(0) - CHAIN_SLACK_MS;
+        let done = c["done"].as_i64().map_or(i64::MAX, |d| d + CHAIN_SLACK_MS);
+        let decided = rows.iter().position(|r| {
+            let (when, waited) = (r["at"].as_i64().unwrap_or(0), r["waited"].as_i64().unwrap_or(0));
+            same(c, r) && when - waited >= at && when <= done
+        });
+        if let Some(i) = decided {
+            c["permission"] = rows.remove(i).clone();
+        } else if c["done"].is_null()
+            && let Some(i) = standing.iter().position(|r| same(c, r) && r["asked"].as_i64().unwrap_or(0) >= at)
+        {
+            let r = standing.remove(i);
+            c["permission"] = json!({ "permission": r["permission"], "scope": r["scope"], "decision": "asked, no answer yet",
+                                      "waited": (now - r["asked"].as_i64().unwrap_or(now)).max(0) });
+        }
+    }
+}
+
+fn duration(millis: i64) -> String {
+    if millis < 1000 { format!("{millis}ms") } else { format!("{:.1}s", millis as f64 / 1000.0) }
+}
+
+fn chain_line(c: &Value, now: i64) -> String {
+    let text = |k: &str| c[k].as_str().unwrap_or("");
+    let by = c["by"].as_str().map(|h| format!(" [{h}]")).unwrap_or_default();
+    let threw = c["threw"].as_str().map(|e| format!(" · handler threw: {e}")).unwrap_or_default();
+    let handled = c["handlerMs"].as_f64().map(|h| format!(" · handler {h:.1}ms")).unwrap_or_default();
+    let head = format!("{:>9.3}s {}{by}", c["t"].as_f64().unwrap_or(0.0), text("surface"));
+    if !c["intent"].is_null() {
+        return format!("{head} ← intent {}({}){handled}{threw}", text("intent"), text("args"));
+    }
+    if c["provider"].is_null() {
+        return format!("{head} → no call{threw}");
+    }
+    let p = &c["permission"];
+    let decision = match p["decision"].as_str() {
+        None => "no broker decision".to_string(),
+        Some(d) => {
+            let waited = p["waited"].as_i64().unwrap_or(0);
+            let waited = if waited > 0 { format!(", waited {}", duration(waited)) } else { String::new() };
+            format!("{} {}: {d}{waited}", p["permission"].as_str().unwrap_or(""), p["scope"].as_str().unwrap_or(""))
+        }
+    };
+    let result = match (c["done"].is_null(), c["ok"] == true) {
+        (true, _) => format!("no answer yet · {} so far", duration((now - c["at"].as_i64().unwrap_or(now)).max(0))),
+        (false, ok) => {
+            let shown = if text("result").is_empty() { String::new() } else { format!(" {}", text("result")) };
+            format!("{}{shown} · {}", if ok { "ok" } else { "ERROR" }, duration(c["ms"].as_i64().unwrap_or(0)))
+        }
+    };
+    format!("{head} → {}.{}({}) → {decision} → {result}{handled}{threw}", text("provider"), text("method"), text("args"))
 }
 
 fn print_tree(v: &Value, indent: usize, compact: bool) {
@@ -1158,6 +1352,23 @@ pub fn client(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
                 print_record(c, r);
             }
         }
+        "chain" => {
+            let v = ask(&sock, json!({ "op": "chain", "limit": num("-n").unwrap_or(30) }))?;
+            let mut calls = v["calls"].as_array().cloned().unwrap_or_default();
+            let now = crate::broker::now();
+            match crate::broker::trace_of(v["project"].as_str().unwrap_or("")) {
+                Some(b) => chain_join(
+                    &mut calls,
+                    b["trace"].as_array().map_or(&[], Vec::as_slice),
+                    b["waiting"].as_array().map_or(&[], Vec::as_slice),
+                    now,
+                ),
+                None => println!("(no broker running: decisions not shown)"),
+            }
+            for c in &calls {
+                println!("{}", chain_line(c, now));
+            }
+        }
         "watch" => watch(&sock, rest[1..].to_vec())?,
         "state" | "windows" => println!(
             "{}",
@@ -1291,6 +1502,161 @@ mod tests {
             });
         }
         d
+    }
+
+    fn call(service: &str, method: &str, cb: Option<u64>) -> InvokeRecord {
+        let mut args = json!({ "service": service, "method": method, "args": { "path": "~" } });
+        if let Some(f) = cb {
+            args["cb"] = json!({ FN: f });
+        }
+        InvokeRecord {
+            extension: "bar".into(),
+            module: "service".into(),
+            func: "call".into(),
+            args,
+            result: Ok(Value::Null),
+            took: Duration::from_micros(40),
+        }
+    }
+
+    fn chain(d: &Devtools) -> Vec<Value> {
+        d.request(&json!({ "op": "chain" })).unwrap()["calls"].as_array().unwrap().clone()
+    }
+
+    #[test]
+    fn a_call_stays_open_until_its_answer_arrives() {
+        let d = devtools();
+        d.invoke(0, call("files", "list", Some(9)));
+        d.invoke(0, InvokeRecord { module: "timer".into(), func: "after".into(), ..call("files", "x", None) });
+        let open = chain(&d);
+        assert_eq!(open.len(), 1, "only provider calls and intents");
+        assert_eq!(open[0]["surface"], "bar");
+        assert_eq!(open[0]["provider"], "files");
+        assert_eq!(open[0]["method"], "list");
+        assert!(open[0]["done"].is_null(), "invoke returning is not the provider answering");
+
+        let reply = Inbound::Reply { f: 9, value: json!({ "ok": true, "value": { "state": "ok" } }) };
+        d.delivered(0, &reply, Duration::from_micros(10), None);
+        let done = &chain(&d)[0];
+        assert_eq!(done["ok"], true);
+        assert_eq!(done["result"], "{\"state\":\"ok\"}");
+        assert!(done["ms"].is_i64());
+    }
+
+    #[test]
+    fn a_call_nobody_waits_for_still_shows_how_it_ended() {
+        let d = devtools();
+        d.invoke(0, call("files", "open", None));
+        d.invoke(0, call("files", "open", None));
+        let failed = Inbound::Ended { called: "files.open".into(), error: Some("denied".into()) };
+        d.delivered(0, &failed, Duration::ZERO, None);
+        let calls = chain(&d);
+        assert_eq!((&calls[0]["ok"], &calls[0]["result"]), (&json!(false), &json!("denied")));
+        assert!(calls[1]["done"].is_null(), "in order: the oldest open one ended");
+    }
+
+    #[test]
+    fn a_call_refused_on_this_side_never_left() {
+        let d = devtools();
+        let refused = InvokeRecord { result: Err("capability".into()), ..call("files", "list", Some(9)) };
+        d.invoke(0, refused);
+        assert_eq!(chain(&d)[0]["ok"], false);
+        assert_eq!(chain(&d)[0]["result"], "capability");
+    }
+
+    #[test]
+    fn a_handler_that_threw_on_the_answer_is_in_the_chain() {
+        let d = devtools();
+        d.invoke(0, call("files", "list", Some(9)));
+        let reply = Inbound::Reply { f: 9, value: json!({ "ok": false, "error": "denied" }) };
+        d.delivered(0, &reply, Duration::ZERO, Some("boom"));
+        let c = &chain(&d)[0];
+        assert_eq!((&c["ok"], &c["result"], &c["threw"]), (&json!(false), &json!("denied"), &json!("boom")));
+    }
+
+    #[test]
+    fn a_click_owns_its_calls_and_one_that_only_failed_is_shown() {
+        let d = devtools();
+        let click = |error: Option<&str>| {
+            let event = UiEvent { handler: Handler::Fn(7), payload: Value::Null };
+            d.event(0, &event, Duration::from_millis(50), error);
+        };
+        d.invoke(0, call("files", "list", Some(9)));
+        click(None);
+        assert_eq!(chain(&d)[0]["by"], "fn#7");
+        std::thread::sleep(Duration::from_millis(80));
+        click(Some("boom"));
+        let calls = chain(&d);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1]["threw"], "boom");
+        assert!(chain_line(&calls[1], 0).contains("no call"));
+    }
+
+    #[test]
+    fn an_intent_arriving_is_told_from_other_callbacks() {
+        let d = devtools();
+        let on = InvokeRecord {
+            module: "intents".into(),
+            func: "on".into(),
+            args: json!({ "name": "open-folder", "cb": { FN: 4 } }),
+            ..call("x", "y", None)
+        };
+        d.invoke(0, on);
+        assert!(chain(&d).is_empty(), "registering is not a call");
+        d.delivered(0, &Inbound::Callback { f: 5, value: json!(1) }, Duration::ZERO, None);
+        assert!(chain(&d).is_empty(), "a timer");
+        d.delivered(0, &Inbound::Callback { f: 4, value: json!({ "path": "~" }) }, Duration::ZERO, None);
+        let line = chain_line(&chain(&d)[0], 0);
+        assert!(line.contains("← intent open-folder({\"path\":\"~\"})"), "{line}");
+    }
+
+    #[test]
+    fn the_chain_joins_each_call_with_the_row_decided_while_it_was_open() {
+        let c = |method: &str, at: i64, done: Option<i64>| {
+            json!({ "surface": "window", "provider": "files", "method": method, "at": at, "done": done, "t": 1.0, "args": "{}" })
+        };
+        let row = |method: &str, at: i64, waited: i64, decision: &str| {
+            json!({ "provider": "files", "method": method, "at": at, "waited": waited, "decision": decision,
+                    "permission": "files.read", "scope": "/x" })
+        };
+        let mut calls = vec![
+            c("list", 1000, Some(1010)),
+            c("list", 2000, Some(6100)),
+            c("stat", 7000, Some(7005)),
+            c("list", 8000, None),
+            c("open", 9000, None),
+        ];
+        // Newest first, like the broker.
+        let trace = [
+            row("list", 6090, 4000, "allowed always"),
+            row("list", 1005, 0, "allowed"),
+            row("open", 500, 0, "before any of these"),
+        ];
+        let waiting = [json!({ "provider": "files", "method": "open", "permission": "files.read", "scope": "/y", "asked": 9001 })];
+        chain_join(&mut calls, &trace, &waiting, 9501);
+        assert_eq!(calls[0]["permission"]["decision"], "allowed");
+        assert_eq!(calls[1]["permission"]["decision"], "allowed always");
+        assert_eq!(calls[1]["permission"]["waited"], 4000);
+        assert!(calls[2]["permission"].is_null(), "this method asks nothing");
+        assert!(calls[3]["permission"].is_null());
+        assert_eq!(calls[4]["permission"]["decision"], "asked, no answer yet");
+        assert_eq!(calls[4]["permission"]["waited"], 500);
+        assert!(chain_line(&calls[1], 0).contains("waited 4.0s"));
+        assert!(chain_line(&calls[2], 0).contains("no broker decision"));
+        assert!(chain_line(&calls[4], 9501).contains("no answer yet · 501ms so far"));
+    }
+
+    #[test]
+    fn two_calls_on_one_answer_take_one_row_each() {
+        let c = json!({ "provider": "files", "method": "list", "at": 100, "done": 300, "surface": "w" });
+        let mut calls = vec![c.clone(), c];
+        let trace = [
+            json!({ "provider": "files", "method": "list", "at": 200, "waited": 50, "decision": "second" }),
+            json!({ "provider": "files", "method": "list", "at": 200, "waited": 90, "decision": "first" }),
+        ];
+        chain_join(&mut calls, &trace, &[], 400);
+        assert_eq!(calls[0]["permission"]["decision"], "first");
+        assert_eq!(calls[1]["permission"]["decision"], "second");
     }
 
     #[test]
