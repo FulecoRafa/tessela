@@ -52,7 +52,7 @@ function Row({ entry }: { entry: Entry }) {
   );
 }
 
-function Message(p: { icon: string; text: string; children?: unknown }) {
+function Message(p: { icon: string; text: string; children?: Child }) {
   return (
     <Box grow direction="column" gap={12} align="center" justify="center">
       <Icon name={p.icon} size={40} color="$textFaint" />

@@ -10,7 +10,7 @@ onIntent("open", () => open.set(true));
 
 const page = signal("global/Aparência");
 
-function Row(p: { title: string; children: unknown }) {
+function Row(p: { title: string; children: Child }) {
   return (
     <Box height={46} padding={[0, 12]} gap={12} align="center" radius={12} hoverBg="$hover">
       <Box grow><Label text={p.title} size={13} color="$textBright" /></Box>
