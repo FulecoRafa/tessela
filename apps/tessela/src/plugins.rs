@@ -35,7 +35,8 @@ const HEALTHY: Duration = Duration::from_secs(10);
 /// Of a line a plugin prints, what reaches the log. It may print anything: this
 /// is what is kept in memory for it.
 const MAX_LINE: u64 = 64 * 1024;
-/// How long a stop waits for the plugins to go. One that takes longer is left to it.
+/// How long a stop waits for the plugins to go. One that takes longer is killed:
+/// left to it, it could hold its sockets, and the next run's, for as long as it liked.
 pub const STOPPING: Duration = Duration::from_secs(2);
 
 /// What devtools shows per plugin.
@@ -217,16 +218,33 @@ impl Plugins {
 
     pub fn stop(&self) {
         self.stopping.store(true, Ordering::Relaxed);
-        for (name, pid) in self.children.lock().unwrap().drain(..) {
+        let groups: Vec<(String, i32)> = self.children.lock().unwrap().drain(..).map(|(name, pid)| (name, pid as i32)).collect();
+        for (name, group) in &groups {
             // The whole group: plugins may have children of their own.
             // SAFETY: plain syscall; a stale pid only fails with ESRCH.
             unsafe {
-                libc::kill(-(pid as i32), libc::SIGTERM);
+                libc::kill(-group, libc::SIGTERM);
             }
             log::info!("plugin {name}: stopped");
         }
+        // A group is there while anyone in it is, whoever was asked first having gone or not.
+        // SAFETY: plain syscall, signal 0 only asks.
+        let there = |group: i32| unsafe { libc::kill(-group, 0) } == 0;
+        let going = || self.status.lock().unwrap().values().any(|s| s.pid.is_some()) || groups.iter().any(|(_, g)| there(*g));
         let until = Instant::now() + STOPPING;
-        while self.status.lock().unwrap().values().any(|s| s.pid.is_some()) && Instant::now() < until {
+        while going() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(10));
+        }
+        for (name, group) in groups.iter().filter(|(_, g)| there(*g)) {
+            log::warn!("plugin {name}: did not stop in {STOPPING:?}, killing it");
+            // SAFETY: as above, and the group was there a moment ago.
+            unsafe {
+                libc::kill(-group, libc::SIGKILL);
+            }
+        }
+        // Killed, it only needs waiting for by its supervisor.
+        let until = Instant::now() + Duration::from_millis(500);
+        while going() && Instant::now() < until {
             thread::sleep(Duration::from_millis(10));
         }
     }
@@ -382,7 +400,7 @@ mod tests {
     }
 
     #[test]
-    fn a_plugin_that_will_not_go_does_not_hold_up_the_end() {
+    fn a_plugin_that_will_not_go_is_killed() {
         let root = temp("stubborn");
         let plugins = sh("trap '' TERM; touch up; while :; do sleep 0.05; done", &root);
         until_up(&root);
@@ -390,9 +408,22 @@ mod tests {
         let started = Instant::now();
         plugins.stop();
         let took = started.elapsed();
-        // SAFETY: a plain system call, to a group this test started and is still there.
-        unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
         assert!(took >= STOPPING && took < STOPPING * 2, "{took:?}");
+        // SAFETY: a plain system call, signal 0 only asks.
+        assert_ne!(unsafe { libc::kill(-(pid as i32), 0) }, 0, "the group is still there");
+        assert_eq!(plugins.status()["it"].pid, None);
+    }
+
+    /// The plugin went when asked, and what it started did not.
+    #[test]
+    fn what_a_plugin_started_does_not_outlast_it() {
+        let root = temp("stubborn-child");
+        let plugins = sh("(trap '' TERM; touch up; while :; do sleep 0.05; done) & wait", &root);
+        until_up(&root);
+        let pid = plugins.status()["it"].pid.unwrap();
+        plugins.stop();
+        // SAFETY: a plain system call, signal 0 only asks.
+        assert_ne!(unsafe { libc::kill(-(pid as i32), 0) }, 0, "the group is still there");
     }
 
     #[test]
