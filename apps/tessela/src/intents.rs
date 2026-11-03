@@ -135,11 +135,15 @@ impl Intents {
         writeln!(&conn, "{reply}")
     }
 
-    /// Answers on `path` until the process ends.
-    pub fn serve(self: &Arc<Self>, path: PathBuf) -> anyhow::Result<()> {
+    /// Apart from [`Self::serve`]: a sandbox could not create it.
+    pub fn bind(path: PathBuf) -> anyhow::Result<UnixListener> {
         // Left by a run that did not end cleanly.
         let _ = std::fs::remove_file(&path);
-        let listener = UnixListener::bind(&path)?;
+        Ok(UnixListener::bind(&path)?)
+    }
+
+    /// Answers on it until the process ends.
+    pub fn serve(self: &Arc<Self>, listener: UnixListener) -> anyhow::Result<()> {
         let this = self.clone();
         std::thread::Builder::new().name("intents".into()).spawn(move || {
             for conn in listener.incoming().flatten() {

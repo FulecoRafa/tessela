@@ -361,7 +361,8 @@ impl Devtools {
 
     // ------------------------------------------------------------ server
 
-    pub fn serve(self: &Arc<Self>, socket: PathBuf) -> anyhow::Result<()> {
+    /// Apart from [`Self::serve`]: a sandbox could not create it.
+    pub fn bind(socket: PathBuf) -> anyhow::Result<UnixListener> {
         let _ = std::fs::remove_file(&socket);
         let listener =
             UnixListener::bind(&socket).with_context(|| format!("binding {}", socket.display()))?;
@@ -370,6 +371,10 @@ impl Devtools {
             std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
         }
         log::info!("devtools: {}", socket.display());
+        Ok(listener)
+    }
+
+    pub fn serve(self: &Arc<Self>, listener: UnixListener) -> anyhow::Result<()> {
         let me = self.clone();
         std::thread::Builder::new()
             .name("devtools".into())

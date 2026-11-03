@@ -280,7 +280,7 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
     let offers = intents::Intents::new(manifest, args.for_intent.clone());
     let raises = offers.raises();
     if args.widget.is_none() {
-        offers.serve(runtime.join("intents.sock"))?;
+        offers.serve(intents::Intents::bind(runtime.join("intents.sock"))?)?;
     }
 
     let desktop = Arc::new(Desktop::new());
@@ -306,7 +306,7 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
         d
     });
     if let Some(d) = &devtools {
-        d.serve(runtime.join("devtools.sock"))?;
+        d.serve(Devtools::bind(runtime.join("devtools.sock"))?)?;
         builder = builder.probe(d.clone());
     }
     for m in desktop.modules() {

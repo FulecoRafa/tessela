@@ -242,6 +242,22 @@ ctx = setmetatable({{}}, {{
         rx
     }
 
+    /// `colorScheme` as told by someone who can reach the portal, for a process
+    /// that cannot: then the watcher above never starts.
+    pub fn scheme_from(&self, told: crossbeam_channel::Receiver<String>) {
+        let topics = self.topics.clone();
+        self.scheme.call_once(|| {
+            thread::Builder::new()
+                .name("context-scheme".into())
+                .spawn(move || {
+                    for scheme in told {
+                        topics.publish("colorScheme", json!(scheme));
+                    }
+                })
+                .expect("spawn scheme watcher");
+        });
+    }
+
     /// Topic values for diagnostics.
     pub fn snapshot(&self) -> Value {
         json!({
