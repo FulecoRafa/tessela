@@ -6,6 +6,8 @@
 //! Opening a program is not reading it: that also asks `files.launch`, per file.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -243,16 +245,23 @@ pub fn run() -> anyhow::Result<()> {
     let recent = svc.topic("recent", read_recent(&file));
     let seen = recent.clone();
     let opened = file.clone();
+    // A folder left before its listing arrived was not visited, and it would
+    // arrive last and go on top: an app that starts on a large folder and is
+    // sent to another by an intent.
+    let asked = Arc::new(AtomicU64::new(0));
     svc.method("list", move |a: PathArg| {
-        let (seen, opened) = (seen.clone(), opened.clone());
+        let (seen, opened, asked) = (seen.clone(), opened.clone(), asked.clone());
         async move {
+            let turn = asked.fetch_add(1, Ordering::SeqCst) + 1;
             let l = unblock(move || {
                 let path = expand(&a.path);
                 let real = resolved(&path);
                 if may_read("list", &real) { list(&real, &path) } else { Listing::Denied }
             })
             .await;
-            if let Listing::Ready { path, .. } = &l {
+            if let Listing::Ready { path, .. } = &l
+                && asked.load(Ordering::SeqCst) == turn
+            {
                 match remember(&opened, path) {
                     Ok(all) => {
                         seen.publish(all);
