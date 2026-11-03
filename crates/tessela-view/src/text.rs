@@ -75,9 +75,31 @@ pub fn icon(name: &str) -> &'static str {
     }
 }
 
-/// Errors are shown compactly; the host logs the full message.
+/// What a guest's error says, and where it happened if its engine told.
+pub fn error_parts(message: &str) -> (&str, Option<&str>) {
+    match message.strip_suffix(')').and_then(|m| m.rsplit_once(" (at ")) {
+        Some((what, at)) => (what, Some(at)),
+        None => (message, None),
+    }
+}
+
+/// An error where there is room for it, as lines to read: what, then where.
+/// Bounded, since a guest can throw anything.
+pub fn readable_error(widget: &str, message: &str) -> (String, Option<String>) {
+    const MAX: usize = 800;
+    let cut = |s: &str| match s.char_indices().nth(MAX) {
+        Some((end, _)) => format!("{}…", &s[..end]),
+        None => s.to_string(),
+    };
+    let (what, at) = error_parts(message);
+    (format!("⚠ {widget}: {}", cut(what)), at.map(cut))
+}
+
+/// Errors are shown compactly where there is only a line: what happened fits
+/// more often when the location does not come with it, and the host logs that.
 pub fn short_error(widget: &str, message: &str) -> String {
     const MAX: usize = 32;
+    let (message, _) = error_parts(message);
     let msg: String = message.chars().take(MAX).collect();
     let ellipsis = if message.chars().count() > MAX {
         "…"
@@ -178,4 +200,32 @@ pub fn to_plain(nodes: &[Option<Node>]) -> String {
         parts.push(s);
     }
     parts.join("  │  ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const THROWN: &str = "quebrei ao iniciar (at <eval>:2:7 ← <main>:1:1)";
+
+    #[test]
+    fn where_it_happened_does_not_take_the_place_of_what() {
+        assert_eq!(short_error("window", THROWN), "⚠ window: quebrei ao iniciar");
+        assert_eq!(short_error("w", &"x".repeat(40)), format!("⚠ w: {}…", "x".repeat(32)));
+    }
+
+    #[test]
+    fn with_room_all_of_it_can_be_read() {
+        let (what, at) = readable_error("window", THROWN);
+        assert_eq!(what, "⚠ window: quebrei ao iniciar");
+        assert_eq!(at.as_deref(), Some("<eval>:2:7 ← <main>:1:1"));
+        assert_eq!(readable_error("w", "plain (at home)").1.as_deref(), Some("home"));
+        assert_eq!(readable_error("w", "a (at the end) of it"), ("⚠ w: a (at the end) of it".into(), None));
+    }
+
+    #[test]
+    fn what_a_guest_throws_is_bounded() {
+        let (what, _) = readable_error("w", &"é".repeat(100_000));
+        assert!(what.chars().count() < 1000, "{}", what.chars().count());
+    }
 }

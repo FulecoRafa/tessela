@@ -39,7 +39,7 @@ use serde_json::{Value, json};
 use tessela_host::{Frame, Renderer, Slot, Surface, Trees, UiEvent};
 use tessela_view::patch::Retained;
 use tessela_view::styled::{self, Length, STYLED};
-use tessela_view::text::{icon, short_error};
+use tessela_view::text::{icon, readable_error};
 use tessela_view::{CORE, ERROR, Handler, NodeId, Tone, ViewTree};
 
 use crate::drag::{self as drag_out, Press};
@@ -129,6 +129,11 @@ struct Placement {
     native: Option<[f32; 2]>,
 }
 
+/// What the text of a failed surface takes, on the 640 of a fallback: on the
+/// safe side, since a line too many is space and a line too few is lost.
+const CHARS_PER_LINE: f32 = 70.0;
+const LINE_HEIGHT: f32 = 22.0;
+
 impl Placement {
     fn of(r: &Retained, dev: bool) -> Self {
         let p = P(r);
@@ -215,6 +220,14 @@ impl Placement {
             grab: false,
             native: None,
         }
+    }
+
+    /// A surface that could not draw: as tall as what it has to say takes.
+    fn failed(dev: bool, widget: &str, message: &str) -> Self {
+        let (what, at) = readable_error(widget, message);
+        let lines = |s: &str| -> f32 { s.split('\n').map(|l| (l.chars().count() as f32 / CHARS_PER_LINE).ceil().max(1.0)).sum() };
+        let lines = lines(&what) + at.as_deref().map_or(0.0, lines);
+        Placement { height: (24.0 + lines * LINE_HEIGHT).clamp(40.0, 480.0), ..Self::fallback(dev) }
     }
 
     fn popup(dev: bool) -> Self {
@@ -456,7 +469,13 @@ impl Model {
                 continue;
             };
             if root.kind != styled::SURFACE && root.kind != styled::WINDOW {
-                out.push((WindowKey::Surface(slot), Placement::fallback(self.dev)));
+                let placement = if root.kind == ERROR {
+                    let text = |prop: &str| root.props.get(prop).and_then(Value::as_str).unwrap_or_default();
+                    Placement::failed(self.dev, text("widget"), text("message"))
+                } else {
+                    Placement::fallback(self.dev)
+                };
+                out.push((WindowKey::Surface(slot), placement));
                 continue;
             }
             if root.props.get("visible").and_then(Value::as_bool) == Some(false) {
@@ -1498,18 +1517,24 @@ impl Draw<'_> {
                     .into_any_element()
             }
             "Spacer" => div().flex_1().into_any_element(),
-            ERROR => div()
-                .px_3()
-                .py_2()
-                .rounded_md()
-                .bg(m.token_or("redTint", 0x3a2a2e))
-                .text_color(m.tone(Tone::Critical))
-                .font_weight(FontWeight::BOLD)
-                .child(short_error(
-                    &p.str("widget").unwrap_or_default(),
-                    &p.str("message").unwrap_or_default(),
-                ))
-                .into_any_element(),
+            ERROR => {
+                let (what, at) = readable_error(&p.str("widget").unwrap_or_default(), &p.str("message").unwrap_or_default());
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .overflow_hidden()
+                    .bg(m.token_or("redTint", 0x3a2a2e))
+                    .text_color(m.tone(Tone::Critical))
+                    .whitespace_normal()
+                    .child(div().text_sm().font_weight(FontWeight::BOLD).child(what))
+                    .children(at.map(|at| div().text_xs().child(at)))
+                    .into_any_element()
+            }
             other => div()
                 .text_color(m.tone(Tone::Critical))
                 .child(format!("⚠ {other}"))
