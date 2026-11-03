@@ -4,7 +4,7 @@
 //! An app describes its settings in a schema, data and no code, and Settings
 //! draws them; it reads and writes only its own space, and reads `global`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use rusqlite::{Connection, params};
@@ -78,9 +78,26 @@ pub struct Tab {
     pub fields: Vec<Field>,
 }
 
+/// What is installed: the tabs to draw, and the names, to tell what was left by
+/// an app that is gone.
+#[derive(Debug, Default)]
+pub struct Catalog {
+    pub tabs: Vec<Tab>,
+    pub apps: HashSet<String>,
+}
+
+impl std::ops::Deref for Catalog {
+    type Target = [Tab];
+
+    fn deref(&self) -> &[Tab] {
+        &self.tabs
+    }
+}
+
 /// What the installed apps declare. One bad schema costs only that app its tab.
-pub fn catalog() -> Vec<Tab> {
-    tabs_of(&Project::installed())
+pub fn catalog() -> Catalog {
+    let apps = Project::installed();
+    Catalog { tabs: tabs_of(&apps), apps: apps.into_iter().map(|p| p.name).collect() }
 }
 
 fn tabs_of(apps: &[Project]) -> Vec<Tab> {
@@ -190,6 +207,22 @@ impl Store {
         Ok(())
     }
 
+    /// What the user set for apps that are not installed. No tab draws it and
+    /// nothing removes it, and an app that takes the name later inherits it, so
+    /// it is at least shown.
+    pub fn left_behind(&self, apps: &HashSet<String>) -> rusqlite::Result<Vec<Value>> {
+        let mut q = self.0.prepare_cached("SELECT space, key, value FROM settings WHERE layer = 'user' ORDER BY space, key")?;
+        let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (space, key, value) = row?;
+            if space != GLOBAL && !apps.contains(&space) {
+                out.push(json!({ "space": space, "key": key, "value": value }));
+            }
+        }
+        Ok(out)
+    }
+
     /// What a space's values are now.
     pub fn values(&self, tabs: &[Tab], space: &str) -> rusqlite::Result<Map<String, Value>> {
         let stored = self.stored(space)?;
@@ -274,6 +307,18 @@ mod tests {
         assert!(s.set(&t, "files", "sizes", "root", &json!(false)).is_err());
         assert!(s.reset(&t, "files", "other", "user").is_err());
         assert!(s.reset(&t, "files", "sizes", "root").is_err());
+    }
+
+    #[test]
+    fn what_an_app_that_is_gone_left_is_listed_and_kept() {
+        let (s, t) = (store("gone"), tabs());
+        s.set(&t, "files", "sizes", "user", &json!(false)).unwrap();
+        s.0.execute("INSERT INTO settings VALUES ('global', 'k', 'user', '1', 0), ('other', 'k', 'system', '1', 0)", []).unwrap();
+        let installed = HashSet::from(["files".to_string()]);
+        assert_eq!(s.left_behind(&installed).unwrap(), Vec::<Value>::new());
+        let gone = s.left_behind(&HashSet::new()).unwrap();
+        assert_eq!(gone, [json!({ "space": "files", "key": "sizes", "value": "false" })]);
+        assert_eq!(s.values(&t, "files").unwrap()["sizes"], false);
     }
 
     #[test]

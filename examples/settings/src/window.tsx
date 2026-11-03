@@ -77,9 +77,13 @@ function Settings(p: { tab: Tab }) {
   );
 }
 
+// Rows outlive the app, and whoever takes its name later inherits them.
+const NotInstalled = () => <Label text="app não instalado" size={11} color="$yellow" />;
+
 function Permissions() {
   const all = permissions.grants();
-  if (all.length === 0) return <Label text="Nenhum app pediu nada ainda" color="$textMuted" />;
+  const gone = permissions.leftBehind();
+  if (all.length === 0 && gone.length === 0) return <Label text="Nenhum app pediu nada ainda" color="$textMuted" />;
   return (
     <Box direction="column" gap={4}>
       {all.map((g) => (
@@ -88,8 +92,18 @@ function Permissions() {
             <Label text={`${g.app} · ${g.provider} · ${g.permission}`} size={13} color="$textBright" />
             <Label text={(g.shown_scope ?? g.scope) || "em tudo"} size={11} color="$textFaint" maxWidth={420} />
           </Box>
+          {g.installed ? null : <NotInstalled />}
           <Label text={g.allow ? "permitido" : "negado"} size={11} color={g.allow ? "$green" : "$red"} />
           <ActionButton label="Esquecer" onClick={() => permissions.revoke(g)} />
+        </Box>
+      ))}
+      {gone.map((s) => (
+        <Box key={`${s.space}/${s.key}`} height={46} padding={[0, 12]} gap={12} align="center" radius={12} hoverBg="$hover">
+          <Box direction="column" gap={1} grow>
+            <Label text={`${s.space} · configuração · ${s.key}`} size={13} color="$textBright" />
+            <Label text={s.value} size={11} color="$textFaint" maxWidth={420} />
+          </Box>
+          <NotInstalled />
         </Box>
       ))}
     </Box>

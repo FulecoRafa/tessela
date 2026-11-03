@@ -1,13 +1,16 @@
 // The broker, as Settings sees it.
 
 export interface Request { id: number; app: string; provider: string; permission: string; title: string; scope: string }
-export interface Grant { app: string; provider: string; permission: string; scope: string; shown_scope?: string; allow: boolean; at: number }
+export interface Grant { app: string; provider: string; permission: string; scope: string; shown_scope?: string; allow: boolean; at: number; installed: boolean }
+/** A setting kept for an app that is not installed; `value` is as stored. */
+export interface LeftBehind { space: string; key: string; value: string }
 export interface TraceEntry { id: number; at: number; app: string; provider: string; method: string; permission: string; scope: string; decision: string; waited: number }
 
 const broker = provider("permissions");
 
 export const pending = () => broker.subscribe<Request[]>("pending")() ?? [];
 export const grants = () => broker.subscribe<Grant[]>("grants")() ?? [];
+export const leftBehind = () => broker.subscribe<LeftBehind[]>("leftBehind")() ?? [];
 export const trace = () => broker.subscribe<TraceEntry[]>("trace")() ?? [];
 /** What the broker could not read or send: without it, an empty list looks like an answer. */
 export interface Problems { permissions?: string | null; settings?: string | null; truncated?: boolean }

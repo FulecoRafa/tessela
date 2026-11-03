@@ -45,7 +45,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::project::{hidden, Project, Trust};
-use crate::settings::{self, Store, Tab};
+use crate::settings::{self, Catalog, Store, Tab};
 
 const MAX_REQUEST: u64 = 64 << 10;
 /// What a client reads of an answer, and what the state may take of that.
@@ -158,7 +158,7 @@ fn clipped(a: &Ask) -> Ask {
 /// What must arrive, whatever piled up. The part least needed goes first, and it
 /// is said that something went.
 fn fit(mut state: Value) -> Value {
-    for part in ["trace", "grants", "settings"] {
+    for part in ["trace", "left_behind", "grants", "settings"] {
         if state.to_string().len() <= MAX_STATE {
             break;
         }
@@ -341,7 +341,7 @@ impl Watcher {
 /// and watchers are written to by their own threads.
 struct Broker {
     inner: Mutex<Inner>,
-    catalog: Mutex<Option<(Instant, Arc<Vec<Tab>>)>>,
+    catalog: Mutex<Option<(Instant, Arc<Catalog>)>>,
     changed: (Sender<()>, Receiver<()>),
 }
 
@@ -359,7 +359,7 @@ impl Broker {
         Ok(broker)
     }
 
-    fn tabs(&self) -> Arc<Vec<Tab>> {
+    fn tabs(&self) -> Arc<Catalog> {
         let mut catalog = self.catalog.lock().unwrap();
         match &*catalog {
             Some((at, tabs)) if at.elapsed() < CATALOG_FOR => tabs.clone(),
@@ -424,23 +424,29 @@ impl Inner {
     }
 
     /// Whichever store is broken is empty here and named, not the whole answer lost.
-    fn state(&mut self, tabs: &[Tab]) -> Value {
+    fn state(&mut self, catalog: &Catalog) -> Value {
         let pending: Vec<Value> = self
             .pending
             .iter()
             .map(|p| json!({ "id": p.id, "app": p.ask.app, "provider": p.ask.provider, "permission": p.ask.permission,
                              "title": p.ask.title, "scope": shown(&p.ask.scope) }))
             .collect();
-        let mut state = json!({ "pending": pending, "grants": [], "trace": [], "settings": [] });
+        let mut state = json!({ "pending": pending, "grants": [], "trace": [], "settings": [], "left_behind": [] });
         match self.db().and_then(|db| Ok((db.grants()?, db.recent(None)?))) {
-            Ok((grants, trace)) => {
+            Ok((mut grants, trace)) => {
+                for g in &mut grants {
+                    g["installed"] = catalog.apps.contains(g["app"].as_str().unwrap_or_default()).into();
+                }
                 state["grants"] = grants.into();
                 state["trace"] = trace.into();
             }
             Err(e) => state["permissions_error"] = format!("{e:#}").into(),
         }
-        match self.settings().and_then(|s| Ok(s.described(tabs)?)) {
-            Ok(described) => state["settings"] = described.into(),
+        match self.settings().and_then(|s| Ok((s.described(catalog)?, s.left_behind(&catalog.apps)?))) {
+            Ok((described, left_behind)) => {
+                state["settings"] = described.into();
+                state["left_behind"] = left_behind.into();
+            }
             Err(e) => state["settings_error"] = format!("{e:#}").into(),
         }
         fit(state)
@@ -456,7 +462,7 @@ impl Inner {
     }
 
     /// Tells whoever draws, by leaving it for the thread that writes to it.
-    fn tell_watchers(&mut self, tabs: &[Tab]) {
+    fn tell_watchers(&mut self, tabs: &Catalog) {
         if self.watchers.is_empty() {
             return;
         }
@@ -1184,7 +1190,7 @@ mod tests {
         let fitted = fit(json!({ "pending": [], "grants": [1], "trace": [big], "settings": [3] }));
         assert_eq!(fitted, json!({ "pending": [], "grants": [1], "trace": [], "settings": [3], "truncated": true }));
         let fitted = fit(json!({ "pending": [], "grants": [big], "trace": [big], "settings": [3] }));
-        assert_eq!(fitted, json!({ "pending": [], "grants": [], "trace": [], "settings": [3], "truncated": true }));
+        assert_eq!(fitted, json!({ "pending": [], "grants": [], "trace": [], "left_behind": [], "settings": [3], "truncated": true }));
     }
 
     #[test]
@@ -1225,20 +1231,20 @@ mod tests {
         let mut b = Inner::new(dir.clone());
         b.db().unwrap().save("files", "files", "files.read", "/x", true).unwrap();
         assert_eq!(b.db().unwrap().lookup("files", "files", "files.read", "/x").unwrap(), Some(true));
-        let state = b.state(&[]);
+        let state = b.state(&Catalog::default());
         assert_eq!(state["grants"].as_array().unwrap().len(), 1);
         assert!(state["settings_error"].as_str().unwrap().starts_with("settings.db"));
         assert!(state["permissions_error"].is_null());
         assert!(b.settings_of(&[], "files")["settings_error"].is_string());
         // Fixed, it works without a new broker.
         std::fs::remove_file(dir.join("settings.db")).unwrap();
-        assert!(b.state(&[])["settings_error"].is_null());
+        assert!(b.state(&Catalog::default())["settings_error"].is_null());
 
         let dir = self::dir("broken-permissions");
         std::fs::write(dir.join("permissions.db"), [7u8; 8192]).unwrap();
         let mut b = Inner::new(dir);
         assert!(format!("{:#}", b.db().err().unwrap()).contains("not a database"));
-        let state = b.state(&[]);
+        let state = b.state(&Catalog::default());
         assert!(state["permissions_error"].as_str().unwrap().starts_with("permissions.db"));
         assert!(state["settings_error"].is_null());
         assert!(b.settings().is_ok());
