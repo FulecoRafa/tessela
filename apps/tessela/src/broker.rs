@@ -37,7 +37,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
-use crossbeam_channel::{Sender, bounded};
+use crossbeam_channel::{Receiver, Sender, bounded};
 use rusqlite::{Connection, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -50,12 +50,16 @@ const MAX_REQUEST: u64 = 64 << 10;
 const ANSWER_WITHIN: Duration = Duration::from_secs(120);
 /// One app cannot bury the user in requests.
 const MAX_PENDING_PER_APP: usize = 8;
-/// A watcher that stops reading is dropped: everyone waits while it is written to.
-const WATCHER_STUCK: Duration = Duration::from_secs(1);
 const TRACE_KEPT: i64 = 2000;
 const TRACE_SHOWN: i64 = 200;
 /// How long the installed apps' settings schemas are taken as read.
 const CATALOG_FOR: Duration = Duration::from_secs(5);
+/// Who takes longer than this to read what it is sent is dropped.
+const WRITE_WITHIN: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 5000 });
+/// Changes closer than this reach the watchers together.
+const PUBLISH_EVERY: Duration = Duration::from_millis(50);
+/// A client's patience with anything but the user.
+const REPLY_WITHIN: Duration = Duration::from_secs(10);
 
 fn tessela_runtime() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("tessela")
@@ -235,10 +239,62 @@ struct Pending {
 }
 
 /// Who is told of changes: Settings sees everything, an app (`for_app`) only
-/// its settings and the desktop's.
+/// its settings and the desktop's. Its own thread does the writing (`feed`), so
+/// a slow one costs only itself; what it has not taken yet is replaced, since
+/// only the last state matters.
 struct Watcher {
-    out: UnixStream,
+    conn: Arc<UnixStream>,
+    tx: Sender<Arc<str>>,
+    rx: Receiver<Arc<str>>,
     for_app: Option<String>,
+}
+
+impl Watcher {
+    fn offer(&self, line: Arc<str>) {
+        let _ = self.rx.try_recv();
+        let _ = self.tx.try_send(line);
+    }
+}
+
+/// What the connections share. One mutex keeps the stores and the requests, so
+/// nothing slow happens under it: walking the installed apps has its own lock,
+/// and watchers are written to by their own threads.
+struct Broker {
+    inner: Mutex<Inner>,
+    catalog: Mutex<Option<(Instant, Arc<Vec<Tab>>)>>,
+    changed: (Sender<()>, Receiver<()>),
+}
+
+impl Broker {
+    fn new(dir: PathBuf) -> std::io::Result<Arc<Self>> {
+        let broker = Arc::new(Self { inner: Mutex::new(Inner::new(dir)), catalog: Mutex::new(None), changed: bounded(1) });
+        let publisher = broker.clone();
+        std::thread::Builder::new().name("broker-publish".into()).spawn(move || {
+            while publisher.changed.1.recv().is_ok() {
+                let tabs = publisher.tabs();
+                publisher.inner.lock().unwrap().tell_watchers(&tabs);
+                std::thread::sleep(PUBLISH_EVERY);
+            }
+        })?;
+        Ok(broker)
+    }
+
+    fn tabs(&self) -> Arc<Vec<Tab>> {
+        let mut catalog = self.catalog.lock().unwrap();
+        match &*catalog {
+            Some((at, tabs)) if at.elapsed() < CATALOG_FOR => tabs.clone(),
+            _ => {
+                let tabs = Arc::new(settings::catalog());
+                *catalog = Some((Instant::now(), tabs.clone()));
+                tabs
+            }
+        }
+    }
+
+    /// Never waits: the telling is the publisher's.
+    fn publish(&self) {
+        let _ = self.changed.0.try_send(());
+    }
 }
 
 struct Inner {
@@ -247,7 +303,6 @@ struct Inner {
     /// it, says why, and works again once it is fixed.
     db: Option<Db>,
     settings: Option<Store>,
-    catalog: Option<(Instant, Vec<Tab>)>,
     pending: Vec<Pending>,
     next_id: u64,
     watchers: Vec<Watcher>,
@@ -256,7 +311,7 @@ struct Inner {
 
 impl Inner {
     fn new(dir: PathBuf) -> Self {
-        Self { dir, db: None, settings: None, catalog: None, pending: Vec::new(), next_id: 0, watchers: Vec::new(), surface_started: None }
+        Self { dir, db: None, settings: None, pending: Vec::new(), next_id: 0, watchers: Vec::new(), surface_started: None }
     }
 
     fn db(&mut self) -> anyhow::Result<&Db> {
@@ -275,7 +330,10 @@ impl Inner {
 
     /// A trace that cannot be kept stops no call: what stops one says so itself.
     fn trace(&mut self, ask: &Ask, how: &str) {
-        self.trace_waited(ask, how, 0);
+        match self.db() {
+            Ok(db) => db.trace(ask, how),
+            Err(e) => log::debug!("{e:#}"),
+        }
     }
 
     fn trace_waited(&mut self, ask: &Ask, how: &str, waited: i64) {
@@ -285,20 +343,8 @@ impl Inner {
         }
     }
 
-    fn tabs(&mut self) -> Vec<Tab> {
-        match &self.catalog {
-            Some((at, tabs)) if at.elapsed() < CATALOG_FOR => tabs.clone(),
-            _ => {
-                let tabs = settings::catalog();
-                self.catalog = Some((Instant::now(), tabs.clone()));
-                tabs
-            }
-        }
-    }
-
     /// Whichever store is broken is empty here and named, not the whole answer lost.
-    fn state(&mut self) -> Value {
-        let tabs = self.tabs();
+    fn state(&mut self, tabs: &[Tab]) -> Value {
         let pending: Vec<Value> = self
             .pending
             .iter()
@@ -313,7 +359,7 @@ impl Inner {
             }
             Err(e) => state["permissions_error"] = format!("{e:#}").into(),
         }
-        match self.settings().and_then(|s| Ok(s.described(&tabs)?)) {
+        match self.settings().and_then(|s| Ok(s.described(tabs)?)) {
             Ok(described) => state["settings"] = described.into(),
             Err(e) => state["settings_error"] = format!("{e:#}").into(),
         }
@@ -321,26 +367,27 @@ impl Inner {
     }
 
     /// Without its store an app still runs, on what its schema says.
-    fn settings_of(&mut self, app: &str) -> Value {
-        let tabs = self.tabs();
-        match self.settings().and_then(|s| Ok((s.values(&tabs, app)?, s.values(&tabs, settings::GLOBAL)?))) {
+    fn settings_of(&mut self, tabs: &[Tab], app: &str) -> Value {
+        match self.settings().and_then(|s| Ok((s.values(tabs, app)?, s.values(tabs, settings::GLOBAL)?))) {
             Ok((own, global)) => json!({ "own": own, "global": global }),
-            Err(e) => json!({ "own": settings::defaults(&tabs, app), "global": settings::defaults(&tabs, settings::GLOBAL),
+            Err(e) => json!({ "own": settings::defaults(tabs, app), "global": settings::defaults(tabs, settings::GLOBAL),
                               "settings_error": format!("{e:#}") }),
         }
     }
 
-    /// Tells whoever draws; a closed one just leaves the list.
-    fn publish(&mut self) {
-        let everything = format!("{}\n", self.state());
-        let mut watchers = std::mem::take(&mut self.watchers);
-        watchers.retain_mut(|w| {
-            let line = match &w.for_app {
+    /// Tells whoever draws, by leaving it for the thread that writes to it.
+    fn tell_watchers(&mut self, tabs: &[Tab]) {
+        if self.watchers.is_empty() {
+            return;
+        }
+        let everything: Arc<str> = if self.watchers.iter().any(|w| w.for_app.is_none()) { format!("{}\n", self.state(tabs)).into() } else { "".into() };
+        let watchers = std::mem::take(&mut self.watchers);
+        for w in &watchers {
+            w.offer(match &w.for_app {
                 None => everything.clone(),
-                Some(app) => format!("{}\n", self.settings_of(app)),
-            };
-            w.out.write_all(line.as_bytes()).is_ok()
-        });
+                Some(app) => format!("{}\n", self.settings_of(tabs, app)).into(),
+            });
+        }
         self.watchers = watchers;
     }
 
@@ -354,35 +401,41 @@ impl Inner {
         true
     }
 
-    /// What draws the request is Settings, a system app, started if not there.
-    /// `false` when no one can show it: the call is denied, not left waiting.
-    fn surface(&mut self) -> bool {
-        if self.watchers.iter().any(|w| w.for_app.is_none()) {
-            return true;
+    /// Whether it falls to the caller to start Settings, with `surface`: none is
+    /// there, one that has gone included, and none was just started.
+    fn claim_surface(&mut self) -> bool {
+        if self.watchers.iter().any(|w| w.for_app.is_none() && !gone(&w.conn)) {
+            return false;
         }
         if self.surface_started.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) {
-            return true;
-        }
-        let Some(app) = Project::installed().into_iter().find(|p| p.name == "settings" && p.trust == Trust::System) else {
-            log::warn!("broker: no system app named 'settings' to show permission requests");
-            return false;
-        };
-        let started = std::env::current_exe().and_then(|exe| {
-            let mut c = Command::new(exe);
-            c.arg("run").arg(&app.root).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-            {
-                use std::os::unix::process::CommandExt;
-                c.process_group(0);
-            }
-            c.spawn().map(drop)
-        });
-        if let Err(e) = started {
-            log::warn!("broker: cannot start settings: {e}");
             return false;
         }
         self.surface_started = Some(Instant::now());
         true
     }
+}
+
+/// What draws the request is Settings, a system app, started if not there.
+/// `false` when no one can show it: the call is denied, not left waiting.
+fn surface() -> bool {
+    let Some(app) = Project::installed().into_iter().find(|p| p.name == "settings" && p.trust == Trust::System) else {
+        log::warn!("broker: no system app named 'settings' to show permission requests");
+        return false;
+    };
+    let started = std::env::current_exe().and_then(|exe| {
+        let mut c = Command::new(exe);
+        c.arg("run").arg(&app.root).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        {
+            use std::os::unix::process::CommandExt;
+            c.process_group(0);
+        }
+        c.spawn().map(drop)
+    });
+    if let Err(e) = started {
+        log::warn!("broker: cannot start settings: {e}");
+        return false;
+    }
+    true
 }
 
 /// Only a confined app is asked about. The others have no containment to
@@ -392,62 +445,90 @@ fn confined(app: &str) -> bool {
     Project::installed().into_iter().find(|p| p.name == app).is_none_or(|p| p.trust == Trust::Confined)
 }
 
-fn check(broker: &Mutex<Inner>, ask: Ask) -> anyhow::Result<bool> {
-    let refused = |b: &Mutex<Inner>, why: &str| {
-        b.lock().unwrap().trace(&ask, why);
+fn check(broker: &Broker, ask: Ask) -> anyhow::Result<bool> {
+    let refused = |why: &str| {
+        broker.inner.lock().unwrap().trace(&ask, why);
         false
     };
     if !well_formed(&ask.scope) || ask.app.is_empty() || ask.provider.is_empty() || ask.permission.is_empty() {
-        return Ok(refused(broker, "malformed"));
+        return Ok(refused("malformed"));
     }
     if !confined(&ask.app) {
-        broker.lock().unwrap().trace(&ask, "trusted");
+        broker.inner.lock().unwrap().trace(&ask, "trusted");
         return Ok(true);
     }
     let (tx, rx) = bounded(1);
-    let id = {
-        let mut b = broker.lock().unwrap();
+    let (id, start_surface) = {
+        let mut b = broker.inner.lock().unwrap();
         if let Some(allow) = b.db()?.lookup(&ask.app, &ask.provider, &ask.permission, &ask.scope)? {
             b.trace(&ask, if allow { "allowed" } else { "denied" });
-            b.publish();
+            broker.publish();
             return Ok(allow);
         }
         // The same question from a window and its widget is one question.
         let same = |p: &&mut Pending| p.ask.app == ask.app && p.ask.provider == ask.provider && p.ask.permission == ask.permission && p.ask.scope == ask.scope;
         if let Some(p) = b.pending.iter_mut().find(|p| same(p)) {
             p.waiters.push(Waiter { ask: ask.clone(), asked: now(), reply: tx });
-            p.id
+            (p.id, false)
         } else {
             if b.pending.iter().filter(|p| p.ask.app == ask.app).count() >= MAX_PENDING_PER_APP {
                 b.trace(&ask, "too many requests");
                 return Ok(false);
             }
-            // Finds out about a Settings that has gone before relying on it.
-            b.publish();
-            if !b.surface() {
-                b.trace(&ask, "nothing to ask with");
-                return Ok(false);
-            }
+            let start_surface = b.claim_surface();
             b.next_id += 1;
             let id = b.next_id;
             let first = Waiter { ask: ask.clone(), asked: now(), reply: tx };
             b.pending.push(Pending { id, ask: ask.clone(), waiters: vec![first] });
-            b.publish();
-            id
+            (id, start_surface)
         }
     };
+    broker.publish();
+    if start_surface && !surface() {
+        let mut b = broker.inner.lock().unwrap();
+        b.surface_started = None;
+        let waiting: Vec<u64> = b.pending.iter().map(|p| p.id).collect();
+        for id in waiting {
+            b.settle(id, false, "nothing to ask with");
+        }
+        broker.publish();
+    }
     match rx.recv_timeout(ANSWER_WITHIN) {
         Ok(allow) => Ok(allow),
         Err(_) => {
-            let mut b = broker.lock().unwrap();
-            b.settle(id, false, "unanswered");
-            b.publish();
+            broker.inner.lock().unwrap().settle(id, false, "unanswered");
+            broker.publish();
             Ok(false)
         }
     }
 }
 
-fn answer(broker: &Mutex<Inner>, req: &Value, conn: &UnixStream) -> anyhow::Result<Option<Value>> {
+/// Whether the other end has closed. A client stays connected until it has what
+/// it asked for, so one that has only stopped sending counts as gone too.
+fn gone(conn: &UnixStream) -> bool {
+    let mut byte = 0u8;
+    // SAFETY: one byte into a local; peeked, nothing is taken from the socket.
+    let n = unsafe { libc::recv(conn.as_raw_fd(), (&raw mut byte).cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
+    n == 0 || (n < 0 && !matches!(std::io::Error::last_os_error().kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted))
+}
+
+/// A watcher's thread, for as long as the watcher reads what it is sent.
+fn feed(broker: &Broker, conn: &Arc<UnixStream>, rx: &Receiver<Arc<str>>) {
+    loop {
+        match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(line) => {
+                if (&**conn).write_all(line.as_bytes()).is_err() {
+                    break;
+                }
+            }
+            Err(_) if gone(conn) => break,
+            Err(_) => {}
+        }
+    }
+    broker.inner.lock().unwrap().watchers.retain(|w| !Arc::ptr_eq(&w.conn, conn));
+}
+
+fn answer(broker: &Broker, req: &Value, conn: &Arc<UnixStream>) -> anyhow::Result<Option<Value>> {
     let text = |k: &str| req[k].as_str().unwrap_or_default();
     Ok(Some(match text("op") {
         "check" => json!({ "allow": check(broker, serde_json::from_value(req.clone())?)? }),
@@ -463,15 +544,18 @@ fn answer(broker: &Mutex<Inner>, req: &Value, conn: &UnixStream) -> anyhow::Resu
             };
             anyhow::ensure!(well_formed(&ask.scope) && !ask.scope.is_empty(), "a grant needs a resolved scope");
             anyhow::ensure!(!ask.provider.is_empty(), "a grant needs a provider");
-            let mut b = broker.lock().unwrap();
+            let mut b = broker.inner.lock().unwrap();
             b.db()?.save(&ask.app, &ask.provider, &ask.permission, &ask.scope, true)?;
             b.trace(&ask, "picked");
-            b.publish();
+            broker.publish();
             json!({ "ok": true })
         }
-        "state" => broker.lock().unwrap().state(),
+        "state" => {
+            let tabs = broker.tabs();
+            broker.inner.lock().unwrap().state(&tabs)
+        }
         "trace" => {
-            let mut b = broker.lock().unwrap();
+            let mut b = broker.inner.lock().unwrap();
             let waiting: Vec<Value> = (b.pending.iter().flat_map(|p| &p.waiters))
                 .filter(|w| w.ask.app == text("app"))
                 .map(|w| json!({ "provider": w.ask.provider, "method": w.ask.method, "permission": w.ask.permission,
@@ -479,42 +563,42 @@ fn answer(broker: &Mutex<Inner>, req: &Value, conn: &UnixStream) -> anyhow::Resu
                 .collect();
             json!({ "trace": b.db()?.recent(Some(text("app")))?, "waiting": waiting })
         }
-        "watch" => {
-            let mut b = broker.lock().unwrap();
-            let mut out = conn.try_clone()?;
-            out.set_write_timeout(Some(WATCHER_STUCK))?;
-            writeln!(out, "{}", b.state())?;
-            b.watchers.push(Watcher { out, for_app: None });
-            return Ok(None);
-        }
-        "settings-watch" => {
-            let mut b = broker.lock().unwrap();
-            let mut out = conn.try_clone()?;
-            out.set_write_timeout(Some(WATCHER_STUCK))?;
-            let app = text("app").to_string();
-            writeln!(out, "{}", b.settings_of(&app))?;
-            b.watchers.push(Watcher { out, for_app: Some(app) });
+        op @ ("watch" | "settings-watch") => {
+            let for_app = (op == "settings-watch").then(|| text("app").to_string());
+            let tabs = broker.tabs();
+            let (tx, rx) = bounded(1);
+            {
+                let mut b = broker.inner.lock().unwrap();
+                let first = match &for_app {
+                    None => b.state(&tabs),
+                    Some(app) => b.settings_of(&tabs, app),
+                };
+                let w = Watcher { conn: conn.clone(), tx, rx: rx.clone(), for_app };
+                w.offer(format!("{first}\n").into());
+                b.watchers.push(w);
+            }
+            feed(broker, conn, &rx);
             return Ok(None);
         }
         "settings-set" => {
-            let mut b = broker.lock().unwrap();
-            let tabs = b.tabs();
+            let tabs = broker.tabs();
+            let mut b = broker.inner.lock().unwrap();
             let layer = req["layer"].as_str().unwrap_or("user");
             b.settings()?.set(&tabs, text("space"), text("key"), layer, &req["value"])?;
-            b.publish();
+            broker.publish();
             json!({ "ok": true })
         }
         "settings-reset" => {
-            let mut b = broker.lock().unwrap();
-            let tabs = b.tabs();
+            let tabs = broker.tabs();
+            let mut b = broker.inner.lock().unwrap();
             let layer = req["layer"].as_str().unwrap_or("user");
             b.settings()?.reset(&tabs, text("space"), text("key"), layer)?;
-            b.publish();
+            broker.publish();
             json!({ "ok": true })
         }
         "decide" => {
             let id = req["id"].as_u64().context("missing id")?;
-            let mut b = broker.lock().unwrap();
+            let mut b = broker.inner.lock().unwrap();
             let ask = b.pending.iter().find(|p| p.id == id).map(|p| p.ask.clone());
             let ask = ask.context("no such request")?;
             let (allow, how) = match text("decision") {
@@ -530,19 +614,19 @@ fn answer(broker: &Mutex<Inner>, req: &Value, conn: &UnixStream) -> anyhow::Resu
                 other => anyhow::bail!("unknown decision '{other}'"),
             };
             b.settle(id, allow, how);
-            b.publish();
+            broker.publish();
             json!({ "ok": true })
         }
         "revoke" => {
-            let mut b = broker.lock().unwrap();
+            let mut b = broker.inner.lock().unwrap();
             let n = b.db()?.revoke(text("app"), text("provider"), text("permission"), req["scope"].as_str())?;
-            b.publish();
+            broker.publish();
             json!({ "ok": n > 0 })
         }
         // What is saved, without asking: how a gate learns a subscription lost its grant.
         "decided" => {
             let saved = if confined(text("app")) {
-                broker.lock().unwrap().db()?.lookup(text("app"), text("provider"), text("permission"), text("scope"))?
+                broker.inner.lock().unwrap().db()?.lookup(text("app"), text("provider"), text("permission"), text("scope"))?
             } else {
                 None
             };
@@ -551,19 +635,19 @@ fn answer(broker: &Mutex<Inner>, req: &Value, conn: &UnixStream) -> anyhow::Resu
         // A call a gate turned away before it could ask: only the trace hears of it.
         "refused" => {
             let ask: Ask = serde_json::from_value(req.clone())?;
-            let mut b = broker.lock().unwrap();
-            b.trace(&ask, text("why"));
-            b.publish();
+            broker.inner.lock().unwrap().trace(&ask, text("why"));
+            broker.publish();
             json!({ "ok": true })
         }
         other => anyhow::bail!("unknown op '{other}'"),
     }))
 }
 
-fn serve_conn(broker: Arc<Mutex<Inner>>, conn: UnixStream) {
+fn serve_conn(broker: Arc<Broker>, conn: UnixStream) {
+    let conn = Arc::new(conn);
+    let _ = conn.set_write_timeout(Some(WRITE_WITHIN));
     let mut line = String::new();
-    let Ok(clone) = conn.try_clone() else { return };
-    if BufReader::new(clone).take(MAX_REQUEST).read_line(&mut line).is_err() {
+    if BufReader::new(&*conn).take(MAX_REQUEST).read_line(&mut line).is_err() {
         return;
     }
     let reply = serde_json::from_str::<Value>(&line)
@@ -574,8 +658,7 @@ fn serve_conn(broker: Arc<Mutex<Inner>>, conn: UnixStream) {
         Ok(Some(v)) => v,
         Err(e) => json!({ "error": format!("{e:#}") }),
     };
-    let mut out = &conn;
-    let _ = writeln!(out, "{reply}");
+    let _ = writeln!(&*conn, "{reply}");
 }
 
 /// `tessela broker`. Exits quietly if another one holds the lock.
@@ -591,18 +674,20 @@ pub fn run() -> anyhow::Result<()> {
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         return Ok(());
     }
-    let mut inner = Inner::new(state_dir());
-    if let Err(e) = inner.db() {
-        log::error!("{e:#}");
-    }
-    if let Err(e) = inner.settings() {
-        log::error!("{e:#}");
+    let broker = Broker::new(state_dir())?;
+    {
+        let mut b = broker.inner.lock().unwrap();
+        if let Err(e) = b.db() {
+            log::error!("{e:#}");
+        }
+        if let Err(e) = b.settings() {
+            log::error!("{e:#}");
+        }
     }
     let path = socket();
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path).with_context(|| path.display().to_string())?;
     log::info!("broker: listening on {}", path.display());
-    let broker = Arc::new(Mutex::new(inner));
     for conn in listener.incoming() {
         let Ok(conn) = conn else { continue };
         let broker = broker.clone();
@@ -658,9 +743,16 @@ pub fn request(req: &Value) -> Result<Value, String> {
 }
 
 fn exchange(mut conn: UnixStream, req: &Value) -> Result<Value, String> {
+    // Only a `check` waits for someone: the user, and the broker gives up first.
+    let within = if req["op"] == "check" { ANSWER_WITHIN + REPLY_WITHIN } else { REPLY_WITHIN };
+    let _ = conn.set_read_timeout(Some(within));
+    let _ = conn.set_write_timeout(Some(REPLY_WITHIN));
     writeln!(conn, "{req}").map_err(|e| format!("broker: {e}"))?;
     let mut line = String::new();
-    BufReader::new(conn).take(16 << 20).read_line(&mut line).map_err(|e| format!("broker: {e}"))?;
+    BufReader::new(conn).take(16 << 20).read_line(&mut line).map_err(|e| match e.kind() {
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => format!("broker: no answer within {}s", within.as_secs()),
+        _ => format!("broker: {e}"),
+    })?;
     if line.is_empty() {
         return Err("broker: it closed the connection without answering".into());
     }
@@ -788,6 +880,7 @@ pub fn settings_client(args: impl Iterator<Item = String>) -> anyhow::Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn db() -> Db {
         let path = std::env::temp_dir().join(format!("tessela-perm-{}-{:?}.db", std::process::id(), std::thread::current().id()));
@@ -802,6 +895,67 @@ mod tests {
         dir
     }
 
+    fn broker(name: &str) -> Arc<Broker> {
+        let b = Broker::new(dir(name)).unwrap();
+        // These tests never start a Settings.
+        b.inner.lock().unwrap().surface_started = Some(Instant::now() + Duration::from_secs(3600));
+        b
+    }
+
+    /// A connection served as the broker would, with `req` already sent.
+    fn open(broker: &Arc<Broker>, req: Value) -> UnixStream {
+        let (mine, theirs) = UnixStream::pair().unwrap();
+        let broker = broker.clone();
+        std::thread::spawn(move || serve_conn(broker, theirs));
+        writeln!(&mine, "{req}").unwrap();
+        mine
+    }
+
+    fn reply(conn: &UnixStream) -> Value {
+        let mut line = String::new();
+        BufReader::new(conn).read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    fn until(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "never: {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_watcher_that_stops_reading_costs_only_itself() {
+        let b = broker("stuck");
+        // More than the socket holds, so that writing to it blocks.
+        for i in 0..200 {
+            let scope = format!("/{i}/{}", "x".repeat(3000));
+            b.inner.lock().unwrap().db().unwrap().save("files", "files", "files.read", &scope, true).unwrap();
+        }
+        let _stuck = open(&b, json!({ "op": "watch" }));
+        let watchers = || b.inner.lock().unwrap().watchers.len();
+        until("it watches", || watchers() == 1);
+
+        let reader = open(&b, json!({ "op": "watch" }));
+        let told = Arc::new(AtomicUsize::new(0));
+        let seen = told.clone();
+        std::thread::spawn(move || BufReader::new(reader).lines().for_each(|_| {
+            seen.fetch_add(1, Ordering::Relaxed);
+        }));
+        until("the other watches", || watchers() == 2);
+
+        let started = Instant::now();
+        for i in 0..50 {
+            b.inner.lock().unwrap().db().unwrap().save("files", "files", "files.write", &format!("/{i}"), true).unwrap();
+            b.publish();
+            assert!(reply(&open(&b, json!({ "op": "state" })))["grants"].is_array());
+        }
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+        until("the stuck one is dropped and the reader is not", || watchers() == 1);
+        until("the reader goes on being told", || told.load(Ordering::Relaxed) >= 2);
+    }
+
     #[test]
     fn a_broken_store_costs_only_what_needs_it_and_says_why() {
         let dir = self::dir("broken-settings");
@@ -809,20 +963,20 @@ mod tests {
         let mut b = Inner::new(dir.clone());
         b.db().unwrap().save("files", "files", "files.read", "/x", true).unwrap();
         assert_eq!(b.db().unwrap().lookup("files", "files", "files.read", "/x").unwrap(), Some(true));
-        let state = b.state();
+        let state = b.state(&[]);
         assert_eq!(state["grants"].as_array().unwrap().len(), 1);
         assert!(state["settings_error"].as_str().unwrap().starts_with("settings.db"));
         assert!(state["permissions_error"].is_null());
-        assert!(b.settings_of("files")["settings_error"].is_string());
+        assert!(b.settings_of(&[], "files")["settings_error"].is_string());
         // Fixed, it works without a new broker.
         std::fs::remove_file(dir.join("settings.db")).unwrap();
-        assert!(b.state()["settings_error"].is_null());
+        assert!(b.state(&[])["settings_error"].is_null());
 
         let dir = self::dir("broken-permissions");
         std::fs::write(dir.join("permissions.db"), [7u8; 8192]).unwrap();
         let mut b = Inner::new(dir);
         assert!(format!("{:#}", b.db().err().unwrap()).contains("not a database"));
-        let state = b.state();
+        let state = b.state(&[]);
         assert!(state["permissions_error"].as_str().unwrap().starts_with("permissions.db"));
         assert!(state["settings_error"].is_null());
         assert!(b.settings().is_ok());
