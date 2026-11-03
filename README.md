@@ -79,6 +79,17 @@ cargo build --release --manifest-path ../adwaita-shell/services/Cargo.toml   # o
 
 Decisões: [ADR 0015](docs/adr/0015-projetos.md) a [0022](docs/adr/0022-sdk-rust-e-servicos-num-processo.md).
 
+No Hyprland, ligue `focus_on_activate` para um intent mostrar o app que ele abriu. Sem
+isso, o app só fica marcado como urgente:
+
+```
+misc {
+    focus_on_activate = true
+}
+```
+
+A opção vale para todos os programas da sessão, por isso o Tessela não a muda sozinho.
+
 ## Rodando a marathon
 
 ```sh

@@ -285,7 +285,10 @@ mesmo num mundo só dele.
 - **Trazer uma janela para a frente depende do compositor.** O Tessela pede com
   xdg-activation. No Hyprland, com `misc:focus_on_activate` no padrão (`false`), a janela
   só fica marcada como urgente: um intent para um app em outro workspace não mostra nada.
-  Com a opção ligada, o Hyprland muda para o workspace dela e dá o foco.
+  Com a opção ligada, o Hyprland muda para o workspace dela e dá o foco. A opção é da
+  sessão inteira e deixa qualquer programa pedir o foco, então é de quem usa: o
+  [README](../README.md#rodando-um-projeto) a recomenda, e o Tessela não a muda nem fala com o
+  Hyprland para contornar.
 - **O confinamento foi verificado numa máquina só:** NixOS, kernel 7.1.5, Landlock ABI 9,
   GPU Intel com Mesa, em sway sem tela e no Hyprland 0.56 de uma sessão real, onde files e
   notes rodaram confinados com ponteiro e teclado reais, e o portal foi usado até o fim.
