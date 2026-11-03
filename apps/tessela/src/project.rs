@@ -601,6 +601,12 @@ impl Project {
         if let Some(name) = self.provider.as_ref().map(|d| d.name.clone()) {
             let gated = self.runtime_dir().join("gated");
             let data = self.data_dir();
+            // Where it was until the app's state and its provider's data had to part.
+            let was = Self::state_base().join(&self.name).join("data");
+            if was.is_dir() && !data.exists() {
+                std::fs::create_dir_all(data.parent().context("data is in a directory")?)?;
+                std::fs::rename(was, &data)?;
+            }
             std::fs::create_dir_all(&data)?;
             let plugin = self.plugins.iter_mut().find(|(n, c)| c.services.contains(&name) || (c.services.is_empty() && **n == name));
             let (_, plugin) = plugin.context("a declared provider has its plugin")?;
@@ -829,10 +835,12 @@ impl Project {
         Self::state_base().join(self.instance_name()).join("state.json")
     }
 
-    /// `~/.local/state/tessela/<name>/data`: all a provider is meant to keep
-    /// (docs/adr/0024). One per app, whichever instance runs it.
+    /// `~/.local/state/tessela/.data/<name>`: all a provider is meant to keep
+    /// (docs/adr/0024). One per app, whichever instance runs it, and out of the
+    /// app's state: only the gate stands between the app and this. No name starts
+    /// with a dot, so this is nobody's state.
     pub fn data_dir(&self) -> PathBuf {
-        Self::state_base().join(&self.name).join("data")
+        Self::state_base().join(".data").join(&self.name)
     }
 }
 
