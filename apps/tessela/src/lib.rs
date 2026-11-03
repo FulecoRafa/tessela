@@ -199,6 +199,14 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
         longest.display()
     );
     std::fs::create_dir_all(&services)?;
+    // Widgets stay out: each host showing one starts its own run of it.
+    let _instance = match &args.widget {
+        Some(_) => None,
+        None => match one_instance(&runtime)? {
+            Ok(held) => Some(held),
+            Err(running) => return hand_over(&project, &args, &running),
+        },
+    };
     // Before any thread starts: it changes this process's environment.
     let _nested = match &args.nested {
         Some(spec) => {
@@ -323,6 +331,49 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
     result
 }
 
+/// One run per identity: its sockets are found by name, so a second one would
+/// take them from the first. Held for the life of the process (the kernel lets
+/// go at any death, so what a crash leaves behind is still cleaned up by the
+/// next run). `Err` says who holds it.
+fn one_instance(runtime: &std::path::Path) -> anyhow::Result<Result<std::fs::File, String>> {
+    use std::io::{Read, Seek, Write};
+    use std::os::fd::AsRawFd;
+    // Not truncated by opening: that would erase the pid of the one holding it.
+    let mut lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(runtime.join("instance.lock"))?;
+    // SAFETY: a valid descriptor, kept open for as long as the lock is wanted.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let mut pid = String::new();
+        lock.read_to_string(&mut pid)?;
+        return Ok(Err(pid.trim().to_string()));
+    }
+    lock.set_len(0)?;
+    lock.rewind()?;
+    write!(lock, "{}", std::process::id())?;
+    Ok(Ok(lock))
+}
+
+/// A second run of a running app: it opens the first one's window if the app
+/// offers that and nothing more specific was asked of this run, else it says
+/// what to do. Either way it touches nothing of the first.
+fn hand_over(project: &Project, args: &RunArgs, running: &str) -> anyhow::Result<()> {
+    let name = &project.name;
+    let plain = !args.dev && !args.devtools && !args.headless && args.nested.is_none();
+    let empty = serde_json::json!({});
+    let open = project.intents.iter().find(|i| i.name == "open" && i.check(&empty).is_ok());
+    if plain && open.is_some() {
+        intents::deliver_when_up(project, "open", &empty)
+            .map_err(|e| anyhow::anyhow!("{name} is already running (pid {running}) and did not open: {e}"))?;
+        log::info!("{name}: already running (pid {running}), asked it to open");
+        return Ok(());
+    }
+    anyhow::bail!("{name} is already running (pid {running}); stop it first, or give this one its own identity with --name")
+}
+
 #[cfg(feature = "gpui")]
 fn run_gpui(
     app: tessela::host::App,
@@ -414,5 +465,22 @@ pub fn main(args: impl Iterator<Item = String>) -> anyhow::Result<()> {
             Ok(())
         }
         Some(other) => anyhow::bail!("unknown command {other}\n{USAGE}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_second_run_finds_the_first_holding_on() {
+        let dir = std::env::temp_dir().join(format!("tessela-instance-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = one_instance(&dir).unwrap().unwrap();
+        assert_eq!(one_instance(&dir).unwrap().unwrap_err(), std::process::id().to_string());
+        assert!(one_instance(&dir).unwrap().is_err(), "asking does not take it either");
+        drop(first);
+        assert!(one_instance(&dir).unwrap().is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

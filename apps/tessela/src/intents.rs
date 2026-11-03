@@ -170,6 +170,12 @@ pub fn deliver_or_start(app: &Project, name: &str, params: &Value) -> Result<(),
         command.process_group(0);
     }
     crate::broker::reap(command.spawn().map_err(|e| format!("cannot start {}: {e}", app.name))?, "app started for an intent");
+    deliver_when_up(app, name, params)
+}
+
+/// Delivers to an app that is running or about to be: it may not listen yet.
+pub fn deliver_when_up(app: &Project, name: &str, params: &Value) -> Result<(), String> {
+    let socket = app.intents_socket();
     let deadline = Instant::now() + STARTS_WITHIN;
     while Instant::now() < deadline {
         if let Some(done) = send(&socket, name, params) {
