@@ -144,6 +144,11 @@ fn declared<'a>(tabs: &'a [Tab], space: &str, key: &str, layer: &str) -> anyhow:
     field.ok_or_else(|| anyhow::anyhow!("{space} declares no setting '{key}'"))
 }
 
+/// What a space's values are with no store to ask.
+pub fn defaults(tabs: &[Tab], space: &str) -> Map<String, Value> {
+    tabs.iter().filter(|t| t.space == space).flat_map(|t| &t.fields).map(|f| (f.key.clone(), f.default.clone())).collect()
+}
+
 pub struct Store(Connection);
 
 impl Store {

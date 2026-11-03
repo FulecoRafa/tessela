@@ -65,19 +65,18 @@ pub fn socket() -> PathBuf {
     tessela_runtime().join("broker.sock")
 }
 
-fn db_path(name: &str) -> PathBuf {
+fn state_dir() -> PathBuf {
     std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state"))
         .join("tessela")
-        .join(name)
 }
 
 /// A database only this user can read.
 pub fn open_private(path: &Path) -> anyhow::Result<Connection> {
     use std::os::unix::fs::PermissionsExt;
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        std::fs::create_dir_all(dir).with_context(|| dir.display().to_string())?;
     }
     let c = Connection::open(path).with_context(|| path.display().to_string())?;
     c.execute_batch("PRAGMA journal_mode = WAL;")?;
@@ -243,8 +242,11 @@ struct Watcher {
 }
 
 struct Inner {
-    db: Db,
-    settings: Store,
+    dir: PathBuf,
+    /// Opened when needed, each on its own: a broken one costs only what needs
+    /// it, says why, and works again once it is fixed.
+    db: Option<Db>,
+    settings: Option<Store>,
     catalog: Option<(Instant, Vec<Tab>)>,
     pending: Vec<Pending>,
     next_id: u64,
@@ -253,6 +255,36 @@ struct Inner {
 }
 
 impl Inner {
+    fn new(dir: PathBuf) -> Self {
+        Self { dir, db: None, settings: None, catalog: None, pending: Vec::new(), next_id: 0, watchers: Vec::new(), surface_started: None }
+    }
+
+    fn db(&mut self) -> anyhow::Result<&Db> {
+        if self.db.is_none() {
+            self.db = Some(Db::open(&self.dir.join("permissions.db")).context("permissions.db")?);
+        }
+        self.db.as_ref().context("permissions.db")
+    }
+
+    fn settings(&mut self) -> anyhow::Result<&Store> {
+        if self.settings.is_none() {
+            self.settings = Some(Store::open(&self.dir.join("settings.db")).context("settings.db")?);
+        }
+        self.settings.as_ref().context("settings.db")
+    }
+
+    /// A trace that cannot be kept stops no call: what stops one says so itself.
+    fn trace(&mut self, ask: &Ask, how: &str) {
+        self.trace_waited(ask, how, 0);
+    }
+
+    fn trace_waited(&mut self, ask: &Ask, how: &str, waited: i64) {
+        match self.db() {
+            Ok(db) => db.trace_waited(ask, how, waited),
+            Err(e) => log::debug!("{e:#}"),
+        }
+    }
+
     fn tabs(&mut self) -> Vec<Tab> {
         match &self.catalog {
             Some((at, tabs)) if at.elapsed() < CATALOG_FOR => tabs.clone(),
@@ -264,7 +296,8 @@ impl Inner {
         }
     }
 
-    fn state(&mut self) -> anyhow::Result<Value> {
+    /// Whichever store is broken is empty here and named, not the whole answer lost.
+    fn state(&mut self) -> Value {
         let tabs = self.tabs();
         let pending: Vec<Value> = self
             .pending
@@ -272,27 +305,39 @@ impl Inner {
             .map(|p| json!({ "id": p.id, "app": p.ask.app, "provider": p.ask.provider, "permission": p.ask.permission,
                              "title": p.ask.title, "scope": p.ask.scope }))
             .collect();
-        Ok(json!({ "pending": pending, "grants": self.db.grants()?, "trace": self.db.recent(None)?,
-                    "settings": self.settings.described(&tabs)? }))
+        let mut state = json!({ "pending": pending, "grants": [], "trace": [], "settings": [] });
+        match self.db().and_then(|db| Ok((db.grants()?, db.recent(None)?))) {
+            Ok((grants, trace)) => {
+                state["grants"] = grants.into();
+                state["trace"] = trace.into();
+            }
+            Err(e) => state["permissions_error"] = format!("{e:#}").into(),
+        }
+        match self.settings().and_then(|s| Ok(s.described(&tabs)?)) {
+            Ok(described) => state["settings"] = described.into(),
+            Err(e) => state["settings_error"] = format!("{e:#}").into(),
+        }
+        state
     }
 
-    fn settings_of(&mut self, app: &str) -> anyhow::Result<Value> {
+    /// Without its store an app still runs, on what its schema says.
+    fn settings_of(&mut self, app: &str) -> Value {
         let tabs = self.tabs();
-        Ok(json!({ "own": self.settings.values(&tabs, app)?, "global": self.settings.values(&tabs, settings::GLOBAL)? }))
+        match self.settings().and_then(|s| Ok((s.values(&tabs, app)?, s.values(&tabs, settings::GLOBAL)?))) {
+            Ok((own, global)) => json!({ "own": own, "global": global }),
+            Err(e) => json!({ "own": settings::defaults(&tabs, app), "global": settings::defaults(&tabs, settings::GLOBAL),
+                              "settings_error": format!("{e:#}") }),
+        }
     }
 
     /// Tells whoever draws; a closed one just leaves the list.
     fn publish(&mut self) {
-        let Ok(state) = self.state() else { return };
-        let everything = format!("{state}\n");
+        let everything = format!("{}\n", self.state());
         let mut watchers = std::mem::take(&mut self.watchers);
         watchers.retain_mut(|w| {
             let line = match &w.for_app {
                 None => everything.clone(),
-                Some(app) => match self.settings_of(app) {
-                    Ok(v) => format!("{v}\n"),
-                    Err(_) => return true,
-                },
+                Some(app) => format!("{}\n", self.settings_of(app)),
             };
             w.out.write_all(line.as_bytes()).is_ok()
         });
@@ -303,7 +348,7 @@ impl Inner {
         let Some(at) = self.pending.iter().position(|p| p.id == id) else { return false };
         let p = self.pending.remove(at);
         for w in p.waiters {
-            self.db.trace_waited(&w.ask, how, (now() - w.asked).max(0));
+            self.trace_waited(&w.ask, how, (now() - w.asked).max(0));
             let _ = w.reply.send(allow);
         }
         true
@@ -349,21 +394,21 @@ fn confined(app: &str) -> bool {
 
 fn check(broker: &Mutex<Inner>, ask: Ask) -> anyhow::Result<bool> {
     let refused = |b: &Mutex<Inner>, why: &str| {
-        b.lock().unwrap().db.trace(&ask, why);
+        b.lock().unwrap().trace(&ask, why);
         false
     };
     if !well_formed(&ask.scope) || ask.app.is_empty() || ask.provider.is_empty() || ask.permission.is_empty() {
         return Ok(refused(broker, "malformed"));
     }
     if !confined(&ask.app) {
-        broker.lock().unwrap().db.trace(&ask, "trusted");
+        broker.lock().unwrap().trace(&ask, "trusted");
         return Ok(true);
     }
     let (tx, rx) = bounded(1);
     let id = {
         let mut b = broker.lock().unwrap();
-        if let Some(allow) = b.db.lookup(&ask.app, &ask.provider, &ask.permission, &ask.scope)? {
-            b.db.trace(&ask, if allow { "allowed" } else { "denied" });
+        if let Some(allow) = b.db()?.lookup(&ask.app, &ask.provider, &ask.permission, &ask.scope)? {
+            b.trace(&ask, if allow { "allowed" } else { "denied" });
             b.publish();
             return Ok(allow);
         }
@@ -374,13 +419,13 @@ fn check(broker: &Mutex<Inner>, ask: Ask) -> anyhow::Result<bool> {
             p.id
         } else {
             if b.pending.iter().filter(|p| p.ask.app == ask.app).count() >= MAX_PENDING_PER_APP {
-                b.db.trace(&ask, "too many requests");
+                b.trace(&ask, "too many requests");
                 return Ok(false);
             }
             // Finds out about a Settings that has gone before relying on it.
             b.publish();
             if !b.surface() {
-                b.db.trace(&ask, "nothing to ask with");
+                b.trace(&ask, "nothing to ask with");
                 return Ok(false);
             }
             b.next_id += 1;
@@ -419,26 +464,26 @@ fn answer(broker: &Mutex<Inner>, req: &Value, conn: &UnixStream) -> anyhow::Resu
             anyhow::ensure!(well_formed(&ask.scope) && !ask.scope.is_empty(), "a grant needs a resolved scope");
             anyhow::ensure!(!ask.provider.is_empty(), "a grant needs a provider");
             let mut b = broker.lock().unwrap();
-            b.db.save(&ask.app, &ask.provider, &ask.permission, &ask.scope, true)?;
-            b.db.trace(&ask, "picked");
+            b.db()?.save(&ask.app, &ask.provider, &ask.permission, &ask.scope, true)?;
+            b.trace(&ask, "picked");
             b.publish();
             json!({ "ok": true })
         }
-        "state" => broker.lock().unwrap().state()?,
+        "state" => broker.lock().unwrap().state(),
         "trace" => {
-            let b = broker.lock().unwrap();
+            let mut b = broker.lock().unwrap();
             let waiting: Vec<Value> = (b.pending.iter().flat_map(|p| &p.waiters))
                 .filter(|w| w.ask.app == text("app"))
                 .map(|w| json!({ "provider": w.ask.provider, "method": w.ask.method, "permission": w.ask.permission,
                                  "scope": w.ask.scope, "asked": w.asked }))
                 .collect();
-            json!({ "trace": b.db.recent(Some(text("app")))?, "waiting": waiting })
+            json!({ "trace": b.db()?.recent(Some(text("app")))?, "waiting": waiting })
         }
         "watch" => {
             let mut b = broker.lock().unwrap();
             let mut out = conn.try_clone()?;
             out.set_write_timeout(Some(WATCHER_STUCK))?;
-            writeln!(out, "{}", b.state()?)?;
+            writeln!(out, "{}", b.state())?;
             b.watchers.push(Watcher { out, for_app: None });
             return Ok(None);
         }
@@ -447,7 +492,7 @@ fn answer(broker: &Mutex<Inner>, req: &Value, conn: &UnixStream) -> anyhow::Resu
             let mut out = conn.try_clone()?;
             out.set_write_timeout(Some(WATCHER_STUCK))?;
             let app = text("app").to_string();
-            writeln!(out, "{}", b.settings_of(&app)?)?;
+            writeln!(out, "{}", b.settings_of(&app))?;
             b.watchers.push(Watcher { out, for_app: Some(app) });
             return Ok(None);
         }
@@ -455,7 +500,7 @@ fn answer(broker: &Mutex<Inner>, req: &Value, conn: &UnixStream) -> anyhow::Resu
             let mut b = broker.lock().unwrap();
             let tabs = b.tabs();
             let layer = req["layer"].as_str().unwrap_or("user");
-            b.settings.set(&tabs, text("space"), text("key"), layer, &req["value"])?;
+            b.settings()?.set(&tabs, text("space"), text("key"), layer, &req["value"])?;
             b.publish();
             json!({ "ok": true })
         }
@@ -463,7 +508,7 @@ fn answer(broker: &Mutex<Inner>, req: &Value, conn: &UnixStream) -> anyhow::Resu
             let mut b = broker.lock().unwrap();
             let tabs = b.tabs();
             let layer = req["layer"].as_str().unwrap_or("user");
-            b.settings.reset(&tabs, text("space"), text("key"), layer)?;
+            b.settings()?.reset(&tabs, text("space"), text("key"), layer)?;
             b.publish();
             json!({ "ok": true })
         }
@@ -475,11 +520,11 @@ fn answer(broker: &Mutex<Inner>, req: &Value, conn: &UnixStream) -> anyhow::Resu
             let (allow, how) = match text("decision") {
                 "once" => (true, "allowed once"),
                 "always" => {
-                    b.db.save(&ask.app, &ask.provider, &ask.permission, &ask.scope, true)?;
+                    b.db()?.save(&ask.app, &ask.provider, &ask.permission, &ask.scope, true)?;
                     (true, "allowed always")
                 }
                 "deny" => {
-                    b.db.save(&ask.app, &ask.provider, &ask.permission, &ask.scope, false)?;
+                    b.db()?.save(&ask.app, &ask.provider, &ask.permission, &ask.scope, false)?;
                     (false, "denied by the user")
                 }
                 other => anyhow::bail!("unknown decision '{other}'"),
@@ -490,14 +535,14 @@ fn answer(broker: &Mutex<Inner>, req: &Value, conn: &UnixStream) -> anyhow::Resu
         }
         "revoke" => {
             let mut b = broker.lock().unwrap();
-            let n = b.db.revoke(text("app"), text("provider"), text("permission"), req["scope"].as_str())?;
+            let n = b.db()?.revoke(text("app"), text("provider"), text("permission"), req["scope"].as_str())?;
             b.publish();
             json!({ "ok": n > 0 })
         }
         // What is saved, without asking: how a gate learns a subscription lost its grant.
         "decided" => {
             let saved = if confined(text("app")) {
-                broker.lock().unwrap().db.lookup(text("app"), text("provider"), text("permission"), text("scope"))?
+                broker.lock().unwrap().db()?.lookup(text("app"), text("provider"), text("permission"), text("scope"))?
             } else {
                 None
             };
@@ -507,7 +552,7 @@ fn answer(broker: &Mutex<Inner>, req: &Value, conn: &UnixStream) -> anyhow::Resu
         "refused" => {
             let ask: Ask = serde_json::from_value(req.clone())?;
             let mut b = broker.lock().unwrap();
-            b.db.trace(&ask, text("why"));
+            b.trace(&ask, text("why"));
             b.publish();
             json!({ "ok": true })
         }
@@ -546,13 +591,18 @@ pub fn run() -> anyhow::Result<()> {
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         return Ok(());
     }
-    let db = Db::open(&db_path("permissions.db"))?;
-    let settings = Store::open(&db_path("settings.db"))?;
+    let mut inner = Inner::new(state_dir());
+    if let Err(e) = inner.db() {
+        log::error!("{e:#}");
+    }
+    if let Err(e) = inner.settings() {
+        log::error!("{e:#}");
+    }
     let path = socket();
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path).with_context(|| path.display().to_string())?;
     log::info!("broker: listening on {}", path.display());
-    let broker = Arc::new(Mutex::new(Inner { db, settings, catalog: None, pending: Vec::new(), next_id: 0, watchers: Vec::new(), surface_started: None }));
+    let broker = Arc::new(Mutex::new(inner));
     for conn in listener.incoming() {
         let Ok(conn) = conn else { continue };
         let broker = broker.clone();
@@ -562,7 +612,6 @@ pub fn run() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A connection to the broker, starting it if nobody listens.
 /// Its own: holding the stderr of whoever asked would keep their pipe open for as long as it lives.
 fn log_file() -> Stdio {
     let dir = tessela_runtime();
@@ -570,6 +619,13 @@ fn log_file() -> Stdio {
     file.map_or_else(|_| Stdio::null(), Stdio::from)
 }
 
+/// The end of the log, for whoever started a broker that did not stay.
+fn log_tail() -> String {
+    let log = std::fs::read(tessela_runtime().join("broker.log")).unwrap_or_default();
+    String::from_utf8_lossy(&log[log.len().saturating_sub(300)..]).trim().to_string()
+}
+
+/// A connection to the broker, starting it if nobody listens.
 pub fn connect() -> std::io::Result<UnixStream> {
     if let Ok(c) = UnixStream::connect(socket()) {
         return Ok(c);
@@ -582,12 +638,16 @@ pub fn connect() -> std::io::Result<UnixStream> {
         // It outlives whoever asked.
         c.process_group(0);
     }
-    c.spawn()?;
+    let mut started = c.spawn()?;
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         match UnixStream::connect(socket()) {
             Ok(c) => return Ok(c),
             Err(e) if Instant::now() > deadline => return Err(e),
+            // Quietly means that another one holds the lock and is about to listen.
+            Err(_) if matches!(started.try_wait(), Ok(Some(status)) if !status.success()) => {
+                return Err(std::io::Error::other(format!("it did not start: {}", log_tail())));
+            }
             Err(_) => std::thread::sleep(Duration::from_millis(20)),
         }
     }
@@ -601,6 +661,9 @@ fn exchange(mut conn: UnixStream, req: &Value) -> Result<Value, String> {
     writeln!(conn, "{req}").map_err(|e| format!("broker: {e}"))?;
     let mut line = String::new();
     BufReader::new(conn).take(16 << 20).read_line(&mut line).map_err(|e| format!("broker: {e}"))?;
+    if line.is_empty() {
+        return Err("broker: it closed the connection without answering".into());
+    }
     let v: Value = serde_json::from_str(&line).map_err(|e| format!("broker: {e}"))?;
     match v["error"].as_str() {
         Some(e) => Err(e.to_string()),
@@ -624,8 +687,10 @@ pub fn watching(req: Value, on_state: impl FnMut(Value) + Send + 'static) -> std
                 let mut conn = connect()?;
                 writeln!(conn, "{req}")?;
                 for line in BufReader::new(conn).lines() {
-                    if let Ok(state) = serde_json::from_str(&line?) {
-                        on_state(state);
+                    match serde_json::from_str::<Value>(&line?) {
+                        Ok(state) if state["error"].is_string() => log::warn!("broker: {}", state["error"]),
+                        Ok(state) => on_state(state),
+                        Err(_) => {}
                     }
                 }
                 Ok(())
@@ -663,12 +728,19 @@ pub fn grant(provider: &str, permission: &str, scope: &str) -> Result<(), String
 pub fn client(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
     let mut next = |what: &str| args.next().with_context(|| format!("expected {what}"));
     let cmd = next("list, trace, pending, decide or revoke")?;
-    let state = || request(&json!({ "op": "state" })).map_err(anyhow::Error::msg);
+    // A list that is empty only because its database is broken is not an answer.
+    let state = || {
+        let state = request(&json!({ "op": "state" })).map_err(anyhow::Error::msg)?;
+        match state["permissions_error"].as_str() {
+            Some(e) => Err(anyhow::anyhow!("{e}")),
+            None => Ok(state),
+        }
+    };
     let print = |v: &Value| println!("{}", serde_json::to_string_pretty(v).unwrap_or_default());
     match cmd.as_str() {
         "list" => print(&state()?["grants"]),
         "trace" => print(&state()?["trace"]),
-        "pending" => print(&state()?["pending"]),
+        "pending" => print(&request(&json!({ "op": "state" })).map_err(anyhow::Error::msg)?["pending"]),
         "decide" => {
             let id: u64 = next("a request id")?.parse()?;
             let decision = next("once, always or deny")?;
@@ -701,6 +773,9 @@ pub fn settings_client(args: impl Iterator<Item = String>) -> anyhow::Result<()>
     match arg(0)? {
         "list" => {
             let state = request(&json!({ "op": "state" })).map_err(anyhow::Error::msg)?;
+            if let Some(e) = state["settings_error"].as_str() {
+                anyhow::bail!("{e}");
+            }
             println!("{}", serde_json::to_string_pretty(&state["settings"])?);
         }
         "set" => drop(change("settings-set", serde_json::from_str(arg(3)?).context("the value is JSON: true, 3, \"dark\"")?)?),
@@ -718,6 +793,39 @@ mod tests {
         let path = std::env::temp_dir().join(format!("tessela-perm-{}-{:?}.db", std::process::id(), std::thread::current().id()));
         let _ = std::fs::remove_file(&path);
         Db::open(&path).unwrap()
+    }
+
+    fn dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tessela-broker-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_broken_store_costs_only_what_needs_it_and_says_why() {
+        let dir = self::dir("broken-settings");
+        std::fs::write(dir.join("settings.db"), [7u8; 8192]).unwrap();
+        let mut b = Inner::new(dir.clone());
+        b.db().unwrap().save("files", "files", "files.read", "/x", true).unwrap();
+        assert_eq!(b.db().unwrap().lookup("files", "files", "files.read", "/x").unwrap(), Some(true));
+        let state = b.state();
+        assert_eq!(state["grants"].as_array().unwrap().len(), 1);
+        assert!(state["settings_error"].as_str().unwrap().starts_with("settings.db"));
+        assert!(state["permissions_error"].is_null());
+        assert!(b.settings_of("files")["settings_error"].is_string());
+        // Fixed, it works without a new broker.
+        std::fs::remove_file(dir.join("settings.db")).unwrap();
+        assert!(b.state()["settings_error"].is_null());
+
+        let dir = self::dir("broken-permissions");
+        std::fs::write(dir.join("permissions.db"), [7u8; 8192]).unwrap();
+        let mut b = Inner::new(dir);
+        assert!(format!("{:#}", b.db().err().unwrap()).contains("not a database"));
+        let state = b.state();
+        assert!(state["permissions_error"].as_str().unwrap().starts_with("permissions.db"));
+        assert!(state["settings_error"].is_null());
+        assert!(b.settings().is_ok());
     }
 
     #[test]
@@ -861,17 +969,7 @@ mod tests {
 
     #[test]
     fn every_call_on_one_question_leaves_its_own_row_and_its_own_wait() {
-        let store = std::env::temp_dir().join(format!("tessela-perm-settings-{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&store);
-        let mut inner = Inner {
-            db: db(),
-            settings: Store::open(&store).unwrap(),
-            catalog: None,
-            pending: Vec::new(),
-            next_id: 0,
-            watchers: Vec::new(),
-            surface_started: None,
-        };
+        let mut inner = Inner::new(self::dir("every-call"));
         let ask = |method: &str| Ask { app: "files".into(), provider: "files".into(), method: method.into(), permission: "files.read".into(), scope: "/x".into(), ..Default::default() };
         let (first, second) = (bounded(1), bounded(1));
         let waiters = vec![
@@ -881,12 +979,11 @@ mod tests {
         inner.pending.push(Pending { id: 1, ask: ask("list"), waiters });
         assert!(inner.settle(1, true, "allowed once"));
         assert!(first.1.try_recv().unwrap() && second.1.try_recv().unwrap());
-        let t = inner.db.recent(None).unwrap();
+        let t = inner.db().unwrap().recent(None).unwrap();
         assert_eq!(t.len(), 2);
         let row = |m: &str| t.iter().find(|r| r["method"] == m).unwrap();
         assert!(row("list")["waited"].as_i64().unwrap() >= 5000);
         let open = row("open")["waited"].as_i64().unwrap();
         assert!((1000..5000).contains(&open));
-        let _ = std::fs::remove_file(&store);
     }
 }
