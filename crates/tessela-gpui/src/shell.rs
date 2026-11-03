@@ -740,6 +740,9 @@ impl Draw<'_> {
         } else {
             el.flex_row()
         };
+        if p.bool("wrap") {
+            el = el.flex_wrap();
+        }
         if let Some(g) = p.f32("gap") {
             el = el.gap(px(g));
         }

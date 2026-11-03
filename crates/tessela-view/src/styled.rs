@@ -67,6 +67,9 @@ const JUSTIFY: PropType = PropType::Enum(&["start", "center", "end", "between"])
 
 const BOX_PROPS: &[PropSpec] = &[
     opt("direction", PropType::Enum(&["row", "column"])),
+    // Children that do not fit go on to a next line, for a row that has to
+    // work at widths its guest cannot know.
+    opt("wrap", PropType::Bool),
     opt("gap", PropType::Number),
     opt("padding", PropType::Sides),
     opt("align", ALIGN),
@@ -473,7 +476,7 @@ mod tests {
         let v = Vocabulary::default();
         let tree = v
             .parse(json!({"type": "Surface", "anchor": "top", "children": [
-                {"type": "Box", "direction": "column", "gap": 4, "bg": "$surface", "radius": [1, 2, 3, 4],
+                {"type": "Box", "direction": "column", "wrap": true, "gap": 4, "bg": "$surface", "radius": [1, 2, 3, 4],
                  "place": {"top": 2}, "width": "50%", "on_right_click": 3,
                  "drag": ["/tmp/a"], "on_drag_start": 5, "on_drag_end": 6, "children": [
                     {"type": "Label", "text": "hi", "color": "#fff", "weight": "bold"},
