@@ -73,6 +73,8 @@ pub struct Shell {
     pub dev_placement: bool,
     /// "dark" | "light" as the desktop changes it.
     pub scheme: Option<crossbeam_channel::Receiver<String>>,
+    /// Each message brings the app's windows up, with focus.
+    pub raise: Option<crossbeam_channel::Receiver<()>>,
     /// Devtools hooks; see [`Inspector`].
     pub inspector: Option<Inspector>,
 }
@@ -86,6 +88,7 @@ impl Shell {
             images: Arc::new(|_| None),
             dev_placement: false,
             scheme: None,
+            raise: None,
             inspector: None,
         }
     }
@@ -2144,6 +2147,21 @@ struct Windows {
 }
 
 impl Windows {
+    /// Brings up what a `Window` opened. A hidden one comes up when it opens;
+    /// the shell's own surfaces have no place in that stack and stay put, and
+    /// an app with nothing else is left where it is.
+    fn raise(&self, cx: &mut AsyncApp) {
+        let native = || self.open.values().filter(|(p, _)| p.native.is_some());
+        if native().next().is_none() {
+            return;
+        }
+        log::info!("shell: raised");
+        cx.update(|cx| cx.activate(true));
+        for (_, handle) in native() {
+            let _ = handle.update(cx, |_, window, _| window.activate_window());
+        }
+    }
+
     fn sync(&mut self, model: &Entity<Model>, cx: &mut AsyncApp) {
         let (wanted, names) = model.read_with(cx, |m, _| {
             (
@@ -2297,6 +2315,17 @@ impl Renderer for Shell {
         }
         let mut rx: Option<UnboundedReceiver<Frame>> = Some(rx);
         let mut scheme_rx = Some(scheme_rx);
+        let (raise_tx, raise_rx) = unbounded::<()>();
+        if let Some(raise) = self.raise {
+            std::thread::spawn(move || {
+                while raise.recv().is_ok() {
+                    if raise_tx.unbounded_send(()).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        let mut raise_rx = Some(raise_rx);
         let Shell {
             app_id,
             font,
@@ -2335,11 +2364,19 @@ impl Renderer for Shell {
                 });
                 let mut frames = rx.take().expect("one run");
                 let m = model.clone();
-                let mut windows = Windows {
+                let windows = Rc::new(RefCell::new(Windows {
                     open: HashMap::new(),
                     titles: HashMap::new(),
                     app_id: app_id.clone(),
-                };
+                }));
+                let mut raises = raise_rx.take().expect("one run");
+                let open = windows.clone();
+                cx.spawn(async move |cx| {
+                    while raises.next().await.is_some() {
+                        open.borrow().raise(cx);
+                    }
+                })
+                .detach();
                 cx.spawn(async move |cx| {
                     while let Some(first) = frames.next().await {
                         let mut batch = vec![first];
@@ -2356,7 +2393,7 @@ impl Renderer for Shell {
                             });
                             cx.notify();
                         });
-                        windows.sync(&m, cx);
+                        windows.borrow_mut().sync(&m, cx);
                     }
                 })
                 .detach();

@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use crossbeam_channel::{Receiver, Sender, bounded};
 use serde_json::{Value, json};
 use tessela::core::{FN, FnId, Inbound, Lang, Module, ModuleCx, Sink};
 
@@ -68,6 +69,7 @@ pub struct Intents {
     awaited: Mutex<Option<String>>,
     registered: Condvar,
     next_key: AtomicU64,
+    raise: (Sender<()>, Receiver<()>),
 }
 
 impl Intents {
@@ -79,7 +81,15 @@ impl Intents {
             awaited: Mutex::new(awaited),
             registered: Condvar::new(),
             next_key: AtomicU64::new(1),
+            // One is enough however many arrive, and it waits for nobody.
+            raise: bounded(1),
         })
+    }
+
+    /// A message for each intent delivered: whoever asked wants to see the app.
+    /// The GPUI shell raises its windows; a renderer without any never reads it.
+    pub fn raises(&self) -> Receiver<()> {
+        self.raise.1.clone()
     }
 
     fn deliver(&self, name: &str, params: Value) -> Result<(), String> {
@@ -98,6 +108,7 @@ impl Intents {
                 if awaited.as_deref() == Some(name) {
                     *awaited = None;
                 }
+                let _ = self.raise.0.try_send(());
                 return Ok(());
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -239,5 +250,33 @@ impl Module for Intents {
 
     fn release(&self, key: u64) {
         self.handlers.lock().unwrap().retain(|_, h| h.key != key);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_delivered_intent_raises_and_a_refused_one_does_not() {
+        let dir = std::env::temp_dir().join(format!("tessela-raise-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("tessela.toml"),
+            "name = \"a\"\n[surfaces]\n[[intents]]\nname = \"go\"\ntitle = \"Go\"\nparams = { to = \"string\" }\n",
+        )
+        .unwrap();
+        let intents = Intents::new(Project::load(&dir).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+        intents.handlers.lock().unwrap().insert("go".into(), Handler { key: 1, sink: Sink::none(), f: 1 });
+        let raises = intents.raises();
+        assert!(intents.deliver("other", json!({})).is_err());
+        assert!(intents.deliver("go", json!({ "to": 1 })).is_err());
+        assert!(raises.try_recv().is_err());
+        // Nobody reading: delivering never waits, and one message is left.
+        intents.deliver("go", json!({ "to": "x" })).unwrap();
+        intents.deliver("go", json!({ "to": "y" })).unwrap();
+        assert!(raises.try_recv().is_ok());
+        assert!(raises.try_recv().is_err());
     }
 }

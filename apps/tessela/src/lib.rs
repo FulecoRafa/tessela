@@ -260,6 +260,7 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
     let mut manifest = Project::load(&args.project)?;
     manifest.name = project.name.clone();
     let offers = intents::Intents::new(manifest, args.for_intent.clone());
+    let raises = offers.raises();
     if args.widget.is_none() {
         offers.serve(runtime.join("intents.sock"))?;
     }
@@ -306,7 +307,7 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
         }
         app.run(r)
     } else {
-        run_gpui(app, &project, &desktop, args.dev, devtools)
+        run_gpui(app, &project, &desktop, args.dev, devtools, raises)
     };
     plugins.stop();
     result
@@ -319,6 +320,7 @@ fn run_gpui(
     desktop: &Arc<Desktop>,
     dev: bool,
     devtools: Option<Arc<Devtools>>,
+    raises: crossbeam_channel::Receiver<()>,
 ) -> anyhow::Result<()> {
     use tessela::gpui::{Shell, Theme};
     let images = Arc::new(desktop.images(Some(project.root.clone())));
@@ -332,6 +334,7 @@ fn run_gpui(
     shell.dev_placement = dev;
     follow_scheme_setting(desktop.context.clone());
     shell.scheme = Some(desktop.context.color_scheme());
+    shell.raise = Some(raises);
     shell.inspector = devtools.map(|d| tessela::gpui::Inspector(d));
     app.run(shell)
 }
@@ -355,6 +358,7 @@ fn run_gpui(
     _: &Arc<Desktop>,
     _: bool,
     _: Option<Arc<Devtools>>,
+    _: crossbeam_channel::Receiver<()>,
 ) -> anyhow::Result<()> {
     anyhow::bail!("built without the `gpui` feature; use --headless")
 }

@@ -128,7 +128,8 @@ Permissões saíram da fase 4 e vieram com os providers, como a ADR 0024 pede. A
 
 - **Intents.** `[[intents]]` no manifesto, com parâmetros validados pelo esquema,
   `onIntent` e `intent()` no guest, e o provider `registry` para descobrir e
-  executar. O intent roda no app que o oferece, iniciado se não estiver rodando.
+  executar. O intent roda no app que o oferece, iniciado se não estiver rodando, e
+  as janelas dele sobem com foco.
   O launcher do farol (branch `shared-runner`) os encontra e executa.
 - **Widgets.** `[[widgets]]` e `<Widget app name />`. O código roda em
   `tessela run <app> --widget <nome>`, e quem desenha valida a árvore de novo,
