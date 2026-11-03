@@ -142,11 +142,16 @@ fn open(path: &Path) -> std::io::Result<()> {
         return Err(std::io::Error::other("not an absolute path"));
     }
     let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-    std::process::Command::new(opener)
-        .arg(path)
-        .stdin(std::process::Stdio::null())
-        .spawn()
-        .map(drop)
+    let mut c = std::process::Command::new(opener);
+    c.arg(path).env_remove("TESSELA_APP").stdin(std::process::Stdio::null());
+    {
+        use std::os::unix::process::CommandExt;
+        // What opens is the user's: stopping this provider signals its whole
+        // process group, and on Linux the handler stays in the opener's.
+        c.process_group(0);
+    }
+    broker::reap(c.spawn()?, opener);
+    Ok(())
 }
 
 /// What a permission is asked about, and then what is acted on: where the path
