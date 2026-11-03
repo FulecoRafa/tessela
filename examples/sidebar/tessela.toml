@@ -1,0 +1,10 @@
+# sidebar: a bar that shows what other apps offer. It knows no app by name:
+# the widgets come from the registry, and each runs in its own app's process.
+
+name = "sidebar"
+id = "io.github.fuleco.Sidebar"
+trust = "trusted"
+
+[surfaces.bar]
+entry = "src/bar.tsx"
+capabilities = ["provider:registry"]

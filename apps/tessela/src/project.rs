@@ -75,6 +75,10 @@ pub struct Project {
     pub theme: ThemeConfig,
     #[serde(skip)]
     pub root: PathBuf,
+    /// Set while running one widget (`--widget`): sockets and state of its
+    /// own, beside those of the running app.
+    #[serde(skip)]
+    pub instance: Option<String>,
 }
 
 /// How much the system trusts a project (docs/adr/0024). The runner only
@@ -125,7 +129,6 @@ impl IntentConfig {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WidgetConfig {
@@ -339,13 +342,62 @@ impl Project {
                 format!("provider-{name}"),
                 PluginConfig {
                     command: vec![exe.clone(), "provider".into(), name.into()],
-                    env: HashMap::new(),
+                    env: HashMap::from([("TESSELA_APP".to_string(), self.name.clone())]),
                     services: vec![name.into()],
                 },
             ));
         }
         self.plugins.extend(added);
         Ok(())
+    }
+
+    /// Replaces the surfaces with this one widget, for `--widget`.
+    pub fn only_widget(&mut self, name: &str) -> anyhow::Result<()> {
+        let at = self.widgets.iter().position(|w| w.name == name);
+        let w = at.map(|i| self.widgets.remove(i)).with_context(|| format!("{} offers no widget '{name}'", self.name))?;
+        self.surfaces = BTreeMap::from([(
+            w.name.clone(),
+            SurfaceConfig {
+                entry: w.entry,
+                capabilities: w.capabilities,
+                memory_mb: None,
+                budget_ms: None,
+                calls_per_sec: None,
+                max_resources: None,
+            },
+        )]);
+        self.instance = Some(format!("widget-{name}"));
+        Ok(())
+    }
+
+    /// The projects installed on this system (docs/adr/0024): under
+    /// `$TESSELA_APPS` (a list, like `PATH`), `$XDG_DATA_HOME/tessela/apps` or
+    /// `share/tessela/apps` next to the binary. The first with a name wins, and
+    /// a broken manifest is one app missing, not an error.
+    pub fn installed() -> Vec<Project> {
+        let listed = std::env::var_os("TESSELA_APPS");
+        let data = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/share")));
+        let bundled = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.parent()?.join("share")));
+        let dirs = listed
+            .iter()
+            .flat_map(std::env::split_paths)
+            .chain([data, bundled].into_iter().flatten().map(|d| d.join("tessela/apps")));
+        let mut apps: BTreeMap<String, Project> = BTreeMap::new();
+        let entries = dirs
+            .filter_map(|d| std::fs::read_dir(d).ok())
+            .flat_map(|d| d.flatten())
+            .filter(|e| e.path().join("tessela.toml").is_file());
+        for entry in entries {
+            match Project::load(&entry.path()) {
+                Ok(p) => {
+                    apps.entry(p.name.clone()).or_insert(p);
+                }
+                Err(e) => log::warn!("{}: {e:#}", entry.path().display()),
+            }
+        }
+        apps.into_values().collect()
     }
 
     pub fn entries(&self) -> Vec<Entry> {
@@ -379,7 +431,20 @@ impl Project {
     /// macOS): sockets of this project's services.
     pub fn runtime_dir(&self) -> PathBuf {
         let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        PathBuf::from(runtime).join("tessela").join(&self.name)
+        PathBuf::from(runtime).join("tessela").join(self.instance_name())
+    }
+
+    fn instance_name(&self) -> String {
+        match &self.instance {
+            Some(i) => format!("{}-{i}", self.name),
+            None => self.name.clone(),
+        }
+    }
+
+    /// Where the running app (not this instance) receives intents.
+    pub fn intents_socket(&self) -> PathBuf {
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        runtime.join("tessela").join(&self.name).join("intents.sock")
     }
 
     /// `~/.local/state/tessela/<name>/state.json`: values saved with `shared(..., { store: true })`.
@@ -389,7 +454,7 @@ impl Project {
             .unwrap_or_else(|_| {
                 PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/state")
             });
-        base.join("tessela").join(&self.name).join("state.json")
+        base.join("tessela").join(self.instance_name()).join("state.json")
     }
 }
 

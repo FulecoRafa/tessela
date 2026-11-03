@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -25,16 +26,18 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tessela::core::{FN, FnId, Inbound, Lang, Module, ModuleCx, Sink};
 
-use crate::project::IntentConfig;
+use crate::project::{IntentConfig, Project};
 
 /// How long a delivery waits for the surface to register, which it does on
 /// its first evaluation when the app has just been started for this intent.
 const REGISTERS_WITHIN: Duration = Duration::from_secs(5);
 const MAX_REQUEST: u64 = 64 << 10;
+const STARTS_WITHIN: Duration = Duration::from_secs(10);
 
 const LUAU: &str = r#"
 local rt = __rt
 function on_intent(name, fn) rt.invoke("intents", "on", { name = name, cb = fn }) end
+function intent(name, params) return rt.action("intents", "run", { name = name, params = params or {} }) end
 "#;
 
 const JS: &str = r#"
@@ -42,6 +45,8 @@ const JS: &str = r#"
 (() => {
   const rt = globalThis.__rt;
   rt.define("onIntent", (name, fn) => { rt.invoke("intents", "on", { name, cb: fn }); });
+  // For event props, in a widget: runs in the app, which starts if it must.
+  rt.define("intent", (name, params) => rt.action("intents", "run", { name, params: params ?? {} }));
 })();
 "#;
 
@@ -52,6 +57,7 @@ struct Handler {
 }
 
 pub struct Intents {
+    app: Arc<Project>,
     declared: Vec<IntentConfig>,
     handlers: Mutex<HashMap<String, Handler>>,
     registered: Condvar,
@@ -59,9 +65,10 @@ pub struct Intents {
 }
 
 impl Intents {
-    pub fn new(declared: Vec<IntentConfig>) -> Arc<Self> {
+    pub fn new(app: Project) -> Arc<Self> {
         Arc::new(Self {
-            declared,
+            declared: app.intents.clone(),
+            app: Arc::new(app),
             handlers: Mutex::default(),
             registered: Condvar::new(),
             next_key: AtomicU64::new(1),
@@ -126,8 +133,33 @@ impl Intents {
     }
 }
 
+/// Delivers to the running app, or starts it and delivers once it listens.
+pub fn deliver_or_start(app: &Project, name: &str, params: &Value) -> Result<(), String> {
+    let socket = app.intents_socket();
+    if let Some(done) = send(&socket, name, params) {
+        return done;
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut command = Command::new(exe);
+    command.arg("run").arg(&app.root).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    {
+        use std::os::unix::process::CommandExt;
+        // It outlives whoever asked.
+        command.process_group(0);
+    }
+    command.spawn().map_err(|e| format!("cannot start {}: {e}", app.name))?;
+    let deadline = Instant::now() + STARTS_WITHIN;
+    while Instant::now() < deadline {
+        if let Some(done) = send(&socket, name, params) {
+            return done;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Err(format!("{} did not start", app.name))
+}
+
 /// Connects to a running app and delivers; `None` when nothing listens.
-pub fn send(socket: &Path, name: &str, params: &Value) -> Option<Result<(), String>> {
+fn send(socket: &Path, name: &str, params: &Value) -> Option<Result<(), String>> {
     let conn = UnixStream::connect(socket).ok()?;
     conn.set_read_timeout(Some(REGISTERS_WITHIN * 2)).ok()?;
     writeln!(&conn, "{}", json!({ "name": name, "params": params })).ok()?;
@@ -166,6 +198,26 @@ impl Module for Intents {
                 let handler = Handler { key, sink: cx.sink(), f };
                 self.handlers.lock().unwrap().insert(name.to_string(), handler);
                 self.registered.notify_all();
+                Ok(Value::Null)
+            }
+            "run" => {
+                let name = args["name"].as_str().ok_or("expected an intent name")?;
+                let intent = self
+                    .declared
+                    .iter()
+                    .find(|i| i.name == name)
+                    .ok_or_else(|| format!("intent '{name}' is not declared in tessela.toml"))?;
+                intent.check(&args["params"])?;
+                // The app may have to start: not on the guest's thread.
+                let (app, name, params) = (self.app.clone(), name.to_string(), args["params"].clone());
+                std::thread::Builder::new()
+                    .name("intent".into())
+                    .spawn(move || {
+                        if let Err(e) = deliver_or_start(&app, &name, &params) {
+                            log::warn!("intent {name}: {e}");
+                        }
+                    })
+                    .map_err(|e| e.to_string())?;
                 Ok(Value::Null)
             }
             other => Err(format!("intents: unknown function '{other}'")),

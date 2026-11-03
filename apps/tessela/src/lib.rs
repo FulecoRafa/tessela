@@ -24,6 +24,7 @@ mod nested;
 mod plugins;
 mod project;
 mod providers;
+mod widgets;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -102,6 +103,8 @@ struct RunArgs {
     /// Run under another name (its own sockets and state): a development
     /// copy beside the installed one.
     name: Option<String>,
+    /// Run one of the project's widgets for whoever started this (widgets.rs).
+    widget: Option<String>,
 }
 
 fn run_args(mut it: impl Iterator<Item = String>) -> anyhow::Result<RunArgs> {
@@ -113,6 +116,7 @@ fn run_args(mut it: impl Iterator<Item = String>) -> anyhow::Result<RunArgs> {
         headless: false,
         seconds: None,
         name: None,
+        widget: None,
     };
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -121,6 +125,7 @@ fn run_args(mut it: impl Iterator<Item = String>) -> anyhow::Result<RunArgs> {
             "--nested" => a.nested = Some("1920x1080@1.25".into()),
             s if s.starts_with("--nested=") => a.nested = Some(s["--nested=".len()..].to_string()),
             "--headless" => a.headless = true,
+            "--widget" => a.widget = Some(it.next().context("--widget needs a name")?),
             "--name" => a.name = Some(it.next().context("--name needs a name")?),
             "--seconds" => {
                 a.seconds = Some(it.next().context("--seconds needs a number")?.parse()?)
@@ -151,6 +156,9 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
             "--name must be [a-zA-Z0-9_-]"
         );
         project.name = name.clone();
+    }
+    if let Some(widget) = &args.widget {
+        project.only_widget(widget)?;
     }
     project.add_providers()?;
     if project.trust == project::Trust::Confined {
@@ -213,8 +221,10 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
         }
     }
 
-    let offers = intents::Intents::new(project.intents.clone());
-    offers.serve(runtime.join("intents.sock"))?;
+    let offers = intents::Intents::new(Project::load(&args.project)?);
+    if args.widget.is_none() {
+        offers.serve(runtime.join("intents.sock"))?;
+    }
 
     let desktop = Arc::new(Desktop::new());
     let state = Arc::new(SharedState::with_store(project.state_file()));
@@ -223,7 +233,8 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
         .module(UnixServices::new([services.clone()]))
         .module(Timers::new())
         .shared_module(state.clone())
-        .shared_module(offers);
+        .shared_module(offers)
+        .module(widgets::Widgets::default());
     let devtools = args.devtools.then(|| {
         let d = Devtools::new();
         d.attach(devtools::Sources {
@@ -248,7 +259,9 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
     }
     let app = builder.build()?;
 
-    let result = if args.headless {
+    let result = if args.widget.is_some() {
+        app.run(widgets::Remote)
+    } else if args.headless {
         let mut r = Headless::new();
         if let Some(s) = args.seconds {
             r = r.for_duration(Duration::from_secs_f64(s));
