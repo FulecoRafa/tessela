@@ -265,6 +265,8 @@ impl Devtools {
                 r.args.get("args").cloned().unwrap_or(Value::Null),
                 r.args["cb"].get(FN).and_then(Value::as_u64),
             ),
+            // The gate decides on a subscription by its path, and it stays open.
+            ("service", "subscribe") => (r.args["service"].as_str().unwrap_or("?"), r.args["path"].as_str().unwrap_or("?"), json!("subscribe"), None),
             ("intents", "run") => ("intents", "run", json!({ "name": r.args["name"], "params": r.args["params"] }), None),
             ("intents", "on") => {
                 if let (Some(name), Some(f)) = (r.args["name"].as_str(), r.args["cb"].get(FN).and_then(Value::as_u64)) {
@@ -278,7 +280,7 @@ impl Devtools {
         let mut rec = json!({
             "slot": slot, "surface": Self::name(st, slot), "provider": provider, "method": method,
             "args": short(&args, 80), "fn": cb, "at": crate::broker::now() - took,
-            "t": self.t() - r.took.as_secs_f64(),
+            "t": self.t() - r.took.as_secs_f64(), "subscription": r.func == "subscribe",
         });
         // Refused here (a capability, a bad argument): it never left.
         if let Err(e) = &r.result {
@@ -1032,6 +1034,10 @@ fn chain_line(c: &Value, now: i64) -> String {
             if what.is_empty() { format!("{d}{waited}") } else { format!("{what}: {d}{waited}") }
         }
     };
+    // Open for as long as the surface is: no answer is coming, and none is missing.
+    if c["done"].is_null() && c["subscription"] == true {
+        return format!("{head} → {}.{}({}) → {decision}", text("provider"), text("method"), text("args"));
+    }
     let result = match (c["done"].is_null(), c["ok"] == true) {
         (true, _) => format!("no answer yet · {} so far", duration((now - c["at"].as_i64().unwrap_or(now)).max(0))),
         (false, ok) => {
@@ -1762,6 +1768,29 @@ mod tests {
         d.delivered(0, &Inbound::Callback { f: 4, value: json!({ "path": "~" }) }, Duration::ZERO, None);
         let line = chain_line(&chain(&d)[0], 0);
         assert!(line.contains("← intent open-folder({\"path\":\"~\"})"), "{line}");
+    }
+
+    #[test]
+    fn a_subscription_is_in_the_chain_with_its_decision() {
+        let d = devtools();
+        let subscribe = InvokeRecord {
+            module: "service".into(),
+            func: "subscribe".into(),
+            args: json!({ "service": "notes", "path": "notebooks" }),
+            ..call("x", "y", None)
+        };
+        d.invoke(0, subscribe);
+        let mut calls = chain(&d);
+        let at = calls[0]["at"].as_i64().unwrap();
+        let line = chain_line(&calls[0], at + 60_000);
+        assert!(line.contains("notes.notebooks(\"subscribe\") → no broker decision"), "{line}");
+        assert!(!line.contains("no answer yet"), "none is coming: {line}");
+
+        let row = json!({ "provider": "notes", "method": "notebooks", "at": at + 4000, "waited": 3900,
+                          "decision": "denied by the person", "permission": "notes.index", "scope": "" });
+        chain_join(&mut calls, &[row], &[], at + 60_000);
+        let line = chain_line(&calls[0], at + 60_000);
+        assert!(line.contains("→ notes.index: denied by the person, waited 3.9s"), "{line}");
     }
 
     #[test]
