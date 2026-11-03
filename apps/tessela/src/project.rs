@@ -1,4 +1,4 @@
-//! `tessela.toml`: a project's surfaces, plugins and theme.
+//! `tessela.toml`: a project's surfaces, plugins, provider and theme.
 //!
 //! ```toml
 //! name = "my-shell"
@@ -18,6 +18,17 @@
 //! [plugins.services]                   # one process serving several sockets
 //! command = ["services/target/release/my-services"]   # relative paths: inside the project
 //! services = ["network", "power"]     # waited for before the first render
+//!
+//! [provider]                           # a plugin that does not decide for itself:
+//! name = "notes"                       # the guest reaches it through a gate (gate.rs)
+//! [provider.permissions."notes.write"]
+//! title = "Escrever nas suas notas"    # what the user reads when asked
+//! scoped = true                        # asked per value of a call's argument...
+//! scope_arg = "notebook"               # ...this one ("path" if not said)
+//! [provider.methods]                   # what is not here is denied
+//! add = "notes.write"
+//! [provider.topics]                    # likewise, for what can be subscribed to
+//! notebooks = "notes.index"            # never scoped: a topic has no arguments
 //!
 //! [imports]                            # packages: import { Icon } from "@kit/Icon"
 //! kit = "../my-kit"                     # a directory, relative to the project
@@ -70,6 +81,8 @@ pub struct Project {
     #[serde(default)]
     pub plugins: BTreeMap<String, PluginConfig>,
     #[serde(default)]
+    pub provider: Option<ProviderConfig>,
+    #[serde(default)]
     pub imports: BTreeMap<String, PathBuf>,
     #[serde(default)]
     pub themes: Vec<PathBuf>,
@@ -84,8 +97,8 @@ pub struct Project {
 }
 
 /// How much the system trusts a project (docs/adr/0024). The runner only
-/// refuses what `Confined` may not declare; the OS confinement itself and the
-/// broker's permissions do not exist yet.
+/// refuses what `Confined` may not declare; the OS confinement itself does
+/// not exist yet.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Trust {
@@ -177,6 +190,101 @@ pub struct PluginConfig {
     /// and devtools shows which are up.
     #[serde(default)]
     pub services: Vec<String>,
+    /// Where its sockets go, when not with the project's other services.
+    #[serde(skip)]
+    pub services_dir: Option<PathBuf>,
+}
+
+/// What a plugin's guest may ask of it, and which permission each thing needs
+/// (docs/adr/0024). Whatever is not listed never reaches the plugin.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderConfig {
+    pub name: String,
+    #[serde(default)]
+    pub permissions: BTreeMap<String, PermissionConfig>,
+    #[serde(default)]
+    pub methods: BTreeMap<String, String>,
+    #[serde(default)]
+    pub topics: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PermissionConfig {
+    pub title: String,
+    #[serde(default)]
+    pub scoped: bool,
+    #[serde(default)]
+    pub scope_arg: Option<String>,
+}
+
+impl PermissionConfig {
+    pub fn scope_arg(&self) -> &str {
+        self.scope_arg.as_deref().unwrap_or("path")
+    }
+}
+
+const MAX_PERMISSIONS: usize = 64;
+const MAX_ENTRIES: usize = 256;
+const MAX_TITLE_CHARS: usize = 120;
+
+fn valid_permission(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// Invisible or reordering characters would show the user something other
+/// than what the manifest says.
+fn valid_title(s: &str) -> bool {
+    let hidden = |c: char| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}');
+    !s.trim().is_empty() && s.chars().count() <= MAX_TITLE_CHARS && !s.chars().any(hidden)
+}
+
+impl ProviderConfig {
+    fn check(&self, plugins: &BTreeMap<String, PluginConfig>) -> anyhow::Result<()> {
+        let name = &self.name;
+        anyhow::ensure!(tessela::unix::valid_service_name(name), "provider '{name}': a name is [a-z0-9_-]");
+        // Grants go by the provider's name: one of ours must stay ours.
+        anyhow::ensure!(!crate::providers::official(name), "provider '{name}': the name of an official provider");
+        let serving: Vec<_> = plugins
+            .iter()
+            .filter(|(n, c)| c.services.contains(name) || (c.services.is_empty() && *n == name))
+            .collect();
+        let [(plugin, config)] = serving[..] else {
+            anyhow::bail!("provider '{name}': exactly one plugin must serve it");
+        };
+        anyhow::ensure!(
+            config.services.len() <= 1,
+            "provider '{name}': plugin {plugin} serves other sockets too, which nothing would guard"
+        );
+        anyhow::ensure!(self.permissions.len() <= MAX_PERMISSIONS, "provider '{name}': too many permissions");
+        anyhow::ensure!(self.methods.len() + self.topics.len() <= MAX_ENTRIES, "provider '{name}': too many methods and topics");
+        for (permission, p) in &self.permissions {
+            anyhow::ensure!(valid_permission(permission), "provider '{name}': permission name '{permission}' must be [a-zA-Z0-9_.-]");
+            anyhow::ensure!(
+                valid_title(&p.title),
+                "provider '{name}': the title of {permission} must be 1 to {MAX_TITLE_CHARS} visible characters"
+            );
+            if let Some(arg) = &p.scope_arg {
+                anyhow::ensure!(p.scoped, "provider '{name}': {permission} is not scoped, yet has a scope_arg");
+                anyhow::ensure!(valid_name(arg), "provider '{name}': scope_arg '{arg}' must be [a-zA-Z0-9_-]");
+            }
+        }
+        for (method, permission) in &self.methods {
+            anyhow::ensure!(valid_permission(method), "provider '{name}': method name '{method}' must be [a-zA-Z0-9_.-]");
+            anyhow::ensure!(
+                self.permissions.contains_key(permission),
+                "provider '{name}': method {method} needs {permission}, which is not declared"
+            );
+        }
+        for (topic, permission) in &self.topics {
+            anyhow::ensure!(valid_permission(topic), "provider '{name}': topic name '{topic}' must be [a-zA-Z0-9_.-]");
+            let p = self.permissions.get(permission);
+            let p = p.with_context(|| format!("provider '{name}': topic {topic} needs {permission}, which is not declared"))?;
+            anyhow::ensure!(!p.scoped, "provider '{name}': topic {topic} has no arguments to scope {permission} by");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -310,10 +418,17 @@ impl Project {
                 "trust = \"system\" is for what comes with tessela (share/tessela/apps or $TESSELA_SYSTEM_APPS)"
             );
         }
+        if let Some(provider) = &p.provider {
+            provider.check(&p.plugins)?;
+        }
         if p.trust == Trust::Confined {
+            // Only one that answers to the broker: the others have no gate.
+            let gated = |(name, c): (&String, &PluginConfig)| {
+                p.provider.as_ref().is_some_and(|d| c.services.contains(&d.name) || (c.services.is_empty() && *name == d.name))
+            };
             anyhow::ensure!(
-                p.plugins.is_empty(),
-                "a confined project cannot declare plugins: they run unsandboxed"
+                p.plugins.iter().all(gated),
+                "a confined project cannot declare plugins other than its [provider]: they run unsandboxed"
             );
         }
         for (name, dir) in p.imports.iter_mut() {
@@ -406,9 +521,11 @@ impl Project {
                 !reaches(c, "permissions") || self.trust == Trust::System,
                 "only a system app can use {c}: it reaches the permissions provider, which is how decisions get made"
             );
+            // Its own [provider] comes through the gate, by name: never a wildcard.
+            let own = self.provider.as_ref().is_some_and(|d| c.split_once(':').is_some_and(|(_, s)| s == d.name) && reaches(c, &d.name));
             anyhow::ensure!(
-                self.trust != Trust::Confined || CONFINED_MAY_ASK.contains(&c.as_str()),
-                "a confined project cannot use {c}: it may ask for {}",
+                self.trust != Trust::Confined || own || CONFINED_MAY_ASK.contains(&c.as_str()),
+                "a confined project cannot use {c}: it may ask for {}, and its own [provider]",
                 CONFINED_MAY_ASK.join(", ")
             );
         }
@@ -444,6 +561,30 @@ impl Project {
                     command: vec![exe.clone(), "provider".into(), name.into()],
                     env: HashMap::from([("TESSELA_APP".to_string(), self.name.clone())]),
                     services: vec![name.into()],
+                    services_dir: None,
+                },
+            ));
+        }
+        if let Some(name) = self.provider.as_ref().map(|d| d.name.clone()) {
+            let gated = self.runtime_dir().join("gated");
+            let data = self.data_dir();
+            std::fs::create_dir_all(&data)?;
+            let plugin = self.plugins.iter_mut().find(|(n, c)| c.services.contains(&name) || (c.services.is_empty() && **n == name));
+            let (_, plugin) = plugin.context("a declared provider has its plugin")?;
+            plugin.services = vec![name.clone()];
+            plugin.services_dir = Some(gated.clone());
+            plugin.env.insert("TESSELA_APP".into(), self.name.clone());
+            plugin.env.insert("TESSELA_DATA_DIR".into(), data.to_string_lossy().into_owned());
+            added.push((
+                format!("gate-{name}"),
+                PluginConfig {
+                    command: vec![exe.clone(), "gate".into(), self.root.to_string_lossy().into_owned()],
+                    env: HashMap::from([
+                        ("TESSELA_APP".to_string(), self.name.clone()),
+                        ("TESSELA_GATE_UPSTREAM".to_string(), gated.to_string_lossy().into_owned()),
+                    ]),
+                    services: vec![name],
+                    services_dir: None,
                 },
             ));
         }
@@ -568,14 +709,24 @@ impl Project {
         runtime.join("tessela").join(&self.name).join("intents.sock")
     }
 
-    /// `~/.local/state/tessela/<name>/state.json`: values saved with `shared(..., { store: true })`.
-    pub fn state_file(&self) -> PathBuf {
+    fn state_base() -> PathBuf {
         let base = std::env::var("XDG_STATE_HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|_| {
                 PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/state")
             });
-        base.join("tessela").join(self.instance_name()).join("state.json")
+        base.join("tessela")
+    }
+
+    /// `~/.local/state/tessela/<name>/state.json`: values saved with `shared(..., { store: true })`.
+    pub fn state_file(&self) -> PathBuf {
+        Self::state_base().join(self.instance_name()).join("state.json")
+    }
+
+    /// `~/.local/state/tessela/<name>/data`: all a provider is meant to keep
+    /// (docs/adr/0024). One per app, whichever instance runs it.
+    pub fn data_dir(&self) -> PathBuf {
+        Self::state_base().join(&self.name).join("data")
     }
 }
 
@@ -636,6 +787,59 @@ mod tests {
         };
         assert!(widget("trusted", "provider:permissions").unwrap_err().to_string().contains("system"));
         assert!(widget("confined", "provider:registry").unwrap_err().to_string().contains("registry"));
+    }
+
+    fn with_provider(provider: &str) -> anyhow::Result<Project> {
+        project(&format!(
+            "name = \"p\"\ntrust = \"confined\"\n[surfaces]\n[plugins.notes]\ncommand = [\"node\"]\n{provider}"
+        ))
+    }
+
+    const NOTES: &str = "[provider]\nname = \"notes\"\n[provider.permissions.\"notes.read\"]\ntitle = \"Ler\"\n[provider.methods]\nlist = \"notes.read\"\n";
+
+    #[test]
+    fn a_confined_project_may_bring_its_provider_and_nothing_else() {
+        let p = with_provider(NOTES).unwrap();
+        assert_eq!(p.provider.unwrap().methods["list"], "notes.read");
+        let other = with_provider(&format!("{NOTES}[plugins.more]\ncommand = [\"x\"]\n"));
+        assert!(other.unwrap_err().to_string().contains("other than its [provider]"));
+    }
+
+    #[test]
+    fn a_provider_declaration_is_checked() {
+        let bad = |extra: &str, says: &str| {
+            let e = with_provider(extra).unwrap_err();
+            assert!(format!("{e:#}").contains(says), "{e:#} should say {says}");
+        };
+        bad("[provider]\nname = \"notes\"\nfoo = 1\n", "unknown field");
+        bad("[provider]\nname = \"notes\"\n[provider.permissions.a]\ntitle = \"A\"\nwhat = 1\n", "unknown field");
+        bad("[provider]\nname = \"Notes\"\n", "[a-z0-9_-]");
+        bad("[provider]\nname = \"elsewhere\"\n", "exactly one plugin");
+        bad("[provider]\nname = \"notes\"\n[provider.methods]\nlist = \"nope\"\n", "not declared");
+        bad("[provider]\nname = \"notes\"\n[provider.topics]\nall = \"nope\"\n", "not declared");
+        bad("[provider]\nname = \"notes\"\n[provider.permissions.\"a b\"]\ntitle = \"A\"\n", "permission name");
+        bad("[provider]\nname = \"notes\"\n[provider.permissions.a]\ntitle = \"\"\n", "title");
+        bad("[provider]\nname = \"notes\"\n[provider.permissions.a]\ntitle = \"Ler\\u202Earquivos\"\n", "title");
+        bad(&format!("[provider]\nname = \"notes\"\n[provider.permissions.a]\ntitle = \"{}\"\n", "x".repeat(121)), "title");
+        bad("[provider]\nname = \"notes\"\n[provider.permissions.a]\ntitle = \"A\"\nscope_arg = \"x\"\n", "not scoped");
+        bad("[provider]\nname = \"notes\"\n[provider.permissions.a]\ntitle = \"A\"\nscoped = true\nscope_arg = \"a/b\"\n", "scope_arg");
+        bad("[provider]\nname = \"notes\"\n[provider.permissions.a]\ntitle = \"A\"\nscoped = true\n[provider.topics]\nall = \"a\"\n", "no arguments");
+    }
+
+    #[test]
+    fn a_provider_cannot_take_an_official_name() {
+        let p = project(
+            "name = \"p\"\n[surfaces]\n[plugins.files]\ncommand = [\"x\"]\n[provider]\nname = \"files\"\n",
+        );
+        assert!(p.unwrap_err().to_string().contains("official"));
+    }
+
+    #[test]
+    fn a_provider_guards_the_only_socket_of_its_plugin() {
+        let p = project(
+            "name = \"p\"\n[surfaces]\n[plugins.all]\ncommand = [\"x\"]\nservices = [\"notes\", \"other\"]\n[provider]\nname = \"notes\"\n",
+        );
+        assert!(p.unwrap_err().to_string().contains("other sockets"));
     }
 
     #[test]

@@ -7,8 +7,8 @@
 //!                                     permissions.db                  surface)
 //! ```
 //!
-//! A provider asks before it acts; a call nobody has decided stays pending
-//! until the user answers. Started on demand by the first who asks, it stays
+//! A provider of ours asks before it acts, the gate (gate.rs) asks for one that
+//! is not; a call nobody has decided stays pending until the user answers. Started on demand by the first who asks, it stays
 //! as one per user (a lock), and anything that goes wrong along the way means
 //! denied.
 //!

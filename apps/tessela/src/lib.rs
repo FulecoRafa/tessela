@@ -6,6 +6,7 @@
 //! tessela run <project> [--dev | --nested[=WxH@SCALE]] [--devtools] [--name NAME] [--headless [--seconds N]]
 //! tessela provider <name>   (started by the runner: an official provider)
 //! tessela broker            (started on demand: permissions, see broker.rs)
+//! tessela gate <project>    (started by the runner: see gate.rs)
 //! tessela permissions list|trace|pending|decide ID once|always|deny|revoke APP PROVIDER PERM [SCOPE]
 //! tessela settings list|set SPACE KEY JSON|reset SPACE KEY [--system]
 //! tessela devtools [--project NAME] <command>     (see devtools.rs)
@@ -25,6 +26,7 @@ mod devtools;
 mod devtools_ui;
 mod intents;
 mod nested;
+mod gate;
 mod plugins;
 mod project;
 mod providers;
@@ -51,6 +53,7 @@ const USAGE: &str = "\
 tessela run <project> [--dev | --nested[=WxH@SCALE]] [--devtools] [--name NAME] [--headless [--seconds N]]
 tessela provider <name>   (started by the runner: an official provider)
 tessela broker            (started on demand: permissions)
+tessela gate <project>    (started by the runner: what stands before a declared provider)
 tessela permissions list|trace|pending|decide ID once|always|deny|revoke APP PROVIDER PERM [SCOPE]
 tessela settings list|set SPACE KEY JSON|reset SPACE KEY [--system]
 tessela devtools [--project NAME] <command>   (tessela devtools --help)";
@@ -168,7 +171,7 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
     project.add_providers()?;
     if project.trust == project::Trust::Confined {
         log::warn!(
-            "{}: trust = \"confined\" is not enforced by the OS yet: only official providers ask the broker",
+            "{}: trust = \"confined\" is not enforced by the OS yet: its calls ask the broker, its provider runs unsandboxed",
             project.name
         );
     }
@@ -207,6 +210,11 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
         services.display()
     );
 
+    for dir in project.plugins.values().filter_map(|p| p.services_dir.as_ref()) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
     let plugins = Arc::new(Plugins::start(&project.plugins, &project.root, &services));
     // Give plugins a moment to create their sockets before the first render:
     // the declared ones are waited for (up to 3 s), the others get 300 ms.
@@ -215,6 +223,7 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
         let declared: Vec<String> = project
             .plugins
             .values()
+            .filter(|p| p.services_dir.is_none())
             .flat_map(|p| p.services.iter().cloned())
             .collect();
         let missing = plugins::wait_for_services(&declared, &services, Duration::from_secs(3));
@@ -357,6 +366,7 @@ pub fn main(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
         Some("run") => run(run_args(args)?),
         Some("provider") => providers::run(args.next().as_deref().unwrap_or_default()),
         Some("broker") => broker::run(),
+        Some("gate") => gate::run(std::path::Path::new(&args.next().unwrap_or_default())),
         Some("permissions") => broker::client(args),
         Some("settings") => broker::settings_client(args),
         Some("devtools") => {

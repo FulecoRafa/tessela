@@ -41,8 +41,7 @@ pub struct PluginStatus {
 
 pub struct Plugins {
     /// Declared services per plugin (or its own name), and where they live.
-    serves: std::collections::BTreeMap<String, Vec<String>>,
-    dir: PathBuf,
+    serves: std::collections::BTreeMap<String, (Vec<String>, PathBuf)>,
     children: Arc<Mutex<Vec<(String, u32)>>>,
     status: Arc<Mutex<std::collections::BTreeMap<String, PluginStatus>>>,
     stopping: Arc<AtomicBool>,
@@ -53,14 +52,16 @@ fn spawn(name: &str, cfg: &PluginConfig, root: &Path, services: &Path) -> std::i
         .command
         .split_first()
         .ok_or_else(|| std::io::Error::other("empty command"))?;
+    let services = cfg.services_dir.as_deref().unwrap_or(services);
     let mut cmd = Command::new(resolve(root, program));
+    // The manifest's env first: it does not choose where a socket goes.
     cmd.args(args)
         .current_dir(root)
+        .envs(&cfg.env)
         .env("TESSELA_SERVICES_DIR", services)
         .env("MARATHON_SERVICES_DIR", services)
         .env("TESSELA_PLUGIN", name)
         .env("PYTHONUNBUFFERED", "1")
-        .envs(&cfg.env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -165,7 +166,7 @@ impl Plugins {
                 } else {
                     c.services.clone()
                 };
-                (n.clone(), s)
+                (n.clone(), (s, c.services_dir.clone().unwrap_or_else(|| services.to_path_buf())))
             })
             .collect();
         Self {
@@ -173,7 +174,6 @@ impl Plugins {
             status,
             stopping,
             serves,
-            dir: services.to_path_buf(),
         }
     }
 
@@ -181,7 +181,8 @@ impl Plugins {
     pub fn status(&self) -> std::collections::BTreeMap<String, PluginStatus> {
         let mut all = self.status.lock().unwrap().clone();
         for (name, s) in all.iter_mut() {
-            s.services = services_up(&self.serves[name], &self.dir);
+            let (serves, dir) = &self.serves[name];
+            s.services = services_up(serves, dir);
         }
         all
     }
@@ -282,6 +283,7 @@ mod tests {
             command: vec!["bin/hello".into()],
             env: Default::default(),
             services: vec![],
+            services_dir: None,
         };
         // The runner's own directory is elsewhere; the path still resolves.
         let mut child = spawn("hello", &cfg, &root, &services).unwrap();
