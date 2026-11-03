@@ -1,5 +1,5 @@
-// The window: places on the left, the current folder on the right. Enter or a
-// click opens; Backspace goes up.
+// The window: places on the left, the current folder on the right. A click
+// selects, a second one opens; the arrow goes up. Mouse only for now.
 
 import { ActionButton } from "@tessela/kit/components/ActionButton";
 import { Icon } from "@tessela/kit/components/Icon";
