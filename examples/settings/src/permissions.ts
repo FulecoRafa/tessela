@@ -15,6 +15,33 @@ export const trace = () => broker.subscribe<TraceEntry[]>("trace")() ?? [];
 /** What the broker could not read or send: without it, an empty list looks like an answer. */
 export interface Problems { permissions?: string | null; settings?: string | null; truncated?: boolean }
 export const problems = () => broker.subscribe<Problems>("problems")() ?? {};
+
+// Every decision the broker writes down (broker.rs). One not here shows as it is.
+const DECISIONS: Record<string, string> = {
+  "allowed": "permitido",
+  "allowed once": "permitido uma vez",
+  "allowed always": "permitido sempre",
+  "trusted": "permitido: app de confiança",
+  "picked": "escolhido por você",
+  "denied": "negado",
+  "denied by the user": "negado por você",
+  "unanswered": "sem resposta",
+  "asker gone": "o app saiu antes da resposta",
+  "too long": "pedido longo demais",
+  "malformed": "pedido malformado",
+  "too many requests": "pedidos demais",
+  "nothing to ask with": "não foi possível perguntar",
+};
+
+// What the gate refused on its own, with its reason (gate.rs).
+function refusal(decision: string): string | undefined {
+  if (!decision.startsWith("denied:")) return undefined;
+  if (decision.includes("declared")) return "recusado: fora do que o app declara";
+  if (decision.includes("argument") || decision.includes("scope")) return "recusado: pedido sem um argumento válido";
+  return undefined;
+}
+
+export const decisionText = (decision: string) => DECISIONS[decision] ?? refusal(decision) ?? decision;
 export const decide = (id: number, decision: "once" | "always" | "deny") => broker.call("decide", { id, decision });
 export const revoke = (g: Grant) => broker.call("revoke", { app: g.app, provider: g.provider, permission: g.permission, scope: g.scope });
 
