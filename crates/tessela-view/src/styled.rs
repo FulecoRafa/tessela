@@ -210,6 +210,8 @@ const WINDOW_PROPS: &[PropSpec] = &[
     opt("minWidth", PropType::Number),
     opt("minHeight", PropType::Number),
     opt("visible", PropType::Bool),
+    // Closing asks this instead of ending the app.
+    opt("on_close", CLICK),
 ];
 
 fn container(n: &Node, direction: &str) -> Node {

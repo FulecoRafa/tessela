@@ -2177,10 +2177,22 @@ impl Windows {
                 let native = placement.native.is_some();
                 cx.open_window(options, |window, cx| {
                     if native {
-                        // A guest does not decide yet: closing it ends the app.
-                        window.on_window_should_close(cx, |_, cx| {
-                            cx.quit();
-                            true
+                        // With `onClose` the guest decides (usually `visible`);
+                        // without it, closing ends the app.
+                        let model = m.clone();
+                        window.on_window_should_close(cx, move |_, cx| {
+                            let m = model.read(cx);
+                            let close = m.root(slot).and_then(|(_, _, r)| P(r).handler("on_close"));
+                            match close {
+                                Some(h) => {
+                                    send(&m.slots[slot], &h, Value::Null);
+                                    false
+                                }
+                                None => {
+                                    cx.quit();
+                                    true
+                                }
+                            }
                         });
                         cx.activate(true);
                     }
