@@ -7,11 +7,13 @@
 //!   the user's cache (`$XDG_CACHE_HOME`, where plugins save covers), the
 //!   temporary directory and the project.
 //!
-//! `file:` paths are checked lexically (absolute, no `..`, under an allowed
-//! root, an image extension) rather than canonically: on NixOS every icon is a
-//! symlink into some package in /nix/store, so canonical paths never stay
-//! under the theme directory. A guest cannot read pixels back, so the worst a
-//! forged path does is show another image file on screen.
+//! `file:` paths are checked lexically first (absolute, no `..`, under an
+//! allowed root, an image extension). Under the icon directories that is all:
+//! on NixOS every icon is a symlink into some package in /nix/store, so
+//! canonical paths never stay under the theme directory. The others are where
+//! apps write, so a link there could name any file: what it really is must be
+//! an image under one of those roots too. A guest cannot read pixels back, so
+//! the worst a forged path does is show another image file on screen.
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -40,38 +42,61 @@ fn clean(p: &Path) -> bool {
     p.is_absolute() && !p.components().any(|c| matches!(c, Component::ParentDir))
 }
 
+fn has_image_extension(p: &Path) -> bool {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| IMAGE_EXTENSIONS.contains(&e.to_lowercase().as_str()))
+}
+
 pub struct Images {
     project: Option<PathBuf>,
     icons: Arc<IconTheme>,
-    roots: Vec<PathBuf>,
+    /// The icon directories, whose links are trusted to go anywhere.
+    icon_roots: Vec<PathBuf>,
+    /// What may hold a file someone else wrote, as given and as it really is.
+    written_roots: Vec<PathBuf>,
     cache: Mutex<HashMap<String, Option<PathBuf>>>,
 }
 
 impl Images {
     pub fn new(project: Option<PathBuf>, icons: Arc<IconTheme>) -> Self {
-        let mut roots = icons.roots();
-        roots.push(cache_dir());
-        roots.push(std::env::temp_dir());
+        let icon_roots = icons.roots();
+        let mut written_roots = vec![cache_dir(), std::env::temp_dir()];
         if let Some(p) = &project {
-            roots.push(p.clone());
+            written_roots.push(p.clone());
         }
         // MPRIS covers usually come from the browser's or player's cache, or
         // a plugin's (a downloaded or extension-less cover saved as an image).
-        roots.extend(user_cache_dir());
+        written_roots.extend(user_cache_dir());
         Self {
             project: project.map(|p| p.canonicalize().unwrap_or(p)),
             icons,
-            roots,
+            icon_roots,
+            written_roots,
             cache: Mutex::default(),
         }
     }
 
     fn file_allowed(&self, p: &Path) -> bool {
         clean(p)
-            && p.extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| IMAGE_EXTENSIONS.contains(&e.to_lowercase().as_str()))
-            && self.roots.iter().any(|r| p.starts_with(r))
+            && has_image_extension(p)
+            && self.icon_roots.iter().chain(&self.written_roots).any(|r| p.starts_with(r))
+    }
+
+    /// The file a `file:` source draws, if it may. Taken from a written root,
+    /// that is the file it really is and not the link, which could be pointed
+    /// elsewhere after this check.
+    fn file_source(&self, p: &Path) -> Option<PathBuf> {
+        if !self.file_allowed(p) || !p.is_file() {
+            return None;
+        }
+        if self.icon_roots.iter().any(|r| p.starts_with(r)) {
+            return Some(p.to_path_buf());
+        }
+        let real = p.canonicalize().ok()?;
+        // A root may itself be behind a link: /tmp on a Mac, a runtime dir elsewhere.
+        let inside = self.written_roots.iter().any(|r| r.canonicalize().is_ok_and(|r| real.starts_with(r)));
+        (inside && has_image_extension(&real)).then_some(real)
     }
 
     /// The file to draw for `src`, or `None` (the renderer shows nothing).
@@ -87,8 +112,7 @@ impl Images {
         } else if let Some(name) = src.strip_prefix("icon:") {
             self.icons.lookup(name)
         } else {
-            let path = Path::new(src.strip_prefix("file:").unwrap_or(src));
-            (self.file_allowed(path) && path.is_file()).then(|| path.to_path_buf())
+            self.file_source(Path::new(src.strip_prefix("file:").unwrap_or(src)))
         };
         if hit.is_none() {
             log::debug!("images: nothing to show for {src}");
@@ -128,5 +152,57 @@ mod tests {
                 "needs an image extension"
             );
         }
+    }
+
+    /// In a folder a guest can write to, a link with the right name does not
+    /// make what it points at an image of that folder.
+    #[test]
+    fn a_link_where_someone_can_write_stays_where_it_is_allowed() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("tessela-images-{}", std::process::id()));
+        let (project, elsewhere) = (dir.join("project"), dir.join("elsewhere"));
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let mut images = Images::new(Some(project.clone()), Arc::new(IconTheme::system()));
+        // This folder itself is under the temporary directory, which is a root:
+        // the only way to tell its inside from its outside here.
+        images.written_roots = vec![project.clone()];
+        let real = project.canonicalize().unwrap();
+
+        std::fs::write(project.join("cover.png"), "").unwrap();
+        let own = format!("file:{}", project.join("cover.png").display());
+        assert_eq!(images.resolve(&own), Some(real.join("cover.png")));
+
+        symlink(project.join("cover.png"), project.join("same.png")).unwrap();
+        let same = format!("file:{}", project.join("same.png").display());
+        assert_eq!(images.resolve(&same), Some(real.join("cover.png")), "inside, a link is fine");
+
+        std::fs::write(elsewhere.join("secret.png"), "").unwrap();
+        symlink(elsewhere.join("secret.png"), project.join("out.png")).unwrap();
+        assert_eq!(images.resolve(&format!("file:{}", project.join("out.png").display())), None);
+
+        std::fs::write(project.join("notes.txt"), "").unwrap();
+        symlink(project.join("notes.txt"), project.join("notes.png")).unwrap();
+        assert_eq!(images.resolve(&format!("file:{}", project.join("notes.png").display())), None, "what it really is counts");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// On NixOS every icon is a link out of its theme, and that has to keep working.
+    #[test]
+    fn a_link_among_the_icons_may_go_anywhere() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("tessela-icons-{}", std::process::id()));
+        let (theme, store) = (dir.join("theme"), dir.join("store"));
+        std::fs::create_dir_all(&theme).unwrap();
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join("pkg.svg"), "").unwrap();
+        symlink(store.join("pkg.svg"), theme.join("app.svg")).unwrap();
+        let mut images = Images::new(None, Arc::new(IconTheme::system()));
+        images.icon_roots = vec![theme.clone()];
+        images.written_roots.clear();
+        let src = format!("file:{}", theme.join("app.svg").display());
+        assert_eq!(images.resolve(&src), Some(theme.join("app.svg")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
