@@ -341,7 +341,18 @@ fn a_signal_for_the_group_stops_the_provider_and_what_it_started() {
     let provider = w.path("apps/probe/provider.sh");
     write(&provider, &format!("#!/bin/sh\nsleep 300 &\necho $! > {}/child.tmp\nmv {0}/child.tmp {0}/child\nexec sleep 300\n", data.display()));
     std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let mut run = w.command().args(["--headless", "--seconds", "60"]).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn().unwrap();
+    let mut command = w.command();
+    command.args(["--headless", "--seconds", "60"]).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0);
+    // A run keeps ignoring what it was started ignoring, and a test suite put in the
+    // background with `&` ignores SIGINT.
+    // SAFETY: `signal` may be called between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            Ok(())
+        });
+    }
+    let mut run = command.spawn().unwrap();
     wait_for("the provider's child", || data.join("child").exists());
     let child = std::fs::read_to_string(data.join("child")).unwrap().trim().to_string();
     assert!(Path::new("/proc").join(&child).exists());
