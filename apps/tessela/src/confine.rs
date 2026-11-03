@@ -419,7 +419,10 @@ mod linux {
 
         /// The domain of an app's own `[provider]`: what it needs in order to be
         /// a program, whichever language it is in, its data and its socket. All of
-        /// `/proc`, unlike the runner, since no one here knows what it is written in.
+        /// `/proc`, unlike the runner, since no one here knows what it is written in
+        /// and its pid has no entries yet. So it reads what `/proc` shows anyone: the
+        /// command lines of the machine and its sockets. Another process's memory,
+        /// environment and descriptors stay shut, by the domain and not by `/proc`.
         pub fn for_plugin(rules: &PluginRules, program: &Path) -> anyhow::Result<Self> {
             let mut r = Self::new(available().map_err(anyhow::Error::msg)?)?;
             for dir in SYSTEM {

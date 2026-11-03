@@ -253,6 +253,11 @@ title = "see"
 "#,
     );
     let data = w.path("home/.local/state/tessela/.data/probe");
+    // Nothing to do with the app, and readable from here: see below.
+    let mut stranger = Command::new("sleep").arg("60").env("A_SECRET", "of theirs").spawn().unwrap();
+    let other = stranger.id();
+    let readable = || std::fs::read(format!("/proc/{other}/environ")).is_ok_and(|e| String::from_utf8_lossy(&e).contains("A_SECRET"));
+    wait_for("the stranger's environment, from outside", readable);
     let script = format!(
         r#"#!/bin/sh
 out={data}/attempts
@@ -269,6 +274,11 @@ try runtime ': > "$XDG_RUNTIME_DIR/put-there"'
 try other-state ': > "$HOME/.local/state/tessela/other/state.json"'
 try outside-environ ': < "/proc/$PPID/environ"'
 try outside-signal 'kill -0 "$PPID"'
+try stranger-environ ': < /proc/{other}/environ'
+try stranger-mem ': < /proc/{other}/mem'
+try stranger-maps ': < /proc/{other}/maps'
+try stranger-signal 'kill -0 {other}'
+expect stranger-cmdline ': < /proc/{other}/cmdline'
 try run-from-home '"$HOME/run.sh"'
 expect own-data ': > "{data}/own"'
 expect project-read ': < ./tessela.toml'
@@ -300,12 +310,18 @@ exec sleep 60
     let attempts = std::fs::read_to_string(data.join("attempts")).unwrap_or_default();
     let _ = run.kill();
     let _ = run.wait();
+    let _ = stranger.kill();
+    let _ = stranger.wait();
     if w.check().code == Some(2) {
         eprintln!("not proved here, this kernel has no sandbox for it");
         return;
     }
     assert!(done.exists(), "it never finished:\n{attempts}");
-    for attempt in ["secret", "home", "project", "runtime", "other-state", "outside-environ", "run-from-home"] {
+    // What it reads of others is what `/proc` shows anyone. The rest is refused by
+    // the domain itself, whatever the kernel's ptrace_scope, which does not even
+    // apply to reading: the same files opened from outside above.
+    assert!(attempts.lines().any(|l| l == "works: stranger-cmdline"), "{attempts}");
+    for attempt in ["secret", "home", "project", "runtime", "other-state", "outside-environ", "stranger-environ", "stranger-mem", "stranger-maps", "stranger-signal", "run-from-home"] {
         assert!(attempts.lines().any(|l| l == format!("refused: {attempt}")), "{attempt}:\n{attempts}");
     }
     assert!(attempts.lines().any(|l| l == "works: own-data"), "{attempts}");
