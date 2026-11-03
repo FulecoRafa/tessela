@@ -8,7 +8,7 @@
 //! tessela provider <name>   (started by the runner: an official provider)
 //! tessela broker            (started on demand: permissions, see broker.rs)
 //! tessela gate <project>    (started by the runner: see gate.rs)
-//! tessela permissions list|trace|pending|decide ID once|always|deny|revoke APP PROVIDER PERM [SCOPE]
+//! tessela permissions list|trace|pending|decide ID once|always|deny|revoke APP PROVIDER PERM [SCOPE]   (no SCOPE: all of them)
 //! tessela settings list|set SPACE KEY JSON|reset SPACE KEY [--system]
 //! tessela devtools [--project NAME] <command>     (see devtools.rs)
 //! ```
@@ -64,7 +64,7 @@ tessela run <project> --confine-check   (tries, from inside its sandbox, what it
 tessela provider <name>   (started by the runner: an official provider)
 tessela broker            (started on demand: permissions)
 tessela gate <project>    (started by the runner: what stands before a declared provider)
-tessela permissions list|trace|pending|decide ID once|always|deny|revoke APP PROVIDER PERM [SCOPE]
+tessela permissions list|trace|pending|decide ID once|always|deny|revoke APP PROVIDER PERM [SCOPE]   (no SCOPE: all of them)
 tessela settings list|set SPACE KEY JSON|reset SPACE KEY [--system]
 tessela devtools [--project NAME] <command>   (tessela devtools --help)
 

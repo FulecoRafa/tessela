@@ -1,7 +1,7 @@
 //! The command line as a person or a script meets it: the real binary, what it
 //! prints and how it exits.
 
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
@@ -147,6 +147,17 @@ impl World {
 
     fn app(&self) -> PathBuf {
         self.dir.join("apps/plain")
+    }
+
+    /// As the system's picker saves one.
+    fn grant(&self, scope: &str) {
+        let token = std::fs::read_to_string(self.dir.join("tessela/broker.token")).unwrap();
+        let mut conn = UnixStream::connect(self.dir.join("tessela/broker.sock")).unwrap();
+        let request = format!(r#"{{"op":"grant","app":"plain","provider":"files","permission":"files.read","scope":"{scope}","token":"{token}"}}"#);
+        writeln!(conn, "{request}").unwrap();
+        let mut reply = String::new();
+        BufReader::new(conn).read_line(&mut reply).unwrap();
+        assert!(reply.contains(r#""ok":true"#), "{reply}");
     }
 
     fn devtools_answers(&self, project: &str) -> bool {
@@ -349,4 +360,33 @@ fn only_one_turns_devtools_on() {
     w.children.push(child);
     wait_for("the app", || UnixStream::connect(w.dir.join("tessela/plain/intents.sock")).is_ok());
     assert!(!w.devtools_answers("plain"));
+}
+
+#[test]
+fn revoking_says_how_many_went() {
+    let mut w = World::new();
+    w.broker();
+    for scope in ["/a", "/b", "/c"] {
+        w.grant(scope);
+    }
+    let revoke = ["permissions", "revoke", "plain", "files", "files.read"];
+    let removed = |o: &Output| {
+        let reply: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        reply["removed"].clone()
+    };
+
+    let one = w.run(&[&revoke[..], &["/a"]].concat());
+    assert!(one.status.success(), "{}", err(&one));
+    assert_eq!(removed(&one), 1);
+
+    let all = w.run(&revoke);
+    assert!(all.status.success(), "{}", err(&all));
+    assert_eq!(removed(&all), 2, "no scope is every scope");
+
+    let none = w.run(&revoke);
+    assert_eq!(none.status.code(), Some(1));
+    assert!(err(&none).contains("nothing to revoke"), "{}", err(&none));
+    assert_eq!(removed(&none), 0);
+
+    assert!(out(&w.run(&["--help"])).contains("(no SCOPE: all of them)"));
 }

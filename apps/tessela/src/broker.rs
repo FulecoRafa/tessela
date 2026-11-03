@@ -835,7 +835,7 @@ fn answer(broker: &Broker, req: &Value, conn: &Arc<UnixStream>) -> anyhow::Resul
             let mut b = broker.inner.lock().unwrap();
             let n = b.db()?.revoke(text("app"), text("provider"), text("permission"), req["scope"].as_str())?;
             broker.publish();
-            json!({ "ok": n > 0 })
+            json!({ "ok": n > 0, "removed": n })
         }
         // What is saved, without asking: how a gate learns a subscription lost its grant.
         "decided" => {
