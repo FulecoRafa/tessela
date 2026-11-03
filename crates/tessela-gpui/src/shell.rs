@@ -43,6 +43,7 @@ use tessela_view::text::{icon, readable_error};
 use tessela_view::{CORE, ERROR, Handler, NodeId, Tone, ViewTree};
 
 use crate::drag::{self as drag_out, Press};
+use crate::edit::Edit;
 use crate::inspect::{InspectCommand, InspectControl, Inspector, WindowInfo};
 #[cfg(not(target_os = "linux"))]
 use crate::layer::{self, Layer};
@@ -343,10 +344,7 @@ struct Drag {
 
 /// Text being edited in an `Input`; the renderer owns it while focused.
 struct InputState {
-    text: String,
-    /// The value last sent to the guest. A `value` prop that differs from it
-    /// was set by the guest itself (cleared after submit, say) and wins.
-    sent: String,
+    edit: Edit,
     focus: FocusHandle,
 }
 
@@ -1292,22 +1290,27 @@ impl Draw<'_> {
         let key = (self.slot, id);
         let state = self.m.inputs.get(&key);
         let focused = state.is_some_and(|s| s.focus.is_focused(window));
-        let value = p.str("value").unwrap_or_default();
+        // No `value` at all: the text is the Input's own.
+        let value = p
+            .str("value")
+            .or_else(|| state.map(|s| s.edit.text.clone()))
+            .unwrap_or_default();
         let text = match state {
-            Some(s) if focused && s.sent == value => s.text.clone(),
-            Some(s) if s.text != value || s.sent != value => {
-                let (model, adopted) = (self.model.clone(), value.clone());
-                window.defer(cx, move |_, cx| {
-                    model.update(cx, |m, _| {
-                        if let Some(s) = m.inputs.get_mut(&key) {
-                            s.text = adopted.clone();
-                            s.sent = adopted;
-                        }
+            Some(s) => {
+                let answered = s.edit.answered(&value, focused);
+                if answered != Some(0) {
+                    let (model, value) = (self.model.clone(), value.clone());
+                    window.defer(cx, move |_, cx| {
+                        model.update(cx, |m, _| {
+                            if let Some(s) = m.inputs.get_mut(&key) {
+                                s.edit.hear(&value, focused);
+                            }
+                        });
                     });
-                });
-                value
+                }
+                if answered.is_some() { s.edit.text.clone() } else { value }
             }
-            _ => value,
+            None => value,
         };
         let text = if p.bool("secret") {
             "•".repeat(text.chars().count())
@@ -1335,8 +1338,7 @@ impl Draw<'_> {
                 window.defer(cx, move |window, cx| {
                     model.update(cx, |m, _| {
                         m.inputs.entry(key).or_insert(InputState {
-                            text: init.clone(),
-                            sent: init,
+                            edit: Edit::new(init.clone()),
                             focus: f2.clone(),
                         });
                     });
@@ -1391,29 +1393,33 @@ impl Draw<'_> {
                     let Some(s) = m.inputs.get_mut(&key) else {
                         return;
                     };
-                    let before = s.text.clone();
+                    let e = &mut s.edit;
+                    let before = e.text.clone();
                     match ks.key.as_str() {
-                        "v" if paste.is_some() => s.text.push_str(paste.as_deref().unwrap_or_default()),
+                        "v" if paste.is_some() => e.text.push_str(paste.as_deref().unwrap_or_default()),
                         // Ctrl+Backspace, Alt+Backspace, Ctrl+W: the last word.
-                        "backspace" if chord => delete_word(&mut s.text),
-                        "w" if mods.control && !mods.alt && !mods.shift => delete_word(&mut s.text),
+                        "backspace" if chord => delete_word(&mut e.text),
+                        "w" if mods.control && !mods.alt && !mods.shift => delete_word(&mut e.text),
                         "backspace" => {
-                            s.text.pop();
+                            e.text.pop();
                         }
-                        "enter" if !chord && !mods.shift => submit = Some(s.text.clone()),
+                        "enter" if !chord && !mods.shift => submit = Some(e.text.clone()),
                         "escape" | "up" | "down" | "tab" | "pageup" | "pagedown" | "enter" => {
                             pressed = Some(key_name(ks))
                         }
                         _ if chord => pressed = Some(key_name(ks)),
                         _ => {
                             if let Some(ch) = &ks.key_char {
-                                s.text.push_str(ch);
+                                e.text.push_str(ch);
                             }
                         }
                     }
-                    if s.text != before {
-                        changed = Some(s.text.clone());
-                        s.sent = s.text.clone();
+                    if e.text != before {
+                        changed = Some(e.text.clone());
+                        e.told();
+                    }
+                    if submit.is_some() || pressed.is_some() {
+                        e.asked();
                     }
                 });
                 if ks.key == "escape" && on_key.is_none() {
@@ -1426,7 +1432,7 @@ impl Draw<'_> {
                     send(&ui, h, json!({ "value": v }));
                 }
                 if let (Some(k), Some(h)) = (pressed, &on_key) {
-                    let value = model.read(cx).inputs.get(&key).map(|s| s.text.clone()).unwrap_or_default();
+                    let value = model.read(cx).inputs.get(&key).map(|s| s.edit.text.clone()).unwrap_or_default();
                     send(&ui, h, json!({ "key": k, "value": value }));
                 }
                 cx.stop_propagation();
