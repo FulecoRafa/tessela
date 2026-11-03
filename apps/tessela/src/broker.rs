@@ -12,10 +12,12 @@
 //! as one per user (a lock), and anything that goes wrong along the way means
 //! denied.
 //!
-//! Not done yet. The identity of a caller is what its provider says it is,
-//! and the socket is open to every process of the user: until apps run in an
-//! OS sandbox, this decides for apps that cooperate. The broker does not yet
-//! start confined processes or route their calls itself.
+//! Who may ask. Every request carries a token, read from a file only processes
+//! outside a sandbox can read (confine.rs): it is made anew each time a broker
+//! starts, and without it nothing is answered, so a confined process cannot claim
+//! to be `settings` or send a `decide`, whichever its kernel. It proves that much.
+//! Among the processes outside, the identity of a caller is still what it says it
+//! is: they are all of this user, and could rewrite `permissions.db` as well.
 //!
 //! Line JSON, one request per connection except `watch`:
 //! `{"op":"check","app","provider","method","permission","title","scope"}`,
@@ -379,6 +381,8 @@ impl Watcher {
 /// nothing slow happens under it: walking the installed apps has its own lock,
 /// and watchers are written to by their own threads.
 struct Broker {
+    /// What a request must carry. Unset in tests of the rest of it.
+    token: std::sync::OnceLock<String>,
     inner: Mutex<Inner>,
     catalog: Mutex<Option<(Instant, Arc<Catalog>)>>,
     changed: (Sender<()>, Receiver<()>),
@@ -386,7 +390,7 @@ struct Broker {
 
 impl Broker {
     fn new(dir: PathBuf) -> std::io::Result<Arc<Self>> {
-        let broker = Arc::new(Self { inner: Mutex::new(Inner::new(dir)), catalog: Mutex::new(None), changed: bounded(1) });
+        let broker = Arc::new(Self { token: Default::default(), inner: Mutex::new(Inner::new(dir)), catalog: Mutex::new(None), changed: bounded(1) });
         let publisher = broker.clone();
         std::thread::Builder::new().name("broker-publish".into()).spawn(move || {
             while publisher.changed.1.recv().is_ok() {
@@ -864,13 +868,40 @@ fn serve_conn(broker: Arc<Broker>, conn: UnixStream) {
     }
     let reply = serde_json::from_str::<Value>(&line)
         .map_err(anyhow::Error::from)
-        .and_then(|req| answer(&broker, &req, &conn));
+        .and_then(|req| {
+            anyhow::ensure!(broker.token.get().is_none_or(|t| req["token"] == t.as_str()), "this request does not have the broker's token");
+            answer(&broker, &req, &conn)
+        });
     let reply = match reply {
         Ok(None) => return,
         Ok(Some(v)) => v,
         Err(e) => json!({ "error": format!("{e:#}") }),
     };
     let _ = writeln!(&*conn, "{reply}");
+}
+
+fn token_file() -> PathBuf {
+    tessela_runtime().join("broker.token")
+}
+
+/// Written before there is a socket: who can connect can read it. A file of its
+/// own, for a rule to leave out, and no other's: this one holds the lock.
+fn new_token() -> anyhow::Result<String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut random = [0u8; 32];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
+    let token: String = random.iter().map(|b| format!("{b:02x}")).collect();
+    let path = token_file();
+    let _ = std::fs::remove_file(&path);
+    std::fs::File::options().write(true).create_new(true).mode(0o600).open(&path)?.write_all(token.as_bytes()).with_context(|| path.display().to_string())?;
+    Ok(token)
+}
+
+/// The request as it goes out. Read at each one: a broker started again has another.
+fn with_token(req: &Value) -> std::io::Result<Value> {
+    let mut req = req.clone();
+    req["token"] = std::fs::read_to_string(token_file())?.into();
+    Ok(req)
 }
 
 /// As many as the descriptors allow, with some left for what the broker opens itself.
@@ -905,6 +936,7 @@ pub fn run() -> anyhow::Result<()> {
             log::error!("{e:#}");
         }
     }
+    let _ = broker.token.set(new_token()?);
     let path = socket();
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path).with_context(|| path.display().to_string())?;
@@ -1004,8 +1036,9 @@ fn exchange(mut conn: UnixStream, req: &Value) -> Result<Value, String> {
     let within = if req["op"] == "check" { ANSWER_WITHIN + REPLY_WITHIN } else { REPLY_WITHIN };
     let _ = conn.set_read_timeout(Some(within));
     let _ = conn.set_write_timeout(Some(REPLY_WITHIN));
+    let signed = with_token(req).map_err(|e| format!("broker: its token: {e}"))?;
     // A broker that refuses says why, and it may do so before this gets written.
-    let sent = writeln!(conn, "{req}");
+    let sent = writeln!(conn, "{signed}");
     let mut line = String::new();
     BufReader::new(conn).take(MAX_REPLY).read_line(&mut line).map_err(|e| match e.kind() {
         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => format!("broker: no answer within {}s", within.as_secs()),
@@ -1037,7 +1070,7 @@ pub fn watching(req: Value, on_state: impl FnMut(Value) + Send + 'static) -> std
         loop {
             let run = (|| -> std::io::Result<()> {
                 let mut conn = connect()?;
-                writeln!(conn, "{req}")?;
+                writeln!(conn, "{}", with_token(&req)?)?;
                 for line in BufReader::new(conn).lines() {
                     match serde_json::from_str::<Value>(&line?) {
                         Ok(state) if state["error"].is_string() => log::warn!("broker: {}", state["error"]),
@@ -1515,6 +1548,17 @@ mod tests {
         assert_eq!(t[0]["method"], "list");
         assert_eq!(t[0]["decision"], "denied");
         assert_eq!(t[0]["waited"], 0);
+    }
+
+    #[test]
+    fn without_the_token_nothing_is_answered() {
+        let b = broker("token");
+        b.token.set("the-token".into()).unwrap();
+        for request in [json!({ "op": "state" }), json!({ "op": "state", "token": "other" }), json!({ "op": "decide", "id": 1, "decision": "always" })] {
+            let answered = reply(&open(&b, request));
+            assert!(answered["error"].as_str().unwrap().contains("token"), "{answered}");
+        }
+        assert!(reply(&open(&b, json!({ "op": "state", "token": "the-token" })))["error"].is_null());
     }
 
     #[test]

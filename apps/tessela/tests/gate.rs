@@ -61,6 +61,12 @@ impl Drop for World {
     }
 }
 
+/// As the broker's clients send it: a process that cannot read the file cannot.
+fn with_token(dir: &Path, mut request: Value) -> Value {
+    request["token"] = std::fs::read_to_string(dir.join("run/tessela/broker.token")).unwrap().into();
+    request
+}
+
 fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(20);
     while !ready() {
@@ -127,7 +133,7 @@ impl World {
         let socket = dir.join("run/tessela/broker.sock");
         wait_for("the broker", || UnixStream::connect(&socket).is_ok());
         let mut settings = UnixStream::connect(&socket).unwrap();
-        writeln!(settings, r#"{{"op":"watch"}}"#).unwrap();
+        writeln!(settings, "{}", with_token(&dir, json!({ "op": "watch" }))).unwrap();
         // Being connected makes the broker take this for Settings.
         std::thread::spawn(move || std::io::copy(&mut settings, &mut std::io::sink()));
         let mut world = Self { dir, children: vec![broker], received };
@@ -146,7 +152,7 @@ impl World {
 
     fn broker(&self, request: Value) -> Value {
         let mut conn = UnixStream::connect(self.dir.join("run/tessela/broker.sock")).unwrap();
-        writeln!(conn, "{request}").unwrap();
+        writeln!(conn, "{}", with_token(&self.dir, request)).unwrap();
         let mut line = String::new();
         BufReader::new(conn).read_line(&mut line).unwrap();
         serde_json::from_str(&line).unwrap()
@@ -507,10 +513,25 @@ fn asked_by_an_app_trusted_it_passes_and_the_map_still_holds() {
 }
 
 #[test]
+fn who_cannot_read_the_token_is_not_answered() {
+    let w = World::new(NOTES);
+    let token = w.dir.join("run/tessela/broker.token");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&token).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    let mut conn = UnixStream::connect(w.dir.join("run/tessela/broker.sock")).unwrap();
+    writeln!(conn, r#"{{"op":"decide","id":1,"decision":"always"}}"#).unwrap();
+    let mut line = String::new();
+    BufReader::new(conn).read_line(&mut line).unwrap();
+    assert!(line.contains("token"), "{line}");
+}
+
+#[test]
 fn a_watcher_that_stops_reading_stops_nothing() {
     let w = World::new(NOTES);
     let mut stuck = UnixStream::connect(w.dir.join("run/tessela/broker.sock")).unwrap();
-    writeln!(stuck, r#"{{"op":"watch"}}"#).unwrap();
+    writeln!(stuck, "{}", with_token(&w.dir, json!({ "op": "watch" }))).unwrap();
     let mut guest = w.guest();
     for _ in 0..200 {
         let id = guest.call("wipe", json!({ "blob": "x".repeat(200) }));
