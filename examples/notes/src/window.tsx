@@ -47,11 +47,20 @@ const after = (r: { ok: boolean; error?: string }) => {
   if (r.ok) load();
 };
 
+// The text stays until it is written: a no must not cost the person their note.
+// A prompt can stand for a while, so Enter again waits, and what was typed
+// meanwhile is not what was saved.
+let adding = false;
+
 function add() {
   const text = draft().trim();
-  if (!text) return;
-  draft.set("");
-  notes.call("add", { notebook: open(), text }, after);
+  if (!text || adding) return;
+  adding = true;
+  notes.call("add", { notebook: open(), text }, (r) => {
+    adding = false;
+    if (r.ok && draft().trim() === text) draft.set("");
+    after(r);
+  });
 }
 
 const wipe = () =>
