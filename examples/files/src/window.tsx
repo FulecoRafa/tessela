@@ -5,6 +5,7 @@ import { ActionButton } from "@tessela/kit/components/ActionButton";
 import { Icon } from "@tessela/kit/components/Icon";
 import { ListRow } from "@tessela/kit/components/ListRow";
 import type { Failure } from "@tessela/kit/lib/failure";
+import { shown } from "@tessela/kit/lib/format";
 import * as files from "./data/files";
 import type { Entry, Listing } from "./data/files";
 
@@ -51,7 +52,7 @@ function Row({ entry }: { entry: Entry }) {
   const activate = () => (entry.dir ? go(entry.path) : files.open(entry.path, failed));
   return (
     <ListRow
-      title={entry.name}
+      title={shown(entry.name)}
       icon={entry.dir ? "folder" : "file"}
       trailing={() => (entry.dir || !showSizes() ? "" : size(entry.size))}
       height={36}
@@ -115,7 +116,7 @@ function Folder() {
 export default function FilesWindow() {
   if (!opening) go(current());
   return (
-    <Window title={() => `${current()} — Arquivos`} width={900} height={600} minWidth={480} minHeight={320}>
+    <Window title={() => `${shown(current())} — Arquivos`} width={900} height={600} minWidth={480} minHeight={320}>
       <Box grow bg="$surface">
         <Box width={200} direction="column" gap={2} padding={8} bg="$sunken">
           {() =>
@@ -132,9 +133,11 @@ export default function FilesWindow() {
           }
         </Box>
         <Box grow direction="column">
-          <Box height={44} padding={[0, 12]} gap={8} align="center">
+          <Box padding={[8, 12]} gap={8} align="center">
             <ActionButton label="↑" onClick={() => go(parent(current()))} />
-            <Label text={current} color="$textMuted" />
+            <Box grow minWidth={0}>
+              <Label text={() => shown(current())} color="$textMuted" wrap />
+            </Box>
           </Box>
           <Box height={1} bg="$divider" />
           <Folder />

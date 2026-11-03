@@ -36,3 +36,11 @@ export function usageColor(percent: number): string {
 
 /** "1,2 GiB" */
 export const gib = (v: number) => `${v.toFixed(1).replace(".", ",")} GiB`;
+
+// What draws as nothing, or turns the text around it: the same set as the broker's
+// (`hidden` in project.rs), so a name reads here as it does in a prompt.
+const HIDDEN =
+  /[\p{Cc}\u{ad}\u{34f}\u{61c}\u{115f}\u{1160}\u{17b4}\u{17b5}\u{180b}-\u{180f}\u{200b}-\u{200f}\u{2028}-\u{202e}\u{2060}-\u{206f}\u{3164}\u{fe00}-\u{fe0f}\u{feff}\u{ffa0}\u{fff9}-\u{fffb}\u{e0000}-\u{e0fff}]/gu;
+
+/** A name from outside, for reading: what would not draw is written out as `\\u{202e}`. */
+export const shown = (text: string) => text.replace(HIDDEN, (c) => `\\u{${c.codePointAt(0)!.toString(16)}}`);

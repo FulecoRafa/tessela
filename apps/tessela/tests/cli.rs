@@ -151,9 +151,13 @@ impl World {
 
     /// As the system's picker saves one.
     fn grant(&self, scope: &str) {
+        self.grant_to("plain", scope);
+    }
+
+    fn grant_to(&self, app: &str, scope: &str) {
         let token = std::fs::read_to_string(self.dir.join("tessela/broker.token")).unwrap();
         let mut conn = UnixStream::connect(self.dir.join("tessela/broker.sock")).unwrap();
-        let request = format!(r#"{{"op":"grant","app":"plain","provider":"files","permission":"files.read","scope":"{scope}","token":"{token}"}}"#);
+        let request = format!(r#"{{"op":"grant","app":"{app}","provider":"files","permission":"files.read","scope":"{scope}","token":"{token}"}}"#);
         writeln!(conn, "{request}").unwrap();
         let mut reply = String::new();
         BufReader::new(conn).read_line(&mut reply).unwrap();
@@ -457,6 +461,28 @@ fn a_broken_manifest_is_said_once_however_often_the_registry_looks() {
     assert!(w.children[0].try_wait().unwrap().is_none(), "the registry went on: {}", std::fs::read_to_string(&said).unwrap());
     let said = std::fs::read_to_string(&said).unwrap();
     assert_eq!(said.matches("apps/broken: ").count(), 1, "{said}");
+}
+
+/// A name can turn the text around it: `a\u{202e}txt.exe` draws as `aexe.txt`.
+#[test]
+fn a_name_that_would_not_draw_is_written_out_in_the_files_window() {
+    let mut w = World::new();
+    w.broker();
+    let home = w.dir.join("h\u{202e}ome");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("a\u{202e}txt.exe"), "").unwrap();
+    // The grant is on the real path, and on a Mac /tmp is a link.
+    let home = home.canonicalize().unwrap();
+    w.grant_to("files", home.to_str().unwrap());
+    let app = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/files");
+    let child = w.tessela().env("HOME", &home).args(["run", app, "--headless", "--devtools"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    w.children.push(child);
+    let tree = || out(&w.run(&["devtools", "--project", "files", "tree", "window", "--compact"]));
+    // The tree quotes what it shows, so the backslash comes doubled.
+    wait_for("the file in the window", || tree().contains("a\\\\u{202e}txt.exe"));
+    let tree = tree();
+    assert!(tree.contains("h\\\\u{202e}ome"), "the path above the folder: {tree}");
+    assert!(!tree.contains('\u{202e}'), "{tree}");
 }
 
 /// Asked to stop while it still waits for a provider's socket: what it started stops too.
