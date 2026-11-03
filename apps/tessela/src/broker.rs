@@ -589,15 +589,19 @@ fn surface(ask: &Ask, beside: bool) -> bool {
         log::warn!("broker: {} asks from no display, cannot show the request", ask.app);
         return false;
     }
-    let Some(app) = Project::installed().into_iter().find(|p| p.name == "settings" && p.trust == Trust::System) else {
+    let Some(mut app) = Project::installed().into_iter().find(|p| p.name == "settings" && p.trust == Trust::System) else {
         log::warn!("broker: no system app named 'settings' to show permission requests");
         return false;
     };
+    // With a log of its own, as the name gives it: the other one's goes on.
+    if beside {
+        app.name = name_beside(drawn_on(&ask.wayland, &ask.x11));
+    }
     let started = std::env::current_exe().and_then(|exe| {
         let mut c = Command::new(exe);
         c.arg("run").arg(&app.root).stdin(Stdio::null()).stdout(Stdio::null()).stderr(app.fresh_stderr());
         if beside {
-            c.arg("--name").arg(name_beside(drawn_on(&ask.wayland, &ask.x11)));
+            c.arg("--name").arg(&app.name);
         }
         for (var, value) in [("WAYLAND_DISPLAY", &ask.wayland), ("DISPLAY", &ask.x11)] {
             if value.is_empty() {
