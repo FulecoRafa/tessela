@@ -199,6 +199,16 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
         }
         None => None,
     };
+    // Without one GPUI runs headless, without an error: an app nobody sees.
+    let display = |v| std::env::var_os(v).is_some_and(|d| !d.is_empty());
+    anyhow::ensure!(
+        cfg!(target_os = "macos")
+            || args.headless
+            || args.widget.is_some()
+            || display("WAYLAND_DISPLAY")
+            || display("DISPLAY"),
+        "no display: WAYLAND_DISPLAY and DISPLAY are unset (--nested brings its own, --headless needs none)"
+    );
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700))?;
