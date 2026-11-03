@@ -458,3 +458,60 @@ fn a_broken_manifest_is_said_once_however_often_the_registry_looks() {
     let said = std::fs::read_to_string(&said).unwrap();
     assert_eq!(said.matches("apps/broken: ").count(), 1, "{said}");
 }
+
+/// A bar that shows one widget, and the app that offers it, with this entry.
+fn a_bar_with_a_widget(w: &mut World, widget: &str) {
+    let bar = w.dir.join("apps/bar");
+    std::fs::create_dir_all(bar.join("src")).unwrap();
+    std::fs::write(
+        bar.join("tessela.toml"),
+        "name = \"bar\"\n[surfaces.window]\nentry = \"src/bar.tsx\"\ncapabilities = [\"provider:registry\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        bar.join("src/bar.tsx"),
+        r#"export default function B() { return <Window title="bar"><Box><Widget app="offers" name="w" /></Box></Window>; }"#,
+    )
+    .unwrap();
+    let offers = w.dir.join("apps/offers");
+    std::fs::create_dir_all(offers.join("src")).unwrap();
+    std::fs::write(
+        offers.join("tessela.toml"),
+        "name = \"offers\"\n[surfaces]\n[[widgets]]\nname = \"w\"\ntitle = \"W\"\nentry = \"src/w.tsx\"\n",
+    )
+    .unwrap();
+    std::fs::write(offers.join("src/w.tsx"), widget).unwrap();
+    w.start(&["run", bar.to_str().unwrap(), "--headless", "--devtools"]);
+}
+
+fn wait_for_bar_to_say(w: &World, text: &str) {
+    let mut last = String::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        last = out(&w.run(&["devtools", "--project", "bar", "tree", "window", "--compact"]));
+        if last.contains(text) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("the bar never said {text}: {last}");
+}
+
+#[test]
+fn a_widget_that_throws_is_said_by_whoever_shows_it() {
+    let mut w = World::new();
+    a_bar_with_a_widget(&mut w, r#"throw new Error("quebrei o widget");"#);
+    wait_for_bar_to_say(&w, "quebrei o widget");
+    wait_for_bar_to_say(&w, "O widget offers/w falhou");
+}
+
+#[test]
+fn a_widget_whose_process_ends_is_said_by_whoever_shows_it() {
+    let mut w = World::new();
+    a_bar_with_a_widget(&mut w, r#"export default function W() { return <Box><Label text="de pe" /></Box>; }"#);
+    wait_for_bar_to_say(&w, "de pe");
+    // Only this world's: the path is in the widget's command line.
+    Command::new("pkill").arg("-f").arg(format!("{}/apps/offers", w.dir.display())).status().unwrap();
+    wait_for_bar_to_say(&w, "O widget offers/w falhou");
+    wait_for_bar_to_say(&w, "O processo dele terminou");
+}

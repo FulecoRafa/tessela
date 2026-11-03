@@ -28,7 +28,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
-use tessela::core::view::{Node, Patch, ViewTree, styled};
+use tessela::core::view::text::error_parts;
+use tessela::core::view::{ERROR, Node, Patch, ViewTree, styled};
 use tessela::core::{Inbound, Lang, Module, ModuleCx};
 use tessela::host::{Renderer, Surface, UiEvent};
 
@@ -70,6 +71,35 @@ fn plain(v: &Value) -> bool {
         Value::Array(a) => a.iter().all(plain),
         _ => true,
     }
+}
+
+/// In the place of a widget, for a person: whoever shows one knows nothing else
+/// of it, and a blank space says that all is well and there is nothing to see.
+fn failed(who: &str, why: &str) -> Value {
+    const MAX: usize = 300;
+    let why = match why.char_indices().nth(MAX) {
+        Some((end, _)) => format!("{}…", &why[..end]),
+        None => why.to_string(),
+    };
+    json!({
+        "type": styled::BOX,
+        "direction": "column",
+        "gap": 2,
+        "children": [
+            { "type": styled::LABEL, "text": format!("⚠ O widget {who} falhou"), "size": 12, "weight": "semibold", "color": "$red", "wrap": true },
+            { "type": styled::LABEL, "text": why, "size": 11, "color": "$textMuted", "wrap": true, "lines": 6 },
+        ],
+    })
+}
+
+/// What the host's guest gets for the tree a widget has now. Nothing while it
+/// has not drawn; its own error, with the location for its log, if it cannot.
+fn shown(who: &str, tree: Option<Node>, widget: u64) -> Value {
+    let Some(n) = tree else { return Value::Null };
+    if n.is(ERROR) {
+        return failed(who, error_parts(n.str("message").unwrap_or_default()).0);
+    }
+    restricted(&n, widget, &mut 0).unwrap_or_else(|| failed(who, &format!("Um widget não pode mostrar {}.", n.kind)))
 }
 
 /// The node as a guest element, or `None` if its kind is not allowed here.
@@ -142,7 +172,12 @@ impl Module for Widgets {
                 let project = project.as_widget(name);
                 // Someone at a terminal reads it there; otherwise it would be
                 // lost in, or lost with, whatever its host does with its own.
-                let stderr = if std::io::stderr().is_terminal() { Stdio::inherit() } else { project.fresh_stderr() };
+                let at_terminal = std::io::stderr().is_terminal();
+                let stderr = if at_terminal { Stdio::inherit() } else { project.fresh_stderr() };
+                let ended = match at_terminal {
+                    true => "O processo dele terminou.".to_string(),
+                    false => format!("O processo dele terminou. O motivo deve estar em {}.", project.stderr_log().display()),
+                };
                 let mut child = Command::new(exe)
                     .arg("run")
                     .arg(&project.root)
@@ -160,35 +195,32 @@ impl Module for Widgets {
                 std::thread::Builder::new().name("widget".into()).spawn(move || {
                     let mut lines = BufReader::new(stdout);
                     let mut tree = ViewTree::default();
-                    loop {
+                    const UNREADABLE: &str = "O que ele enviou não deu para ler.";
+                    let why = loop {
                         let mut line = String::new();
                         match lines.by_ref().take(MAX_FRAME).read_line(&mut line) {
                             Ok(n) if n > 0 && line.ends_with('\n') => {}
-                            Ok(0) | Err(_) => break,
+                            Ok(0) | Err(_) => break ended.as_str(),
                             Ok(_) => {
                                 log::warn!("widget {who}: frame over {MAX_FRAME} bytes");
-                                break;
+                                break UNREADABLE;
                             }
                         }
                         let patches: Vec<Patch> = match serde_json::from_str(&line) {
                             Ok(p) => p,
                             Err(e) => {
                                 log::warn!("widget {who}: {e}");
-                                break;
+                                break UNREADABLE;
                             }
                         };
                         if let Err(e) = tree.apply(&patches) {
                             log::warn!("widget {who}: {e}");
-                            break;
+                            break UNREADABLE;
                         }
-                        let value = tree
-                            .to_node()
-                            .and_then(|n| restricted(&n, key, &mut 0))
-                            .unwrap_or(Value::Null);
-                        sink.send(Inbound::Signal { sig, value });
+                        sink.send(Inbound::Signal { sig, value: shown(&who, tree.to_node(), key) });
                         std::thread::sleep(MIN_FRAME_INTERVAL);
-                    }
-                    sink.send(Inbound::Signal { sig, value: Value::Null });
+                    };
+                    sink.send(Inbound::Signal { sig, value: failed(&who, why) });
                 }).map_err(|e| e.to_string())?;
                 Ok(json!({ "sig": sig }))
             }
@@ -309,5 +341,40 @@ mod tests {
         wide.children = vec![Node::new("Box"); MAX_NODES + 10];
         let out = restricted(&wide, 1, &mut 0).unwrap();
         assert_eq!(out["children"].as_array().unwrap().len(), MAX_NODES - 1);
+    }
+
+    /// Every text of an element, to read what it says.
+    fn said(v: &Value) -> String {
+        let children = v["children"].as_array().map(|c| c.iter().map(said).collect::<Vec<_>>().join(" "));
+        format!("{} {}", v["text"].as_str().unwrap_or(""), children.unwrap_or_default())
+    }
+
+    #[test]
+    fn a_widget_that_failed_says_so_where_it_would_be() {
+        let out = shown("a/b", Some(Node::error("b", "boom (at <eval>:1:1)")), 1);
+        let text = said(&out);
+        assert!(text.contains("a/b") && text.contains("falhou") && text.contains("boom"), "{text}");
+        assert!(!text.contains("<eval>"), "{text}");
+        // And in words of the vocabulary a widget has: no special case on the way.
+        assert_eq!(out["type"], "Box");
+        assert_eq!(out["children"][0]["type"], "Label");
+    }
+
+    #[test]
+    fn a_widget_of_what_it_may_not_show_says_that_instead_of_nothing() {
+        let text = said(&shown("a/b", Some(node("Window", json!({}))), 1));
+        assert!(text.contains("falhou") && text.contains("Window"), "{text}");
+    }
+
+    #[test]
+    fn one_that_has_not_drawn_and_one_that_is_well_are_left_alone() {
+        assert_eq!(shown("a/b", None, 1), Value::Null);
+        assert_eq!(shown("a/b", Some(node("Box", json!({}))), 1)["type"], "Box");
+    }
+
+    #[test]
+    fn what_a_widget_throws_is_bounded() {
+        let long = "é".repeat(100_000);
+        assert!(said(&shown("a/b", Some(Node::error("b", &long)), 1)).chars().count() < 400);
     }
 }
