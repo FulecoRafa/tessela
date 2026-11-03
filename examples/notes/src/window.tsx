@@ -21,6 +21,10 @@ const page = signal<Page>({ state: "loading" });
 const draft = signal("");
 const complaint = signal("");
 
+// A denial is kept so that an app cannot nag: asking again changes nothing
+// until the user lets go of it, and only Settings can do that.
+const RELEASE = "Se você negou, o app não pode perguntar de novo. Para liberar, use Configurações > Permissões > Esquecer.";
+
 const isDenied = (error?: string) => (error ?? "").startsWith("denied");
 
 const notebooks = () => {
@@ -45,7 +49,7 @@ function go(notebook: string) {
 }
 
 const after = (r: { ok: boolean; error?: string }) => {
-  complaint.set(r.ok ? "" : isDenied(r.error) ? "Sem permissão para escrever aqui" : (r.error ?? ""));
+  complaint.set(r.ok ? "" : isDenied(r.error) ? `Sem permissão para escrever aqui. ${RELEASE}` : (r.error ?? ""));
   if (r.ok) load();
 };
 
@@ -58,11 +62,16 @@ function add() {
 
 const wipe = () => notes.call("wipe", {}, (r) => complaint.set(r.ok ? "Apagou tudo!" : (r.error ?? "")));
 
-function Message(p: { icon: string; text: string; children?: Child }) {
+function Message(p: { icon: string; text: string; hint?: string; children?: Child }) {
   return (
     <Box grow direction="column" gap={12} align="center" justify="center">
       <Icon name={p.icon} size={40} color="$textFaint" />
       <Label text={p.text} color="$textMuted" />
+      {p.hint ? (
+        <Box width="100%" padding={[0, 24]} justify="center">
+          <Label text={p.hint} size={11} color="$textFaint" wrap />
+        </Box>
+      ) : null}
       {p.children}
     </Box>
   );
@@ -76,8 +85,8 @@ function Notes() {
         return <Message icon="hourglass" text="Esperando" />;
       case "denied":
         return (
-          <Message icon="lock-key" text="Sem permissão para este caderno">
-            <ActionButton label="Pedir de novo" primary onClick={load} />
+          <Message icon="lock-key" text="Sem permissão para este caderno" hint={RELEASE}>
+            <ActionButton label="Tentar de novo" primary onClick={() => go(open())} />
           </Message>
         );
       case "error":
@@ -124,7 +133,7 @@ export default function NotesWindow() {
           </Box>
           <Box height={1} bg="$divider" />
           <Notes />
-          {() => (complaint() ? <Label text={complaint} size={11} color="$red" /> : null)}
+          {() => (complaint() ? <Label text={complaint} size={11} color="$red" wrap /> : null)}
         </Box>
       </Box>
     </Window>

@@ -23,6 +23,7 @@ export default function Prompt() {
               </Box>
               {r.scope ? <Label text={r.scope} size={12} color="$text" maxWidth={410} /> : null}
               <Box grow />
+              <Label text="Você pode mudar esta resposta em Configurações > Permissões." size={11} color="$textFaint" maxWidth={410} />
               <Box gap={8} justify="end">
                 <ActionButton label="Negar" onClick={() => permissions.decide(r.id, "deny")} />
                 <ActionButton label="Permitir uma vez" onClick={() => permissions.decide(r.id, "once")} />

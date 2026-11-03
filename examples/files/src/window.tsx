@@ -56,11 +56,16 @@ function Row({ entry }: { entry: Entry }) {
   );
 }
 
-function Message(p: { icon: string; text: string; children?: Child }) {
+function Message(p: { icon: string; text: string; hint?: string; children?: Child }) {
   return (
     <Box grow direction="column" gap={12} align="center" justify="center">
       <Icon name={p.icon} size={40} color="$textFaint" />
       <Label text={p.text} color="$textMuted" />
+      {p.hint ? (
+        <Box width="100%" padding={[0, 24]} justify="center">
+          <Label text={p.hint} size={11} color="$textFaint" wrap />
+        </Box>
+      ) : null}
       {p.children}
     </Box>
   );
@@ -74,8 +79,15 @@ function Folder() {
         return <Message icon="hourglass" text="Carregando" />;
       case "denied":
         return (
-          <Message icon="lock-key" text="Sem permissão para esta pasta">
-            <ActionButton label="Escolher pasta" primary onClick={() => files.pick(go, failed)} />
+          <Message
+            icon="lock-key"
+            text="Sem permissão para esta pasta"
+            hint="Escolher a pasta aqui libera só ela. Se você negou, o app não pode perguntar de novo: para isso, use Configurações > Permissões > Esquecer."
+          >
+            <Box gap={8}>
+              <ActionButton label="Tentar de novo" onClick={() => go(current())} />
+              <ActionButton label="Escolher pasta" primary onClick={() => files.pick(go, failed)} />
+            </Box>
           </Message>
         );
       case "error":
