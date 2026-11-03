@@ -52,6 +52,9 @@ const PLUGINS_EVERY: Duration = Duration::from_secs(1);
 
 /// The runner's end.
 pub struct Relay {
+    /// The process that stayed out.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub outside: i32,
     conn: UnixStream,
     /// One question at a time: the answers have no name on them.
     asking: Mutex<()>,
@@ -80,7 +83,8 @@ pub fn start(project: &Project, offers: &Arc<Intents>, services: &Path, lock: Op
             }
             stay_outside(theirs, project, offers, services)
         }
-        _ => Ok(Relay {
+        outside => Ok(Relay {
+            outside,
             conn: ours,
             asking: Mutex::new(()),
             answers: unbounded(),

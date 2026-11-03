@@ -147,7 +147,7 @@ impl Statement {
 /// are what a program needs to be a program. Whichever exist, on whichever distro.
 /// `/run/opengl-driver` and `~/.nix-profile` lead into the store, and walking to
 /// it is not restricted.
-const SYSTEM: [&str; 13] = [
+pub const SYSTEM: [&str; 13] = [
     "/usr",
     "/lib",
     "/lib32",

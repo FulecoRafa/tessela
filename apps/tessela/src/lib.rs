@@ -4,6 +4,7 @@
 //!
 //! ```text
 //! tessela run <project> [--dev | --nested[=WxH@SCALE]] [--devtools] [--name NAME] [--widget NAME] [--headless [--seconds N]]
+//! tessela run <project> --confine-check   (tries, from inside its sandbox, what it should not manage)
 //! tessela provider <name>   (started by the runner: an official provider)
 //! tessela broker            (started on demand: permissions, see broker.rs)
 //! tessela gate <project>    (started by the runner: see gate.rs)
@@ -25,6 +26,8 @@
 
 mod broker;
 mod confine;
+#[cfg(target_os = "linux")]
+mod confine_check;
 mod devtools;
 #[cfg(feature = "gpui")]
 mod devtools_ui;
@@ -56,6 +59,7 @@ use crate::project::Project;
 
 const USAGE: &str = "\
 tessela run <project> [--dev | --nested[=WxH@SCALE]] [--devtools] [--name NAME] [--headless [--seconds N]]
+tessela run <project> --confine-check   (tries, from inside its sandbox, what it should not manage)
 tessela provider <name>   (started by the runner: an official provider)
 tessela broker            (started on demand: permissions)
 tessela gate <project>    (started by the runner: what stands before a declared provider)
@@ -126,6 +130,8 @@ struct RunArgs {
     widget: Option<String>,
     /// Started to receive this intent (intents.rs): it is on its way.
     for_intent: Option<String>,
+    /// Try, from inside the sandbox, what it should not manage (confine_check.rs).
+    confine_check: bool,
 }
 
 fn run_args(mut it: impl Iterator<Item = String>) -> anyhow::Result<RunArgs> {
@@ -139,6 +145,7 @@ fn run_args(mut it: impl Iterator<Item = String>) -> anyhow::Result<RunArgs> {
         name: None,
         widget: None,
         for_intent: None,
+        confine_check: false,
     };
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -147,6 +154,7 @@ fn run_args(mut it: impl Iterator<Item = String>) -> anyhow::Result<RunArgs> {
             "--nested" => a.nested = Some("1920x1080@1.25".into()),
             s if s.starts_with("--nested=") => a.nested = Some(s["--nested=".len()..].to_string()),
             "--headless" => a.headless = true,
+            "--confine-check" => a.confine_check = true,
             "--widget" => a.widget = Some(it.next().context("--widget needs a name")?),
             "--name" => a.name = Some(it.next().context("--name needs a name")?),
             "--for-intent" => a.for_intent = Some(it.next().context("--for-intent needs a name")?),
@@ -222,6 +230,7 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
         cfg!(target_os = "macos")
             || args.headless
             || args.widget.is_some()
+            || args.confine_check
             || display("WAYLAND_DISPLAY")
             || display("DISPLAY"),
         "no display: WAYLAND_DISPLAY and DISPLAY are unset (--nested brings its own, --headless needs none)"
@@ -257,6 +266,11 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
         log::info!("{}: {}", project.name, statement.line());
     } else {
         log::warn!("{}: {}", project.name, statement.line());
+    }
+
+    if args.confine_check && sandbox.is_none() {
+        println!("{}", statement.line());
+        std::process::exit(2);
     }
 
     let mut manifest = Project::load(&args.project)?;
@@ -295,12 +309,18 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
     // Made here: inside, the runtime directory cannot be written.
     let intents_socket = args.widget.is_none().then(|| intents::Intents::bind(runtime.join("intents.sock"))).transpose()?;
     let devtools_socket = args.devtools.then(|| Devtools::bind(runtime.join("devtools.sock"))).transpose()?;
+    #[cfg(target_os = "linux")]
+    let check = (args.confine_check && relay.is_some()).then(|| confine_check::Targets::gather(&project, &services, relay.as_ref().map_or(0, |r| r.outside)));
     if let Some(sandbox) = sandbox {
         sandbox.enter()?;
     }
     if let Some(relay) = &relay {
         relay.listen()?;
         offers.deliver_through(relay.clone());
+        #[cfg(target_os = "linux")]
+        if let Some(check) = &check {
+            confine_check::run(check, &statement, relay);
+        }
     }
     if let Some(socket) = intents_socket {
         offers.serve(socket)?;
