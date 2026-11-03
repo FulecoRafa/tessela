@@ -67,8 +67,9 @@ impl Drop for World {
             let _ = c.wait();
         }
         // What the registry started outlives its asker, on purpose. Only this
-        // world's: the path is in its command line.
-        let _ = Command::new("pkill").arg("-f").arg(&self.dir).status();
+        // world's: the path is in its command line, and the slash keeps world 1
+        // from ending world 10.
+        let _ = Command::new("pkill").arg("-f").arg(format!("{}/", self.dir.display())).status();
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -129,7 +130,7 @@ impl World {
         let child = self
             .tessela()
             .envs(env.iter().copied())
-            .args(["run", asker.to_str().unwrap(), "--headless"])
+            .args(["run", asker.to_str().unwrap(), "--headless", "--seconds", "60"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -288,6 +289,19 @@ fn the_log_starts_over_with_each_start() {
     w.ask(&[]);
     wait_for("the new log", || w.log("plain").contains("plain: 1 surfaces"));
     assert!(!w.log("plain").contains("from the last run"), "{}", w.log("plain"));
+}
+
+#[test]
+fn a_log_a_live_run_still_writes_is_not_emptied() {
+    let mut w = World::new();
+    w.broker();
+    let dir = w.dir.join("tessela/plain");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("stderr.log"), "still being written\n").unwrap();
+    std::fs::write(dir.join("instance.lock"), w.children[0].id().to_string()).unwrap();
+    w.ask(&[]);
+    wait_for("the new run in the log", || w.log("plain").contains("plain: 1 surfaces"));
+    assert!(w.log("plain").contains("still being written"), "{}", w.log("plain"));
 }
 
 #[test]
