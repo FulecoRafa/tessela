@@ -154,7 +154,11 @@ mod tests {
 
     #[test]
     fn reads_stay_inside_the_root() {
-        let base = std::env::temp_dir().join(format!("tessela-sources-{}", std::process::id()));
+        // Canonical: on macOS the temp dir is under a symlink (/var).
+        let base = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("tessela-sources-{}", std::process::id()));
         let root = base.join("project");
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(root.join("src/a.ts"), "export const a = 1;").unwrap();
