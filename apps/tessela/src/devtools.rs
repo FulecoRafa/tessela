@@ -1244,6 +1244,10 @@ pub fn client(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
             }
             if cmd == "overview" {
                 for w in v["windows"].as_array().into_iter().flatten() {
+                    if w["native"] == true {
+                        println!("  window slot {} native size {}", w["slot"], w["size"]);
+                        continue;
+                    }
                     println!(
                         "  window slot {} {} {} size {} margin {}{}",
                         w["slot"],

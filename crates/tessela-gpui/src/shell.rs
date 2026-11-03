@@ -2270,6 +2270,7 @@ impl Windows {
                             WindowInfo {
                                 slot,
                                 popup,
+                                native: p.native.is_some(),
                                 layer: format!("{:?}", p.layer).to_lowercase(),
                                 anchors: [p.top, p.right, p.bottom, p.left],
                                 size: [p.width, p.height],

@@ -18,6 +18,9 @@ pub struct WindowInfo {
     pub slot: usize,
     /// Node id of the `Popup` this window shows, for popup windows.
     pub popup: Option<u64>,
+    /// A normal window of the desktop (`Window`): the compositor places it,
+    /// and `layer`, `anchors` and `margin` mean nothing.
+    pub native: bool,
     pub layer: String,
     /// `[top, right, bottom, left]`.
     pub anchors: [bool; 4],
