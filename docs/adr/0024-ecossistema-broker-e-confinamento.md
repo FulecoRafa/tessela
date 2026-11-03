@@ -231,6 +231,13 @@ dezenas de MiB (46 MB medidos no macOS, [`packaging/macos`](../../packaging/maco
 - No primeiro uso, a chamada fica pendente e o broker mostra o pedido, com as
   opções permitir uma vez, permitir sempre e negar. Negar é um erro comum, que
   todo app tem de tratar.
+- O erro diz de quem é o não, `denied/<causa>: <permissão>`: `kept` (decisão
+  guardada), `person` (negado agora), `unanswered` (ninguém respondeu a tempo, e a
+  próxima chamada pergunta de novo), `no-prompt` (não havia como perguntar),
+  `broker` (quem decide não respondeu). A chamada é recusada em todas, mas só nas
+  duas primeiras alguém disse não, e a janela não pode dizer que foi a pessoa nas
+  outras. `@tessela/kit/lib/failure` traduz o erro numa frase para quem usa e deixa
+  o erro original no log do app.
 - O pedido é desenhado por uma superfície de sistema, que o guest não controla. Um
   app pode desenhar algo parecido na própria janela, mas clicar ali não concede
   nada: a decisão só vale quando passa pelo broker.

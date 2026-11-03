@@ -136,7 +136,8 @@ Permissões saíram da fase 4 e vieram com os providers, como a ADR 0024 pede. A
   com vocabulário restrito.
 - **Broker.** `tessela broker`, não `tesselad`: um por usuário, iniciado por quem
   pergunta primeiro. Uma chamada sem decisão fica pendente até o usuário escolher
-  entre permitir uma vez, permitir sempre e negar; sem resposta em 120 s, é negada.
+  entre permitir uma vez, permitir sempre e negar; sem resposta em 120 s, é recusada
+  sem guardar nada, e a próxima chamada pergunta de novo.
   A decisão fica em `permissions.db`. Só app confinado é perguntado; o que os
   outros fazem fica apenas no trace. Para mostrar um pedido, o broker inicia o
   Settings.
