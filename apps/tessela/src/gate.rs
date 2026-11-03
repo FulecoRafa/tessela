@@ -451,8 +451,9 @@ pub fn run(project: &Path) -> anyhow::Result<()> {
         let Ok(guest) = guest else { continue };
         let gate = gate.clone();
         thread::Builder::new().name("gate-conn".into()).spawn(move || {
+            // Usually the runner checking the socket is up: it hangs up at once.
             if let Err(e) = serve(gate, guest) {
-                log::warn!("gate: {e}");
+                log::debug!("gate: {e}");
             }
         })?;
     }

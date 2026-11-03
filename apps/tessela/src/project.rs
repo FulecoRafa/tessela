@@ -997,4 +997,17 @@ mod tests {
         .unwrap();
         assert!(p.add_providers().is_err());
     }
+
+    #[test]
+    fn a_trusted_plugin_with_no_declaration_keeps_its_socket() {
+        let mut p = project(
+            "name = \"p\"\ntrust = \"trusted\"\n[surfaces.a]\nentry = \"a.tsx\"\ncapabilities = [\"context\", \"timer\", \"service:core\", \"provider:registry\"]\n[plugins.core]\ncommand = [\"core/bin\"]\nservices = [\"core\"]\n",
+        )
+        .unwrap();
+        p.add_providers().unwrap();
+        assert!(p.provider.is_none());
+        assert!(p.plugins["core"].services_dir.is_none());
+        assert!(p.plugins.contains_key("provider-registry"));
+        assert!(!p.plugins.keys().any(|n| n.starts_with("gate-")));
+    }
 }
