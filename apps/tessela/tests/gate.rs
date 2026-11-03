@@ -653,3 +653,41 @@ die = "notes.index"
     wait_for("devtools to see the second start", || plugin()["starts"] == 2);
     assert_eq!(plugin()["lastExit"], "exited with status 1");
 }
+
+#[test]
+fn a_prompt_goes_with_whoever_asked() {
+    let w = World::new(NOTES);
+    let mut guest = w.guest();
+    guest.call("list", json!({ "notebook": "casa" }));
+    let asked = w.asked("notes.read", "casa");
+    drop(guest);
+    wait_for("the prompt to go", || w.nothing_pending());
+    wait_for("the reason in the trace", || w.state()["trace"].to_string().contains("asker gone"));
+
+    let late = w.broker(json!({ "op": "decide", "id": asked["id"], "decision": "always" }));
+    assert!(late["error"].is_string(), "{late}");
+    assert_eq!(w.state()["grants"], json!([]), "nobody waits for it");
+
+    // And whoever asks next is asked for.
+    let mut guest = w.guest();
+    let id = guest.call("list", json!({ "notebook": "casa" }));
+    w.answer("notes.read", "casa", "once");
+    assert_eq!(guest.reply(id)["result"]["notebook"], "casa");
+}
+
+#[test]
+fn a_prompt_stays_for_whoever_still_waits() {
+    let w = World::new(NOTES);
+    let waiting = |n: usize| w.broker(json!({ "op": "trace", "app": "notes" }))["waiting"].as_array().is_some_and(|l| l.len() == n);
+    let mut leaves = w.guest();
+    let mut stays = w.guest();
+    leaves.call("list", json!({ "notebook": "casa" }));
+    w.asked("notes.read", "casa");
+    let id = stays.call("list", json!({ "notebook": "casa" }));
+    wait_for("both waiting on one prompt", || waiting(2));
+    drop(leaves);
+    wait_for("one left waiting", || waiting(1));
+    assert!(!w.nothing_pending());
+    w.answer("notes.read", "casa", "once");
+    assert_eq!(stays.reply(id)["result"]["notebook"], "casa");
+}

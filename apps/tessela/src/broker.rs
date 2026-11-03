@@ -1031,7 +1031,9 @@ pub fn request(req: &Value) -> Result<Value, String> {
     exchange(connect().map_err(|e| format!("broker: {e}"))?, req)
 }
 
-fn exchange(mut conn: UnixStream, req: &Value) -> Result<Value, String> {
+/// `request`, on a connection of the caller's: closing it from elsewhere withdraws
+/// the question.
+pub fn exchange(mut conn: UnixStream, req: &Value) -> Result<Value, String> {
     // Only a `check` waits for someone: the user, and the broker gives up first.
     let within = if req["op"] == "check" { ANSWER_WITHIN + REPLY_WITHIN } else { REPLY_WITHIN };
     let _ = conn.set_read_timeout(Some(within));

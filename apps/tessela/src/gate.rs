@@ -126,6 +126,8 @@ struct Conn {
     provider: Pipe,
     open: Mutex<HashMap<u64, Open>>,
     lanes: Mutex<Lanes>,
+    /// The broker's connection of each question up, at most one per lane.
+    asking: Mutex<HashMap<Lane, UnixStream>>,
     closed: AtomicBool,
 }
 
@@ -134,6 +136,10 @@ impl Conn {
         self.closed.store(true, Ordering::Relaxed);
         let _ = self.guest.stream.shutdown(Shutdown::Both);
         let _ = self.provider.stream.shutdown(Shutdown::Both);
+        // Closing these is what withdraws a question: nobody is left to answer.
+        for question in self.asking.lock().unwrap().values() {
+            let _ = question.shutdown(Shutdown::Both);
+        }
     }
 
     fn reply(&self, response: &Response) {
@@ -207,19 +213,54 @@ impl Gate {
                 lanes.bytes -= job.line.len();
                 job
             };
-            // A guest that has gone asks nothing of the user.
+            // A guest that has gone asks nothing of the user, and what it was
+            // already asking goes with it (Conn::close).
             if !conn.closed.load(Ordering::Relaxed) {
-                self.run_job(conn, job);
+                self.run_job(conn, lane, job);
             }
         }
     }
 
-    fn run_job(&self, conn: &Conn, job: Job) {
+    /// As `broker::allowed` asks it, on a connection `Conn::close` can reach. Any
+    /// failure is a no.
+    fn allowed(&self, conn: &Conn, lane: &Lane, method: &str) -> bool {
+        let (permission, scope) = lane;
+        let title = self.rules.permissions.get(permission).map_or("", |p| p.title.as_str());
+        let env = |var| std::env::var(var).unwrap_or_default();
+        let req = json!({ "op": "check", "app": self.app, "provider": self.rules.name, "method": method,
+                          "permission": permission, "title": title, "scope": scope,
+                          "wayland": env("WAYLAND_DISPLAY"), "x11": env("DISPLAY") });
+        let answer = (|| {
+            let question = broker::connect().map_err(|e| format!("broker: {e}"))?;
+            let ours = question.try_clone().map_err(|e| format!("broker: {e}"))?;
+            {
+                // Close says so before taking this lock: either it finds this, or this sees that.
+                let mut asking = conn.asking.lock().unwrap();
+                if conn.closed.load(Ordering::Relaxed) {
+                    return Ok(json!({ "allow": false }));
+                }
+                asking.insert(lane.clone(), ours);
+            }
+            let answer = broker::exchange(question, &req);
+            conn.asking.lock().unwrap().remove(lane);
+            answer
+        })();
+        match answer {
+            Ok(v) => v["allow"].as_bool().unwrap_or(false),
+            Err(e) => {
+                if !conn.closed.load(Ordering::Relaxed) {
+                    log::warn!("{e}: denying {permission} on {scope}");
+                }
+                false
+            }
+        }
+    }
+
+    fn run_job(&self, conn: &Conn, lane: &Lane, job: Job) {
         let Job { id, line, work } = job;
         match work {
             Work::Ask { method, permission, scope, subscribes } => {
-                let title = self.rules.permissions.get(&permission).map_or("", |p| p.title.as_str());
-                if !broker::allowed(&self.rules.name, &method, &permission, title, &scope) {
+                if !self.allowed(conn, lane, &method) {
                     conn.reply(&Response::error(id, format!("denied: {permission}")));
                     return;
                 }
@@ -370,6 +411,7 @@ fn serve(gate: Arc<Gate>, guest: UnixStream) -> std::io::Result<()> {
         provider: Pipe::new(upstream.try_clone()?)?,
         open: Mutex::default(),
         lanes: Mutex::default(),
+        asking: Mutex::default(),
         closed: AtomicBool::new(false),
     });
     gate.conns.lock().unwrap().push(Arc::downgrade(&conn));
