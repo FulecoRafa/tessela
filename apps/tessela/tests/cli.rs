@@ -413,6 +413,21 @@ fn asking_for_help_is_not_a_mistake_and_starts_nothing() {
     }
 }
 
+/// Only a headless run ends by itself: anywhere else it would be ignored, and
+/// whoever asked for a few seconds would be left with a window open for good.
+#[test]
+fn seconds_are_refused_where_nothing_would_count_them() {
+    let w = World::new();
+    let app = w.app();
+    let mut plain = w.tessela();
+    plain.env_remove("TESSELA_HEADLESS").args(["run", app.to_str().unwrap(), "--seconds", "1"]);
+    let o = plain.output().unwrap();
+    assert!(!o.status.success(), "{}", out(&o));
+    assert!(err(&o).contains("--seconds") && err(&o).contains("--headless"), "{}", err(&o));
+    // The environment stands for the flag here as everywhere.
+    assert!(w.run(&["run", app.to_str().unwrap(), "--seconds", "1"]).status.success());
+}
+
 #[test]
 fn a_real_mistake_still_is_one() {
     let w = World::new();

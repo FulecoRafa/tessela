@@ -177,6 +177,7 @@ fn run_args(mut it: impl Iterator<Item = String>) -> anyhow::Result<RunArgs> {
     // flags to an app that started for an intent.
     a.devtools |= std::env::var("TESSELA_DEVTOOLS").as_deref() == Ok("1");
     a.headless |= std::env::var("TESSELA_HEADLESS").as_deref() == Ok("1");
+    anyhow::ensure!(a.seconds.is_none() || a.headless, "--seconds only counts with --headless: a window stays until it is closed");
     Ok(a)
 }
 
