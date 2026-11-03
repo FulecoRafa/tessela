@@ -361,6 +361,8 @@ pub(crate) struct Model {
     pub(crate) inspector: Option<Inspector>,
     inspect: Inspect,
     warned: RefCell<HashSet<String>>,
+    /// Font names already looked for.
+    fonts_seen: RefCell<HashSet<String>>,
 }
 
 /// Devtools inspection state (see [`InspectCommand`]).
@@ -642,7 +644,7 @@ impl Draw<'_> {
                 }
                 children.into_any_element()
             }
-            styled::LABEL => self.label(r),
+            styled::LABEL => self.label(r, window),
             styled::IMAGE => self.image(r, window),
             styled::RING => self.ring(id, r, window, cx),
             styled::SLIDER => self.slider(id, r, window, cx),
@@ -874,7 +876,21 @@ impl Draw<'_> {
         el.children(self.children(r, window, cx)).into_any_element()
     }
 
-    fn label(&self, r: &Retained) -> AnyElement {
+    /// A font that isn't there is replaced without a word, and an icon font's
+    /// glyphs turn into empty boxes: say it, once for each font.
+    fn check_font(&self, font: &str, window: &Window) {
+        if self.m.fonts_seen.borrow().contains(font) {
+            return;
+        }
+        self.m.fonts_seen.borrow_mut().insert(font.to_string());
+        if !window.text_system().all_font_names().iter().any(|f| f == font) {
+            log::warn!(
+                "font \"{font}\" is not installed: what asks for it falls back to another font, and icons show as empty boxes"
+            );
+        }
+    }
+
+    fn label(&self, r: &Retained, window: &Window) -> AnyElement {
         let p = P(r);
         let m = self.m;
         let mut el = div().flex_shrink_0().whitespace_nowrap();
@@ -885,6 +901,7 @@ impl Draw<'_> {
             el = el.text_size(px(s)).line_height(relative(1.25));
         }
         if let Some(f) = p.str("font") {
+            self.check_font(&f, window);
             el = el.font_family(SharedString::from(f));
         }
         el = match p.str("weight").as_deref() {
@@ -2366,6 +2383,7 @@ impl Renderer for Shell {
                     inspector,
                     inspect: Inspect::default(),
                     warned: RefCell::default(),
+                    fonts_seen: RefCell::default(),
                 });
                 let mut frames = rx.take().expect("one run");
                 let m = model.clone();
