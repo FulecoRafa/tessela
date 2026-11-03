@@ -105,39 +105,24 @@ fn provider(path: &Path, received: Received) {
     });
 }
 
+/// A session with nothing of the real one in it.
+fn tessela(dir: &Path) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_tessela"));
+    c.env("XDG_RUNTIME_DIR", dir.join("run"))
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .env("XDG_DATA_HOME", dir.join("data"))
+        .env("TESSELA_APPS", dir.join("apps"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    c
+}
+
 impl World {
     fn new(manifest: &str) -> Self {
-        static WORLDS: AtomicU32 = AtomicU32::new(0);
-        // Short: a socket path has about 100 bytes on macOS.
-        let dir = PathBuf::from(format!("/tmp/tg{}-{}", std::process::id(), WORLDS.fetch_add(1, Ordering::Relaxed)));
-        let _ = std::fs::remove_dir_all(&dir);
-        for sub in ["apps/notes", "run", "state", "services", "gated"] {
-            std::fs::create_dir_all(dir.join(sub)).unwrap();
-        }
-        std::fs::write(dir.join("apps/notes/tessela.toml"), manifest).unwrap();
-        let received: Received = Arc::default();
-        provider(&dir.join("gated/notes.sock"), received.clone());
-
-        let command = |dir: &Path| {
-            let mut c = Command::new(env!("CARGO_BIN_EXE_tessela"));
-            c.env("XDG_RUNTIME_DIR", dir.join("run"))
-                .env("XDG_STATE_HOME", dir.join("state"))
-                .env("XDG_DATA_HOME", dir.join("data"))
-                .env("TESSELA_APPS", dir.join("apps"))
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            c
-        };
-        let broker = command(&dir).arg("broker").spawn().unwrap();
-        let socket = dir.join("run/tessela/broker.sock");
-        wait_for("the broker", || UnixStream::connect(&socket).is_ok());
-        let mut settings = UnixStream::connect(&socket).unwrap();
-        writeln!(settings, "{}", with_token(&dir, json!({ "op": "watch" }))).unwrap();
-        // Being connected makes the broker take this for Settings.
-        std::thread::spawn(move || std::io::copy(&mut settings, &mut std::io::sink()));
-        let mut world = Self { dir, children: vec![broker], received };
-        let gate = command(&world.dir)
+        let mut world = Self::without_a_gate(manifest);
+        provider(&world.dir.join("gated/notes.sock"), world.received.clone());
+        let gate = tessela(&world.dir)
             .arg("gate")
             .arg(world.dir.join("apps/notes"))
             .env("TESSELA_APP", "notes")
@@ -148,6 +133,25 @@ impl World {
         world.children.push(gate);
         wait_for("the gate", || UnixStream::connect(world.dir.join("services/notes.sock")).is_ok());
         world
+    }
+
+    fn without_a_gate(manifest: &str) -> Self {
+        static WORLDS: AtomicU32 = AtomicU32::new(0);
+        // Short: a socket path has about 100 bytes on macOS.
+        let dir = PathBuf::from(format!("/tmp/tg{}-{}", std::process::id(), WORLDS.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&dir);
+        for sub in ["apps/notes", "run", "state", "services", "gated"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        std::fs::write(dir.join("apps/notes/tessela.toml"), manifest).unwrap();
+        let broker = tessela(&dir).arg("broker").spawn().unwrap();
+        let socket = dir.join("run/tessela/broker.sock");
+        wait_for("the broker", || UnixStream::connect(&socket).is_ok());
+        let mut settings = UnixStream::connect(&socket).unwrap();
+        writeln!(settings, "{}", with_token(&dir, json!({ "op": "watch" }))).unwrap();
+        // Being connected makes the broker take this for Settings.
+        std::thread::spawn(move || std::io::copy(&mut settings, &mut std::io::sink()));
+        Self { dir, children: vec![broker], received: Arc::default() }
     }
 
     fn broker(&self, request: Value) -> Value {
@@ -202,10 +206,14 @@ impl World {
     }
 
     fn guest(&self) -> Guest {
-        let stream = UnixStream::connect(self.dir.join("services/notes.sock")).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-        Guest { out: stream.try_clone().unwrap(), lines: BufReader::new(stream), early: Vec::new(), ids: 0 }
+        guest_at(&self.dir.join("services/notes.sock"))
     }
+}
+
+fn guest_at(socket: &Path) -> Guest {
+    let stream = UnixStream::connect(socket).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    Guest { out: stream.try_clone().unwrap(), lines: BufReader::new(stream), early: Vec::new(), ids: 0 }
 }
 
 struct Guest {
@@ -540,4 +548,108 @@ fn a_watcher_that_stops_reading_stops_nothing() {
     let id = guest.call("list", json!({ "notebook": "casa" }));
     w.answer("notes.read", "casa", "once");
     assert_eq!(guest.reply(id)["result"]["notebook"], "casa");
+}
+
+/// Not a test: the provider of the one below, as most are, in whatever language. It
+/// binds, and that is all it does about the socket: it neither removes one it finds
+/// nor the one it made. It is this binary because that is there on every machine;
+/// the runner starts it, in the sandbox where there is one. By anyone else, nothing.
+#[test]
+#[ignore = "started by a_provider_that_leaves_its_socket_behind_comes_back"]
+fn provider_that_never_unlinks() {
+    let Ok(dir) = std::env::var("TESSELA_SERVICES_DIR") else { return };
+    // Only Linux stops it with the runner, and the test may kill that outright.
+    let runner = std::os::unix::process::parent_id();
+    std::thread::spawn(move || {
+        while std::os::unix::process::parent_id() == runner {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        std::process::exit(0);
+    });
+    let listener = UnixListener::bind(Path::new(&dir).join("notes.sock")).unwrap_or_else(|e| {
+        eprintln!("cannot bind: {e}");
+        std::process::exit(3)
+    });
+    for stream in listener.incoming().flatten() {
+        std::thread::spawn(move || {
+            let mut out = stream.try_clone().unwrap();
+            for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                let request: Value = serde_json::from_str(&line).unwrap();
+                if request["method"] == "die" {
+                    std::process::exit(1);
+                }
+                let _ = writeln!(out, "{}", json!({ "id": request["id"], "result": std::process::id() }));
+            }
+        });
+    }
+}
+
+/// A whole run and not a gate started by hand: what restarts a provider is the runner.
+#[test]
+fn a_provider_that_leaves_its_socket_behind_comes_back() {
+    let manifest = format!(
+        r#"
+name = "notes"
+trust = "confined"
+
+[surfaces]
+
+[plugins.notes]
+command = [{:?}, "--exact", "provider_that_never_unlinks", "--ignored", "--nocapture"]
+services = ["notes"]
+
+[provider]
+name = "notes"
+
+[provider.permissions."notes.index"]
+title = "Ver os cadernos"
+
+[provider.methods]
+count = "notes.index"
+die = "notes.index"
+"#,
+        std::env::current_exe().unwrap()
+    );
+    let mut w = World::without_a_gate(&manifest);
+    let run = tessela(&w.dir)
+        .env("HOME", w.dir.join("state"))
+        .arg("run")
+        .arg(w.dir.join("apps/notes"))
+        .args(["--headless", "--devtools"])
+        .spawn()
+        .unwrap();
+    w.children.push(run);
+    let runtime = w.dir.join("run/tessela/notes");
+    let (services, gated) = (runtime.join("services/notes.sock"), runtime.join("gated/notes.sock"));
+    wait_for("the gate", || UnixStream::connect(&services).is_ok());
+    wait_for("the provider", || UnixStream::connect(&gated).is_ok());
+
+    let mut guest = guest_at(&services);
+    let id = guest.call("count", json!({}));
+    w.answer("notes.index", "", "always");
+    let first = guest.reply(id)["result"].clone();
+    assert!(first.is_u64(), "{first}");
+
+    guest.call("die", json!({}));
+    assert!(guest.closed());
+    wait_for("the socket refusing", || UnixStream::connect(&gated).is_err());
+    assert!(std::fs::symlink_metadata(&gated).is_ok(), "this provider leaves it there");
+
+    wait_for("another provider answering", || {
+        let mut guest = guest_at(&services);
+        let id = guest.call("count", json!({}));
+        guest.next().is_some_and(|r| r["id"] == id && r["result"].is_u64() && r["result"] != first)
+    });
+
+    // Told across the sandbox from time to time, so not at once.
+    let plugin = || {
+        let mut devtools = UnixStream::connect(runtime.join("devtools.sock")).unwrap();
+        writeln!(devtools, "{}", json!({ "op": "overview" })).unwrap();
+        let mut line = String::new();
+        BufReader::new(devtools).read_line(&mut line).unwrap();
+        let overview: Value = serde_json::from_str(&line).unwrap();
+        overview["plugins"].as_array().unwrap().iter().find(|p| p["name"] == "notes").unwrap().clone()
+    };
+    wait_for("devtools to see the second start", || plugin()["starts"] == 2);
+    assert_eq!(plugin()["lastExit"], "exited with status 1");
 }

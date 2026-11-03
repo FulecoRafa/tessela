@@ -5,17 +5,21 @@
 //! pointing at the directory where it must create `<name>.sock`. Output goes
 //! to the log, prefixed with the plugin's name. A plugin that exits is
 //! restarted, waiting longer each time it dies quickly; all of them are
-//! killed (with their children) when the runner exits.
+//! killed (with their children) when the runner exits. What a run left behind
+//! at its sockets is cleared before each start, if nobody is listening there:
+//! most languages do not remove theirs.
 //!
 //! A plugin may serve several services (one socket each) from one process;
 //! `services = [...]` names them, so the runner can wait for their sockets
 //! and devtools can tell which are up. A relative program path with a `/`
 //! (`services/target/release/x`) is inside the project.
 
-use std::io::{BufRead, BufReader, Read};
-use std::os::unix::process::CommandExt;
+use std::io::{BufRead, BufReader, ErrorKind, Read};
+use std::os::unix::fs::FileTypeExt;
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -147,9 +151,11 @@ impl Plugins {
             thread::Builder::new()
                 .name(format!("plugin-{name}"))
                 .spawn(move || {
+                    let (serves, dir) = served(&name, &cfg, &services);
                     let mut backoff = Duration::from_secs(1);
                     while !stopping.load(Ordering::Relaxed) {
                         let started = Instant::now();
+                        clear_stale(&serves, &dir);
                         match spawn(&name, &cfg, &root, &services) {
                             Ok(mut child) => {
                                 log::info!("plugin {name}: started (pid {})", child.id());
@@ -158,17 +164,17 @@ impl Plugins {
                                     s.pid = Some(child.id());
                                     s.starts += 1;
                                 }
-                                let exit = child.wait();
+                                let exit = ended(child.wait());
                                 let pid = child.id();
                                 children.lock().unwrap().retain(|(_, p)| *p != pid);
                                 if let Some(s) = status.lock().unwrap().get_mut(&name) {
                                     s.pid = None;
-                                    s.last_exit = Some(format!("{exit:?}"));
+                                    s.last_exit = Some(exit.clone());
                                 }
                                 if stopping.load(Ordering::Relaxed) {
                                     break;
                                 }
-                                log::warn!("plugin {name}: exited ({exit:?})");
+                                log::warn!("plugin {name}: {exit}");
                             }
                             Err(e) => {
                                 if let Some(s) = status.lock().unwrap().get_mut(&name) {
@@ -186,17 +192,7 @@ impl Plugins {
                 })
                 .expect("spawn plugin supervisor");
         }
-        let serves = plugins
-            .iter()
-            .map(|(n, c)| {
-                let s = if c.services.is_empty() {
-                    vec![n.clone()]
-                } else {
-                    c.services.clone()
-                };
-                (n.clone(), (s, c.services_dir.clone().unwrap_or_else(|| services.to_path_buf())))
-            })
-            .collect();
+        let serves = plugins.iter().map(|(n, c)| (n.clone(), served(n, c, services))).collect();
         Self {
             children,
             status,
@@ -245,6 +241,43 @@ fn resolve(root: &Path, program: &str) -> PathBuf {
     }
 }
 
+/// The sockets a plugin serves (declared, or the one named like it), and where.
+fn served(name: &str, cfg: &PluginConfig, services: &Path) -> (Vec<String>, PathBuf) {
+    let names = if cfg.services.is_empty() { vec![name.to_string()] } else { cfg.services.clone() };
+    (names, cfg.services_dir.clone().unwrap_or_else(|| services.to_path_buf()))
+}
+
+/// A socket outlives whoever made it, and whoever comes next cannot bind over it:
+/// a provider that does not remove it first, which is most of them in most
+/// languages, would die of EADDRINUSE at every restart. So one that refuses a
+/// connection goes. One that answers is someone's, and what is not a socket is
+/// not ours to remove.
+fn clear_stale(names: &[String], dir: &Path) {
+    for name in names {
+        let path = dir.join(format!("{name}.sock"));
+        let socket = std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_socket());
+        if !socket || !UnixStream::connect(&path).is_err_and(|e| e.kind() == ErrorKind::ConnectionRefused) {
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => log::info!("{}: nobody was listening, cleared", path.display()),
+            Err(e) => log::warn!("{}: nobody is listening, and it stays: {e}", path.display()),
+        }
+    }
+}
+
+/// How a run ended, for people.
+fn ended(exit: std::io::Result<ExitStatus>) -> String {
+    match exit {
+        Ok(status) => match (status.code(), status.signal()) {
+            (Some(code), _) => format!("exited with status {code}"),
+            (None, Some(signal)) => format!("killed by signal {signal}"),
+            (None, None) => status.to_string(),
+        },
+        Err(e) => format!("cannot tell how it ended: {e}"),
+    }
+}
+
 /// Wait until every named service accepts connections on `<dir>/<name>.sock`,
 /// at most `timeout`. Returns the ones still missing.
 pub fn wait_for_services(names: &[String], dir: &Path, timeout: Duration) -> Vec<String> {
@@ -286,6 +319,37 @@ mod tests {
         assert_eq!(lines[1], "\u{fffd}not text");
         assert_eq!(lines[2].len(), MAX_LINE as usize);
         assert_eq!(&lines[3..], ["after", "no newline"]);
+    }
+
+    #[test]
+    fn what_nobody_listens_on_goes_and_nothing_else_does() {
+        let dir = temp("stale");
+        let names = ["left", "live", "file", "link", "absent"].map(String::from);
+        // Dropped, it closes and stays, as what a process that died leaves.
+        drop(UnixListener::bind(dir.join("left.sock")).unwrap());
+        drop(UnixListener::bind(dir.join("other.sock")).unwrap());
+        let live = UnixListener::bind(dir.join("live.sock")).unwrap();
+        std::fs::write(dir.join("file.sock"), "not a socket").unwrap();
+        std::os::unix::fs::symlink(dir.join("other.sock"), dir.join("link.sock")).unwrap();
+
+        clear_stale(&names, &dir);
+
+        let there = |n: &str| std::fs::symlink_metadata(dir.join(n)).is_ok();
+        assert!(!there("left.sock"), "it would stop the next start");
+        assert!(UnixStream::connect(dir.join("live.sock")).is_ok(), "someone is serving it");
+        assert!(live.accept().is_ok());
+        assert!(there("file.sock") && there("link.sock"), "not sockets");
+        assert!(there("other.sock"), "not one of this plugin's");
+        assert!(!there("absent.sock"));
+    }
+
+    #[test]
+    fn how_a_run_ended_is_written_for_people() {
+        let run = |script: &str| Command::new("sh").args(["-c", script]).status();
+        assert_eq!(ended(run("exit 1")), "exited with status 1");
+        assert_eq!(ended(run("exit 0")), "exited with status 0");
+        assert_eq!(ended(run("kill -9 $$")), "killed by signal 9");
+        assert!(ended(Err(std::io::Error::other("no child"))).contains("no child"));
     }
 
     fn temp(tag: &str) -> PathBuf {
