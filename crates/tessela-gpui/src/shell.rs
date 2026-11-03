@@ -753,6 +753,17 @@ impl Draw<'_> {
             Some("between") => el.justify_between(),
             _ => el,
         };
+        if r.kind == styled::SURFACE {
+            // Anchored on both ends, along that axis its size is the window's.
+            let anchor = p.str("anchor").unwrap_or_default();
+            let has = |e: &str| anchor.split_whitespace().any(|a| a == e);
+            if has("left") && has("right") {
+                el = el.w_full();
+            }
+            if has("top") && has("bottom") {
+                el = el.h_full();
+            }
+        }
         match r.props.get("width").and_then(Length::parse) {
             Some(Length::Px(w)) => el = el.w(px(w)).flex_shrink_0(),
             Some(Length::Percent(f)) => el = el.w(relative(f / 100.0)),
