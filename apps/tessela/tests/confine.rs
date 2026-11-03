@@ -9,6 +9,7 @@
 #![cfg(target_os = "linux")]
 
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -22,6 +23,23 @@ trust = "confined"
 [surfaces.window]
 entry = "src/window.tsx"
 capabilities = ["provider:files"]
+"#;
+
+const WITH_PROVIDER: &str = r#"
+name = "probe"
+trust = "confined"
+
+[surfaces]
+
+[plugins.probe]
+command = ["./provider.sh"]
+services = ["probe"]
+
+[provider]
+name = "probe"
+
+[provider.permissions."probe.read"]
+title = "see"
 "#;
 
 struct World {
@@ -234,24 +252,7 @@ fn what_a_guest_that_took_over_the_process_cannot_do() {
 /// with, but all the rest it can.
 #[test]
 fn what_a_provider_of_its_own_cannot_do() {
-    let w = World::new(
-        r#"
-name = "probe"
-trust = "confined"
-
-[surfaces]
-
-[plugins.probe]
-command = ["./provider.sh"]
-services = ["probe"]
-
-[provider]
-name = "probe"
-
-[provider.permissions."probe.read"]
-title = "see"
-"#,
-    );
+    let w = World::new(WITH_PROVIDER);
     let data = w.path("home/.local/state/tessela/.data/probe");
     // Nothing to do with the app, and readable from here: see below.
     let mut stranger = Command::new("sleep").arg("60").env("A_SECRET", "of theirs").spawn().unwrap();
@@ -328,6 +329,26 @@ exec sleep 60
     assert!(attempts.lines().any(|l| l == "works: project-read"), "{attempts}");
     assert!(!w.path("home/put-there").exists());
     assert_eq!(std::fs::read_to_string(w.path("home/.local/state/tessela/other/state.json")).unwrap(), "a secret\n");
+}
+
+/// Ctrl-C reaches the whole group, the half outside included. What the provider
+/// started has to go with it, which only stopping its group does, and the run dies
+/// of the signal rather than of having lost its other half.
+#[test]
+fn a_signal_for_the_group_stops_the_provider_and_what_it_started() {
+    let w = World::new(WITH_PROVIDER);
+    let data = w.path("home/.local/state/tessela/.data/probe");
+    let provider = w.path("apps/probe/provider.sh");
+    write(&provider, &format!("#!/bin/sh\nsleep 300 &\necho $! > {}/child.tmp\nmv {0}/child.tmp {0}/child\nexec sleep 300\n", data.display()));
+    std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut run = w.command().args(["--headless", "--seconds", "60"]).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn().unwrap();
+    wait_for("the provider's child", || data.join("child").exists());
+    let child = std::fs::read_to_string(data.join("child")).unwrap().trim().to_string();
+    assert!(Path::new("/proc").join(&child).exists());
+    Command::new("kill").args(["-INT", "--", &format!("-{}", run.id())]).status().unwrap();
+    let status = run.wait().unwrap();
+    assert_eq!(status.signal(), Some(libc::SIGINT), "{status}");
+    wait_for("the provider's child to go", || !Path::new("/proc").join(&child).exists());
 }
 
 #[test]

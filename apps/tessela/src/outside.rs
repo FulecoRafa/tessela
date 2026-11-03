@@ -27,7 +27,9 @@
 //! or what the user chose over it) and `{"plugins":{...}}`. The log the runner writes
 //! to is kept short from here, as it cannot be opened from inside.
 //!
-//! It ends when the pair closes, which the runner dying also does, stopping the plugins.
+//! It ends when the pair closes, which the runner dying also does, stopping the
+//! plugins. Signals for the whole group (Ctrl-C, a service manager) are the runner's to
+//! act on: it flushes its state and dies of them, and the pair closes then.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -38,7 +40,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Context as _;
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, unbounded};
 use serde_json::{Value, json};
 use tessela::desktop::Context;
 
@@ -94,7 +96,20 @@ pub fn start(project: &Project, offers: &Arc<Intents>, services: &Path, lock: Op
     }
 }
 
+/// Not ignoring: that would pass on to the plugins through exec, and they are
+/// stopped with one of these. A handler goes away there.
+extern "C" fn left_to_the_runner(_: libc::c_int) {}
+
 fn stay_outside(conn: UnixStream, project: &Project, offers: &Arc<Intents>, services: &Path) -> ! {
+    for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        // SAFETY: the handler does nothing.
+        unsafe {
+            // What started this asked for it to be ignored (nohup, `&` in a script).
+            if libc::signal(sig, left_to_the_runner as *const () as libc::sighandler_t) == libc::SIG_IGN {
+                libc::signal(sig, libc::SIG_IGN);
+            }
+        }
+    }
     #[cfg(target_os = "linux")]
     // SAFETY: a valid name, for the thread that is this process.
     unsafe {
@@ -145,6 +160,24 @@ fn stay_outside(conn: UnixStream, project: &Project, offers: &Arc<Intents>, serv
         });
     }
 
+    // Apart from the reading: delivering can take seconds, and the pair closing has
+    // to be heard meanwhile. One at a time, as there is one runner, which waits.
+    let (ask, asked) = bounded::<String>(1);
+    {
+        let (tell, offers) = (tell.clone(), offers.clone());
+        std::thread::spawn(move || {
+            for line in asked {
+                let done = serde_json::from_str::<Value>(&line).map_err(|e| e.to_string()).and_then(|req| {
+                    let name = req["name"].as_str().ok_or("missing name")?;
+                    offers.deliver_from_outside(name, &req["params"])
+                });
+                tell(match done {
+                    Ok(()) => json!({ "delivered": true }),
+                    Err(error) => json!({ "delivered": false, "error": error }),
+                });
+            }
+        });
+    }
     let mut lines = BufReader::new(conn);
     loop {
         let mut line = String::new();
@@ -152,14 +185,9 @@ fn stay_outside(conn: UnixStream, project: &Project, offers: &Arc<Intents>, serv
         if !matches!(read, Ok(n) if n > 0) || !line.ends_with('\n') {
             break;
         }
-        let asked = serde_json::from_str::<Value>(&line).map_err(|e| e.to_string()).and_then(|req| {
-            let name = req["name"].as_str().ok_or("missing name")?;
-            offers.deliver_from_outside(name, &req["params"])
-        });
-        tell(match asked {
-            Ok(()) => json!({ "delivered": true }),
-            Err(error) => json!({ "delivered": false, "error": error }),
-        });
+        if matches!(ask.try_send(line), Err(TrySendError::Full(_))) {
+            tell(json!({ "delivered": false, "error": "still delivering the last one" }));
+        }
     }
     plugins.stop();
     std::process::exit(0)
@@ -199,8 +227,13 @@ impl Relay {
 
     /// An intent of this app, delivered from outside. Waits, like delivering would.
     pub fn ask(&self, name: &str, params: &Value) -> Result<(), String> {
+        let line = json!({ "name": name, "params": params }).to_string();
+        // Longer would close the pair and end the app, for what is a refusal elsewhere.
+        if line.len() as u64 >= MAX_LINE {
+            return Err(format!("the parameters of '{name}' are too long"));
+        }
         let _one = self.asking.lock().unwrap();
-        writeln!(&self.conn, "{}", json!({ "name": name, "params": params })).map_err(|e| e.to_string())?;
+        writeln!(&self.conn, "{line}").map_err(|e| e.to_string())?;
         self.answers.1.recv().map_err(|e| e.to_string())?
     }
 
