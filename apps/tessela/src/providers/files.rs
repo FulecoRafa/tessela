@@ -85,9 +85,10 @@ fn places() -> Vec<Place> {
     out
 }
 
-/// Folders first, by name; hidden entries are left out.
-fn list(path: &Path) -> Listing {
-    let read = match std::fs::read_dir(path) {
+/// Folders first, by name; hidden entries are left out. Reads `real`, what the
+/// permission was asked about, and answers in the path the app knows it by.
+fn list(real: &Path, shown: &Path) -> Listing {
+    let read = match std::fs::read_dir(real) {
         Ok(read) => read,
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Listing::Denied,
         Err(e) => return Listing::Error { message: e.to_string() },
@@ -103,8 +104,8 @@ fn list(path: &Path) -> Listing {
             let meta = std::fs::metadata(e.path()).ok()?;
             let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
             Some(Entry {
+                path: shown.join(&name).to_string_lossy().into_owned(),
                 name,
-                path: e.path().to_string_lossy().into_owned(),
                 dir: meta.is_dir(),
                 size: meta.len(),
                 modified: modified.as_millis() as u64,
@@ -112,7 +113,7 @@ fn list(path: &Path) -> Listing {
         })
         .collect();
     entries.sort_by_key(|e| (!e.dir, e.name.to_lowercase()));
-    Listing::Ready { path: path.to_string_lossy().into_owned(), entries }
+    Listing::Ready { path: shown.to_string_lossy().into_owned(), entries }
 }
 
 fn open(path: &Path) -> std::io::Result<()> {
@@ -128,15 +129,16 @@ fn open(path: &Path) -> std::io::Result<()> {
         .map(drop)
 }
 
-/// What a permission is asked about: where the path really goes, so a link
-/// cannot lead out of a granted folder. A path that does not resolve asks as
-/// it is, so that a missing file answers no more than a forbidden one.
-fn scope(path: &Path) -> String {
-    path.canonicalize().unwrap_or_else(|_| path.to_path_buf()).to_string_lossy().into_owned()
+/// What a permission is asked about, and then what is acted on: where the path
+/// really goes, so a link cannot lead out of a granted folder, nor change between
+/// the question and the act. A path that does not resolve asks as it is, so that
+/// a missing file answers no more than a forbidden one.
+fn resolved(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn may_read(method: &str, path: &Path) -> bool {
-    broker::allowed("files", method, READ, READ_TITLE, &scope(path))
+fn may_read(method: &str, real: &Path) -> bool {
+    broker::allowed("files", method, READ, READ_TITLE, &real.to_string_lossy())
 }
 
 /// The system's folder chooser, on the desktop of the user.
@@ -196,7 +198,8 @@ pub fn run() -> anyhow::Result<()> {
         async move {
             let l = unblock(move || {
                 let path = expand(&a.path);
-                if may_read("list", &path) { list(&path) } else { Listing::Denied }
+                let real = resolved(&path);
+                if may_read("list", &real) { list(&real, &path) } else { Listing::Denied }
             })
             .await;
             if let Listing::Ready { path, .. } = &l {
@@ -212,11 +215,11 @@ pub fn run() -> anyhow::Result<()> {
     });
     svc.method("open", |a: PathArg| async move {
         unblock(move || {
-            let path = expand(&a.path);
-            if !may_read("open", &path) {
+            let real = resolved(&expand(&a.path));
+            if !may_read("open", &real) {
                 return Err(Error::msg("denied"));
             }
-            open(&path).map_err(|e| Error::msg(e.to_string()))
+            open(&real).map_err(|e| Error::msg(e.to_string()))
         })
         .await
     });
@@ -224,7 +227,7 @@ pub fn run() -> anyhow::Result<()> {
         unblock(|| {
             let chosen = choose_folder().map_err(|e| Error::msg(e.to_string()))?;
             let Some(chosen) = chosen else { return Ok(Value::Null) };
-            broker::grant("files", READ, &scope(Path::new(&chosen))).map_err(Error::msg)?;
+            broker::grant("files", READ, &resolved(Path::new(&chosen)).to_string_lossy()).map_err(Error::msg)?;
             Ok(Value::String(chosen))
         })
         .await
@@ -248,11 +251,33 @@ mod tests {
         std::fs::create_dir_all(dir.join("z-folder")).unwrap();
         std::fs::write(dir.join("a-file"), "hi").unwrap();
         std::fs::write(dir.join(".hidden"), "").unwrap();
-        let Listing::Ready { entries, .. } = list(&dir) else { panic!("not ready") };
+        let Listing::Ready { entries, .. } = list(&dir, &dir) else { panic!("not ready") };
         let names: Vec<_> = entries.iter().map(|e| (e.name.as_str(), e.dir, e.size)).collect();
         assert_eq!(names[0].0, "z-folder");
         assert_eq!(names[1], ("a-file", false, 2));
         assert_eq!(names.len(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_listing_reads_the_real_folder_and_answers_in_the_known_path() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("tessela-link-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        std::fs::create_dir_all(dir.join("other")).unwrap();
+        std::fs::write(dir.join("real/a"), "").unwrap();
+        std::fs::write(dir.join("other/b"), "").unwrap();
+        symlink(dir.join("real"), dir.join("link")).unwrap();
+        let link = dir.join("link");
+        let real = resolved(&link);
+        assert_eq!(real, dir.join("real").canonicalize().unwrap());
+        // Swapped after the question: what was asked about is what gets read.
+        std::fs::remove_file(&link).unwrap();
+        symlink(dir.join("other"), &link).unwrap();
+        let Listing::Ready { path, entries } = list(&real, &link) else { panic!("not ready") };
+        assert_eq!(path, link.to_string_lossy());
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, link.join("a").to_string_lossy());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -269,7 +294,8 @@ mod tests {
 
     #[test]
     fn a_missing_folder_is_an_error_and_the_tilde_is_home() {
-        assert!(matches!(list(Path::new("/no/such/folder")), Listing::Error { .. }));
+        let missing = Path::new("/no/such/folder");
+        assert!(matches!(list(missing, missing), Listing::Error { .. }));
         assert_eq!(expand("~"), home());
         assert_eq!(expand("~/x"), home().join("x"));
         assert_eq!(expand("/x"), PathBuf::from("/x"));
