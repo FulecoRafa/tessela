@@ -1,19 +1,12 @@
 # @tessela/kit
 
-The reusable part of adwaita-shell: what a bar, a launcher, a dock or a
-dashboard built on tessela can share. The shell's own code lives in `src/`.
-
-```toml
-# tessela.toml of any project
-themes = ["../adwaita-shell/kit/theme.toml"]
-
-[imports]
-kit = "../adwaita-shell/kit"
-```
+What a bar, a launcher, a dock, a dashboard or any other app built on tessela
+can share. It comes with tessela: a project imports it and declares nothing, and
+its theme is the first one merged, under the project's own.
 
 ```tsx
-import { AppTile } from "@kit/components/AppTile";
-import * as apps from "@kit/data/apps";
+import { AppTile } from "@tessela/kit/components/AppTile";
+import * as apps from "@tessela/kit/data/apps";
 ```
 
 ## Rules
@@ -34,5 +27,5 @@ import * as apps from "@kit/data/apps";
 | `components/` | `Icon` (Phosphor glyphs), `AppTile` (bar tile or labelled grid tile), `StatusIcon` (with badge), `Chip`, `Tag`, `Gauge`, `Clock`, `Divider`, `Menu` (dbusmenu-style, submenus), `Card` + `Level` (three sizes), `MediaPlayer` (cover, titles, player chips, a wavy progress line that moves in the renderer and seeks), `Workspaces`, `SearchField`, `ListRow`; for panels: `HangingPanel` (a surface hanging from a bar), `Toggle`, `ToggleCard`, `SectionTitle`, `Meter` + `LevelRow` (draggable level with icon and percent), `SelectRow`, `DisclosureRow` (row that opens in place), `ActionButton`, `RoundButton`, `NotificationCard` |
 | `widgets/` | `Tray`: StatusNotifierItems with their menus (capability `tray`) |
 | `data/` | `apps`: installed apps, search ranked by use, pins, launch, icon of a window class (`apps`, `apps:launch`, `state`); `tray` |
-| `lib/` | `bind` (static-or-reactive props), `format` (pt-BR dates, durations), `glyphs` (Phosphor fill), `failure` (a call's error as a sentence for a person: whose refusal it was and what can be done) |
+| `lib/` | `bind` (static-or-reactive props), `format` (pt-BR dates, durations, `shown` for names from outside), `glyphs` (Phosphor fill), `failure` (a call's error as a sentence for a person: whose refusal it was and what can be done) |
 | `theme.toml` | dark (Ayu Mirage) and light tokens |
