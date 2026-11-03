@@ -1085,16 +1085,17 @@ pub fn settings_client(args: impl Iterator<Item = String>) -> anyhow::Result<()>
     let change = |op: &str, value: Value| {
         request(&json!({ "op": op, "space": arg(1)?, "key": arg(2)?, "value": value, "layer": layer })).map_err(anyhow::Error::msg)
     };
+    let print = |v: &Value| println!("{}", serde_json::to_string_pretty(v).unwrap_or_default());
     match arg(0)? {
         "list" => {
             let state = state_to_show()?;
             if let Some(e) = state["settings_error"].as_str() {
                 anyhow::bail!("{e}");
             }
-            println!("{}", serde_json::to_string_pretty(&state["settings"])?);
+            print(&state["settings"]);
         }
-        "set" => drop(change("settings-set", serde_json::from_str(arg(3)?).context("the value is JSON: true, 3, \"dark\"")?)?),
-        "reset" => drop(change("settings-reset", Value::Null)?),
+        "set" => print(&change("settings-set", serde_json::from_str(arg(3)?).context("the value is JSON: true, 3, \"dark\"")?)?),
+        "reset" => print(&change("settings-reset", Value::Null)?),
         other => anyhow::bail!("unknown command '{other}'"),
     }
     Ok(())

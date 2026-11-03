@@ -11,6 +11,18 @@ name = "plain"
 
 [surfaces.window]
 entry = "src/window.tsx"
+
+[[settings]]
+title = "Plain"
+schema = "settings.schema.toml"
+"#;
+
+const SCHEMA: &str = r#"
+[[field]]
+key = "loud"
+title = "Loud"
+type = "bool"
+default = false
 "#;
 
 const WINDOW: &str = r#"
@@ -44,6 +56,7 @@ impl World {
         std::fs::create_dir_all(dir.join("apps/plain/src")).unwrap();
         std::fs::create_dir_all(dir.join("state/tessela")).unwrap();
         std::fs::write(dir.join("apps/plain/tessela.toml"), MANIFEST).unwrap();
+        std::fs::write(dir.join("apps/plain/settings.schema.toml"), SCHEMA).unwrap();
         std::fs::write(dir.join("apps/plain/src/window.tsx"), WINDOW).unwrap();
         Self { dir, children: Vec::new() }
     }
@@ -181,4 +194,20 @@ fn a_real_mistake_still_is_one() {
         let o = w.run(args);
         assert!(!o.status.success(), "{args:?}: {}", out(&o));
     }
+}
+
+#[test]
+fn settings_answers_like_permissions_does() {
+    let mut w = World::new();
+    w.broker();
+    let answered = |o: &Output| {
+        assert!(o.status.success(), "{}", err(o));
+        let reply: serde_json::Value = serde_json::from_str(&out(o)).unwrap();
+        assert_eq!(reply["ok"], true);
+    };
+    answered(&w.run(&["settings", "set", "plain", "loud", "true"]));
+    answered(&w.run(&["settings", "reset", "plain", "loud"]));
+    let o = w.run(&["settings", "set", "plain", "nope", "1"]);
+    assert!(!o.status.success(), "{}", out(&o));
+    assert_eq!(out(&o), "");
 }
