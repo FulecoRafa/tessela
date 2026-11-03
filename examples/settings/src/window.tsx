@@ -39,7 +39,10 @@ function Control(p: { space: string; field: Field }) {
   const submit = (v: unknown) => {
     refused.set(null);
     permissions.setSetting(space, field.key, v, (r) => {
-      if (!r.ok) refused.set({ id, why: `Não foi salvo: ${r.error}` });
+      if (r.ok) return;
+      log(`setting ${id} not saved: ${r.error}`);
+      const fits = !(r.error ?? "").includes("does not take");
+      refused.set({ id, why: fits ? "Não foi salvo. Tente de novo em instantes." : "Não foi salvo: este campo não aceita esse valor." });
     });
   };
   return (
@@ -146,17 +149,30 @@ function Activity() {
   );
 }
 
+// A store is opened again each time it is needed: moving a broken one away is
+// all it takes, with nothing to restart.
+const moveAway = (file: string | null | undefined, lost: string) =>
+  `O arquivo pode estar danificado${file ? `: ${file}` : ""}. Para recomeçar, mova-o para outro lugar; ${lost}`;
+
+let lastLogged = "";
+
 function Problems() {
   const p = permissions.problems();
+  // Its own words, with the cause, are for the log. Once: this runs on every change.
+  const details = [p.permissions, p.settings].filter(Boolean).join("; ");
+  if (details !== lastLogged) {
+    lastLogged = details;
+    if (details) log(`broker stores: ${details}`);
+  }
   const lines = [
-    p.permissions ? `As permissões não puderam ser lidas, e o que depende delas está sendo negado. ${p.permissions}` : "",
-    p.settings ? `As configurações não puderam ser lidas: os apps seguem nos valores padrão, e nada do que mudar aqui será salvo. ${p.settings}` : "",
+    p.permissions ? `As decisões de permissão não puderam ser lidas, então todo pedido de um app está sendo negado sem perguntar. ${moveAway(p.permissionsFile, "as decisões guardadas nele se perdem.")}` : "",
+    p.settings ? `As configurações não puderam ser lidas: os apps seguem nos valores padrão, e nada do que mudar aqui será salvo. ${moveAway(p.settingsFile, "o que estava configurado nele se perde.")}` : "",
     p.truncated ? "Há dados demais para mostrar: parte da atividade, das permissões ou das configurações ficou de fora." : "",
   ].filter((l) => l !== "");
   if (lines.length === 0) return null;
   return (
     <Box direction="column" gap={6} padding={[10, 12]} radius={12} bg="$raised" border="$red">
-      {lines.map((l) => <Label key={l} text={l} size={12} color="$textBright" wrap lines={4} maxWidth={530} />)}
+      {lines.map((l) => <Label key={l} text={l} size={12} color="$textBright" wrap lines={6} maxWidth={530} />)}
     </Box>
   );
 }

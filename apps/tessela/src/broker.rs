@@ -42,7 +42,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
-use crossbeam_channel::{Receiver, Sender, bounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 use rusqlite::{Connection, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -82,6 +82,8 @@ const PUBLISH_EVERY: Duration = Duration::from_millis(50);
 const SURFACE_STARTS_WITHIN: Duration = Duration::from_secs(10);
 /// A client's patience with anything but the user.
 const REPLY_WITHIN: Duration = Duration::from_secs(10);
+/// How soon a broken store that was fixed by hand is noticed.
+const BROKEN_STORE_TRIED_EVERY: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 3000 });
 
 fn tessela_runtime() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("tessela")
@@ -451,7 +453,15 @@ impl Broker {
         let broker = Arc::new(Self { token: Default::default(), inner: Mutex::new(Inner::new(dir)), catalog: Mutex::new(None), changed: bounded(1) });
         let publisher = broker.clone();
         std::thread::Builder::new().name("broker-publish".into()).spawn(move || {
-            while publisher.changed.1.recv().is_ok() {
+            loop {
+                // Fixing a store is moving a file, and nothing tells us of that:
+                // what Settings says about it would stay after it stopped being true.
+                match publisher.changed.1.recv_timeout(BROKEN_STORE_TRIED_EVERY) {
+                    Ok(()) => {}
+                    Err(RecvTimeoutError::Timeout) if publisher.inner.lock().unwrap().store_fixed() => {}
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
                 let catalog = publisher.catalog();
                 publisher.inner.lock().unwrap().tell_watchers(&catalog);
                 std::thread::sleep(PUBLISH_EVERY);
@@ -484,6 +494,9 @@ struct Inner {
     /// it, says why, and works again once it is fixed.
     db: Option<Db>,
     settings: Option<Store>,
+    /// As the watchers were last told.
+    db_broken: bool,
+    settings_broken: bool,
     pending: Vec<Pending>,
     next_id: u64,
     watchers: Vec<Watcher>,
@@ -495,7 +508,11 @@ struct Inner {
 
 impl Inner {
     fn new(dir: PathBuf) -> Self {
-        Self { dir, db: None, settings: None, pending: Vec::new(), next_id: 0, watchers: Vec::new(), surfaces_started: HashMap::new(), answer_within: ANSWER_WITHIN }
+        Self { dir, db: None, settings: None, db_broken: false, settings_broken: false, pending: Vec::new(), next_id: 0, watchers: Vec::new(), surfaces_started: HashMap::new(), answer_within: ANSWER_WITHIN }
+    }
+
+    fn store_fixed(&mut self) -> bool {
+        (self.db_broken && self.db().is_ok()) || (self.settings_broken && self.settings().is_ok())
     }
 
     fn db(&mut self) -> anyhow::Result<&Db> {
@@ -544,15 +561,23 @@ impl Inner {
                 state["grants"] = grants.into();
                 state["trace"] = trace.into();
             }
-            Err(e) => state["permissions_error"] = format!("{e:#}").into(),
+            Err(e) => {
+                state["permissions_error"] = format!("{e:#}").into();
+                state["permissions_file"] = self.dir.join("permissions.db").to_string_lossy().into();
+            }
         }
         match self.settings().and_then(|s| Ok((s.described(&catalog.tabs)?, s.left_behind(&catalog.apps)?))) {
             Ok((described, left_behind)) => {
                 state["settings"] = described.into();
                 state["left_behind"] = left_behind.into();
             }
-            Err(e) => state["settings_error"] = format!("{e:#}").into(),
+            Err(e) => {
+                state["settings_error"] = format!("{e:#}").into();
+                state["settings_file"] = self.dir.join("settings.db").to_string_lossy().into();
+            }
         }
+        self.db_broken = state["permissions_error"].is_string();
+        self.settings_broken = state["settings_error"].is_string();
         fit(state)
     }
 
@@ -1530,20 +1555,40 @@ mod tests {
         let state = b.state(&Catalog::default());
         assert_eq!(state["grants"].as_array().unwrap().len(), 1);
         assert!(state["settings_error"].as_str().unwrap().starts_with("settings.db"));
+        // Whoever reads this has to know which file to move away.
+        assert_eq!(state["settings_file"], dir.join("settings.db").to_string_lossy().as_ref());
         assert!(state["permissions_error"].is_null());
+        assert!(state["permissions_file"].is_null());
         assert!(b.settings_of(&[], "files")["settings_error"].is_string());
         // Fixed, it works without a new broker.
         std::fs::remove_file(dir.join("settings.db")).unwrap();
-        assert!(b.state(&Catalog::default())["settings_error"].is_null());
+        let state = b.state(&Catalog::default());
+        assert!(state["settings_error"].is_null());
+        assert!(state["settings_file"].is_null());
 
         let dir = self::dir("broken-permissions");
         std::fs::write(dir.join("permissions.db"), [7u8; 8192]).unwrap();
-        let mut b = Inner::new(dir);
+        let mut b = Inner::new(dir.clone());
         assert!(format!("{:#}", b.db().err().unwrap()).contains("not a database"));
         let state = b.state(&Catalog::default());
         assert!(state["permissions_error"].as_str().unwrap().starts_with("permissions.db"));
+        assert_eq!(state["permissions_file"], dir.join("permissions.db").to_string_lossy().as_ref());
         assert!(state["settings_error"].is_null());
         assert!(b.settings().is_ok());
+    }
+
+    #[test]
+    fn a_store_moved_away_stops_being_told_as_broken_with_nobody_asking() {
+        let dir = self::dir("fixed-by-hand");
+        std::fs::write(dir.join("permissions.db"), [7u8; 8192]).unwrap();
+        let b = Broker::new(dir.clone()).unwrap();
+        let watcher = open(&b, json!({ "op": "watch" }));
+        watcher.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut told = BufReader::new(watcher).lines().map(|l| serde_json::from_str::<Value>(&l.unwrap()).unwrap());
+        assert!(told.next().unwrap()["permissions_error"].is_string());
+        std::fs::remove_file(dir.join("permissions.db")).unwrap();
+        // Nothing here calls publish: the read timing out is what it was without the fix.
+        assert!(told.next().unwrap()["permissions_error"].is_null());
     }
 
     #[test]

@@ -13,7 +13,15 @@ export const grants = () => broker.subscribe<Grant[]>("grants")() ?? [];
 export const leftBehind = () => broker.subscribe<LeftBehind[]>("leftBehind")() ?? [];
 export const trace = () => broker.subscribe<TraceEntry[]>("trace")() ?? [];
 /** What the broker could not read or send: without it, an empty list looks like an answer. */
-export interface Problems { permissions?: string | null; settings?: string | null; truncated?: boolean }
+export interface Problems {
+  /** The system's words, for the log. */
+  permissions?: string | null;
+  /** Which file it is about. */
+  permissionsFile?: string | null;
+  settings?: string | null;
+  settingsFile?: string | null;
+  truncated?: boolean;
+}
 export const problems = () => broker.subscribe<Problems>("problems")() ?? {};
 const titles = () => broker.subscribe<Record<string, Record<string, string>>>("titles")() ?? {};
 

@@ -78,7 +78,8 @@ pub fn run() -> anyhow::Result<()> {
         titles.publish(s["titles"].clone());
         settings.publish(s["settings"].clone());
         left_behind.publish(s["left_behind"].clone());
-        problems.publish(json!({ "permissions": s["permissions_error"], "settings": s["settings_error"], "truncated": s["truncated"] == true }));
+        problems.publish(json!({ "permissions": s["permissions_error"], "permissionsFile": s["permissions_file"],
+                                 "settings": s["settings_error"], "settingsFile": s["settings_file"], "truncated": s["truncated"] == true }));
     })?;
     svc.run(async {
         loop {
