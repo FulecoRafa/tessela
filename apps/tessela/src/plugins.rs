@@ -12,7 +12,7 @@
 //! and devtools can tell which are up. A relative program path with a `/`
 //! (`services/target/release/x`) is inside the project.
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -26,6 +26,9 @@ use crate::project::PluginConfig;
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// Running at least this long resets the backoff.
 const HEALTHY: Duration = Duration::from_secs(10);
+/// Of a line a plugin prints, what reaches the log. It may print anything: this
+/// is what is kept in memory for it.
+const MAX_LINE: u64 = 64 * 1024;
 
 /// What devtools shows per plugin.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -96,12 +99,30 @@ fn spawn(name: &str, cfg: &PluginConfig, root: &Path, services: &Path) -> std::i
     {
         let name = name.to_string();
         thread::spawn(move || {
-            for line in BufReader::new(stream).lines().map_while(Result::ok) {
-                log::info!(target: "tessela::plugin", "[{name}] {line}");
-            }
+            each_line(stream, |line| log::info!(target: "tessela::plugin", "[{name}] {line}"));
         });
     }
     Ok(child)
+}
+
+/// A plugin's output, until it closes it. Whatever it prints: a line that is too
+/// long is cut and one that is not text is shown as it can be, because stopping
+/// here would leave it blocked on a full pipe.
+fn each_line(stream: impl Read, mut each: impl FnMut(&str)) {
+    let mut stream = BufReader::new(stream);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if !matches!((&mut stream).take(MAX_LINE).read_until(b'\n', &mut line), Ok(1..)) {
+            return;
+        }
+        if line.last() == Some(&b'\n') {
+            line.pop();
+        } else if stream.skip_until(b'\n').is_err() {
+            return;
+        }
+        each(&String::from_utf8_lossy(&line));
+    }
 }
 
 impl Plugins {
@@ -252,6 +273,20 @@ pub fn services_up(names: &[String], dir: &Path) -> Vec<(String, bool)> {
 mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn whatever_a_plugin_prints_does_not_stop_the_reading() {
+        let mut out = b"one\n\xffnot text\n".to_vec();
+        out.extend(vec![b'x'; MAX_LINE as usize * 3]);
+        out.extend(b"\nafter\nno newline");
+        let mut lines = Vec::new();
+        each_line(&out[..], |l| lines.push(l.to_string()));
+        assert_eq!(lines.len(), 5, "{:?}", lines.iter().map(String::len).collect::<Vec<_>>());
+        assert_eq!(lines[0], "one");
+        assert_eq!(lines[1], "\u{fffd}not text");
+        assert_eq!(lines[2].len(), MAX_LINE as usize);
+        assert_eq!(&lines[3..], ["after", "no newline"]);
+    }
 
     fn temp(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("tessela-plugins-{tag}-{}", std::process::id()));
