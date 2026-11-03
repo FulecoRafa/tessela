@@ -26,15 +26,6 @@ function Row(p: { title: string; children: Child }) {
 
 function Control(p: { space: string; field: Field }) {
   const { space, field } = p;
-  const set = (v: unknown) => permissions.setSetting(space, field.key, v);
-  if (field.type === "bool") return <Toggle checked={field.value === true} onToggle={set} />;
-  if (field.type === "choice") {
-    return (
-      <Box wrap gap={6} minWidth={0}>
-        {field.options.map((o) => <ActionButton key={o} label={field.labels?.[o] ?? o} primary={o === field.value} onClick={() => set(o)} />)}
-      </Box>
-    );
-  }
   const id = `${space}/${field.key}`;
   const submit = (v: unknown) => {
     refused.set(null);
@@ -45,6 +36,29 @@ function Control(p: { space: string; field: Field }) {
       refused.set({ id, why: fits ? "Não foi salvo. Tente de novo em instantes." : "Não foi salvo: este campo não aceita esse valor." });
     });
   };
+  // Below the control: above it, a field would be drawn anew and lose what was typed.
+  const said = () => {
+    const r = refused();
+    return r?.id === id ? <Label text={r.why} size={11} color="$red" wrap lines={3} maxWidth={220} /> : null;
+  };
+  if (field.type === "bool") {
+    return (
+      <Box direction="column" gap={4} align="end" minWidth={0}>
+        <Toggle checked={field.value === true} onToggle={submit} />
+        {said}
+      </Box>
+    );
+  }
+  if (field.type === "choice") {
+    return (
+      <Box direction="column" gap={4} minWidth={0}>
+        <Box wrap gap={6} minWidth={0}>
+          {field.options.map((o) => <ActionButton key={o} label={field.labels?.[o] ?? o} primary={o === field.value} onClick={() => submit(o)} />)}
+        </Box>
+        {said}
+      </Box>
+    );
+  }
   return (
     <Box direction="column" gap={4} width={220}>
       <Input
@@ -60,11 +74,7 @@ function Control(p: { space: string; field: Field }) {
           else refused.set({ id, why: "Digite um número, como 12 ou 1.5" });
         }}
       />
-      {/* Below the field: above it, the field would be drawn anew and lose what was typed. */}
-      {() => {
-        const r = refused();
-        return r?.id === id ? <Label text={r.why} size={11} color="$red" wrap lines={3} maxWidth={220} /> : null;
-      }}
+      {said}
     </Box>
   );
 }
@@ -142,7 +152,7 @@ function Activity() {
             permissions.decisionText(t.decision),
             t.waited > 0 ? `esperou ${(t.waited / 1000).toFixed(1)}s` : "",
           ].filter(Boolean).join(" · ")}
-          maxWidth={560}
+          wrap
         />
       ))}
     </Box>
