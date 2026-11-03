@@ -971,6 +971,19 @@ fn chain_join(calls: &mut [Value], trace: &[Value], waiting: &[Value], now: i64)
     }
 }
 
+/// With no broker to ask, whether a call was decided is not known. That is not
+/// the same as a call that had nothing to decide.
+fn chain_not_known(calls: &mut [Value], why: &str) {
+    for c in calls.iter_mut().filter(|c| !c["provider"].is_null() && c["permission"].is_null() && !runs_an_intent(c)) {
+        c["permission"] = json!({ "decision": why });
+    }
+}
+
+/// Starting an intent asks no one: an app can only start what it declared.
+fn runs_an_intent(c: &Value) -> bool {
+    c["provider"] == "intents" && c["method"] == "run"
+}
+
 fn duration(millis: i64) -> String {
     if millis < 1000 { format!("{millis}ms") } else { format!("{:.1}s", millis as f64 / 1000.0) }
 }
@@ -989,6 +1002,10 @@ fn chain_line(c: &Value, now: i64) -> String {
     }
     let p = &c["permission"];
     let decision = match p["decision"].as_str() {
+        // Before any row: the broker that refused this one kept none, and an
+        // older row for the same method would pass for its decision.
+        _ if text("result").starts_with("denied/broker") => "the broker gave no answer, so nothing was decided".to_string(),
+        None if runs_an_intent(c) => "no permission to ask".to_string(),
         None => "no broker decision".to_string(),
         Some(d) => {
             let waited = p["waited"].as_i64().unwrap_or(0);
@@ -1405,8 +1422,11 @@ pub fn client(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
                     b["waiting"].as_array().map_or(&[], Vec::as_slice),
                     now,
                 ),
-                Ok(None) => println!("(no broker running: decisions not shown)"),
-                Err(_) => {}
+                Ok(None) => {
+                    println!("(no broker running: decisions not shown)");
+                    chain_not_known(&mut calls, "decision not known, no broker running");
+                }
+                Err(_) => chain_not_known(&mut calls, "decision not known, the broker cannot say"),
             }
             for c in &calls {
                 println!("{}", chain_line(c, now));
@@ -1611,6 +1631,33 @@ mod tests {
         assert!(whole.contains("→ notes.index: allowed →"), "{whole}");
         let scoped = line(json!({ "permission": "notes.read", "scope": "casa", "decision": "denied", "waited": 1500 }));
         assert!(scoped.contains("→ notes.read casa: denied, waited 1.5s →"), "{scoped}");
+    }
+
+    #[test]
+    fn a_dead_broker_is_not_a_call_with_nothing_to_decide() {
+        let call = |provider: &str, method: &str, result: &str| {
+            json!({ "t": 1.0, "surface": "window", "provider": provider, "method": method, "args": "{}", "at": 0, "done": 2, "ok": result.is_empty(),
+                    "result": result, "ms": 0 })
+        };
+        let dead = chain_line(&call("notes", "list", "denied/broker: notes.read"), 0);
+        assert!(dead.contains("→ the broker gave no answer, so nothing was decided → ERROR denied/broker: notes.read"), "{dead}");
+        assert!(!dead.contains("no broker decision"), "{dead}");
+
+        let mut stale = call("files", "list", "denied/broker: files.read");
+        stale["permission"] = json!({ "permission": "files.read", "scope": "/x", "decision": "allowed" });
+        assert!(chain_line(&stale, 0).contains("the broker gave no answer"), "not an older row's word");
+
+        let intent = chain_line(&call("intents", "run", ""), 0);
+        assert!(intent.contains("→ no permission to ask → ok"), "{intent}");
+
+        let quiet = chain_line(&call("files", "stat", ""), 0);
+        assert!(quiet.contains("→ no broker decision → ok"), "{quiet}");
+
+        let mut calls = [call("files", "stat", ""), call("intents", "run", ""), json!({ "t": 1.0, "surface": "window" })];
+        chain_not_known(&mut calls, "decision not known, no broker running");
+        assert!(chain_line(&calls[0], 0).contains("→ decision not known, no broker running → ok"));
+        assert!(chain_line(&calls[1], 0).contains("→ no permission to ask → ok"));
+        assert!(calls[2]["permission"].is_null());
     }
 
     #[test]
