@@ -27,6 +27,8 @@
 //! `{"op":"refused","app","provider","method","permission","scope","why"}`,
 //! `{"op":"settings-watch","app"}`, `{"op":"settings-set","space","key","value","layer"}`,
 //! `{"op":"settings-reset","space","key","layer"}`.
+//! A connection stays open until its answer: closing it, or only its sending
+//! half, withdraws the question.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
@@ -50,6 +52,14 @@ const MAX_REQUEST: u64 = 64 << 10;
 const ANSWER_WITHIN: Duration = Duration::from_secs(120);
 /// One app cannot bury the user in requests.
 const MAX_PENDING_PER_APP: usize = 8;
+/// Those waiting on them, who joined one included: each is a thread and a socket here.
+const MAX_WAITERS_PER_APP: usize = 16;
+/// How often someone waiting for the user is checked to be still there.
+const STILL_THERE_EVERY: Duration = Duration::from_millis(200);
+/// Whatever the descriptors allow, up to this.
+const MAX_CONNECTIONS: usize = 512;
+/// To say what it wants; one that says nothing is not worth a thread.
+const READ_WITHIN: Duration = Duration::from_secs(5);
 const TRACE_KEPT: i64 = 2000;
 const TRACE_SHOWN: i64 = 200;
 /// How long the installed apps' settings schemas are taken as read.
@@ -401,6 +411,20 @@ impl Inner {
         true
     }
 
+    /// Someone who asked has left. With nobody else waiting, the question leaves
+    /// too: it stops being shown, and no answer gets saved for no one.
+    fn withdraw(&mut self, id: u64, who: &Sender<bool>) {
+        let Some(at) = self.pending.iter().position(|p| p.id == id) else { return };
+        let waiters = &mut self.pending[at].waiters;
+        let left = waiters.iter().position(|w| w.reply.same_channel(who)).map(|i| waiters.remove(i));
+        if waiters.is_empty() {
+            self.pending.remove(at);
+        }
+        if let Some(w) = left {
+            self.trace_waited(&w.ask, "asker gone", (now() - w.asked).max(0));
+        }
+    }
+
     /// Whether it falls to the caller to start Settings, with `surface`: none is
     /// there, one that has gone included, and none was just started.
     fn claim_surface(&mut self) -> bool {
@@ -445,7 +469,7 @@ fn confined(app: &str) -> bool {
     Project::installed().into_iter().find(|p| p.name == app).is_none_or(|p| p.trust == Trust::Confined)
 }
 
-fn check(broker: &Broker, ask: Ask) -> anyhow::Result<bool> {
+fn check(broker: &Broker, ask: Ask, conn: &UnixStream) -> anyhow::Result<bool> {
     let refused = |why: &str| {
         broker.inner.lock().unwrap().trace(&ask, why);
         false
@@ -465,10 +489,15 @@ fn check(broker: &Broker, ask: Ask) -> anyhow::Result<bool> {
             broker.publish();
             return Ok(allow);
         }
+        let waiting: usize = b.pending.iter().filter(|p| p.ask.app == ask.app).map(|p| p.waiters.len()).sum();
+        if waiting >= MAX_WAITERS_PER_APP {
+            b.trace(&ask, "too many requests");
+            return Ok(false);
+        }
         // The same question from a window and its widget is one question.
         let same = |p: &&mut Pending| p.ask.app == ask.app && p.ask.provider == ask.provider && p.ask.permission == ask.permission && p.ask.scope == ask.scope;
         if let Some(p) = b.pending.iter_mut().find(|p| same(p)) {
-            p.waiters.push(Waiter { ask: ask.clone(), asked: now(), reply: tx });
+            p.waiters.push(Waiter { ask: ask.clone(), asked: now(), reply: tx.clone() });
             (p.id, false)
         } else {
             if b.pending.iter().filter(|p| p.ask.app == ask.app).count() >= MAX_PENDING_PER_APP {
@@ -478,7 +507,7 @@ fn check(broker: &Broker, ask: Ask) -> anyhow::Result<bool> {
             let start_surface = b.claim_surface();
             b.next_id += 1;
             let id = b.next_id;
-            let first = Waiter { ask: ask.clone(), asked: now(), reply: tx };
+            let first = Waiter { ask: ask.clone(), asked: now(), reply: tx.clone() };
             b.pending.push(Pending { id, ask: ask.clone(), waiters: vec![first] });
             (id, start_surface)
         }
@@ -493,12 +522,21 @@ fn check(broker: &Broker, ask: Ask) -> anyhow::Result<bool> {
         }
         broker.publish();
     }
-    match rx.recv_timeout(ANSWER_WITHIN) {
-        Ok(allow) => Ok(allow),
-        Err(_) => {
-            broker.inner.lock().unwrap().settle(id, false, "unanswered");
-            broker.publish();
-            Ok(false)
+    let asked = Instant::now();
+    loop {
+        match rx.recv_timeout(STILL_THERE_EVERY) {
+            Ok(allow) => return Ok(allow),
+            Err(_) if gone(conn) => {
+                broker.inner.lock().unwrap().withdraw(id, &tx);
+                broker.publish();
+                return Ok(false);
+            }
+            Err(_) if asked.elapsed() >= ANSWER_WITHIN => {
+                broker.inner.lock().unwrap().settle(id, false, "unanswered");
+                broker.publish();
+                return Ok(false);
+            }
+            Err(_) => {}
         }
     }
 }
@@ -531,7 +569,7 @@ fn feed(broker: &Broker, conn: &Arc<UnixStream>, rx: &Receiver<Arc<str>>) {
 fn answer(broker: &Broker, req: &Value, conn: &Arc<UnixStream>) -> anyhow::Result<Option<Value>> {
     let text = |k: &str| req[k].as_str().unwrap_or_default();
     Ok(Some(match text("op") {
-        "check" => json!({ "allow": check(broker, serde_json::from_value(req.clone())?)? }),
+        "check" => json!({ "allow": check(broker, serde_json::from_value(req.clone())?, conn)? }),
         // What the user chose in the system's own picker (see files.pick).
         "grant" => {
             let ask = Ask {
@@ -645,6 +683,7 @@ fn answer(broker: &Broker, req: &Value, conn: &Arc<UnixStream>) -> anyhow::Resul
 
 fn serve_conn(broker: Arc<Broker>, conn: UnixStream) {
     let conn = Arc::new(conn);
+    let _ = conn.set_read_timeout(Some(READ_WITHIN));
     let _ = conn.set_write_timeout(Some(WRITE_WITHIN));
     let mut line = String::new();
     if BufReader::new(&*conn).take(MAX_REQUEST).read_line(&mut line).is_err() {
@@ -659,6 +698,15 @@ fn serve_conn(broker: Arc<Broker>, conn: UnixStream) {
         Err(e) => json!({ "error": format!("{e:#}") }),
     };
     let _ = writeln!(&*conn, "{reply}");
+}
+
+/// As many as the descriptors allow, with some left for what the broker opens itself.
+fn max_connections() -> usize {
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: a valid place for the answer.
+    let known = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } == 0;
+    let descriptors = if known { limit.rlim_cur as usize } else { 256 };
+    descriptors.saturating_sub(64).clamp(8, MAX_CONNECTIONS)
 }
 
 /// `tessela broker`. Exits quietly if another one holds the lock.
@@ -688,10 +736,31 @@ pub fn run() -> anyhow::Result<()> {
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path).with_context(|| path.display().to_string())?;
     log::info!("broker: listening on {}", path.display());
+    let max = max_connections();
+    let seats = Arc::new(());
     for conn in listener.incoming() {
-        let Ok(conn) = conn else { continue };
-        let broker = broker.clone();
-        std::thread::Builder::new().name("broker-conn".into()).spawn(move || serve_conn(broker, conn))?;
+        let conn = match conn {
+            Ok(conn) => conn,
+            Err(e) => {
+                log::warn!("broker: {e}");
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+        };
+        if Arc::strong_count(&seats) > max {
+            log::warn!("broker: more than {max} connections");
+            let _ = conn.set_nonblocking(true);
+            let _ = writeln!(&conn, "{}", json!({ "error": "broker: too many connections" }));
+            continue;
+        }
+        let (broker, seat) = (broker.clone(), seats.clone());
+        let started = std::thread::Builder::new().name("broker-conn".into()).spawn(move || {
+            let _seat = seat;
+            serve_conn(broker, conn);
+        });
+        if let Err(e) = started {
+            log::warn!("broker: {e}");
+        }
     }
     drop(lock);
     Ok(())
@@ -747,14 +816,15 @@ fn exchange(mut conn: UnixStream, req: &Value) -> Result<Value, String> {
     let within = if req["op"] == "check" { ANSWER_WITHIN + REPLY_WITHIN } else { REPLY_WITHIN };
     let _ = conn.set_read_timeout(Some(within));
     let _ = conn.set_write_timeout(Some(REPLY_WITHIN));
-    writeln!(conn, "{req}").map_err(|e| format!("broker: {e}"))?;
+    // A broker that refuses says why, and it may do so before this gets written.
+    let sent = writeln!(conn, "{req}");
     let mut line = String::new();
     BufReader::new(conn).take(16 << 20).read_line(&mut line).map_err(|e| match e.kind() {
         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => format!("broker: no answer within {}s", within.as_secs()),
         _ => format!("broker: {e}"),
     })?;
     if line.is_empty() {
-        return Err("broker: it closed the connection without answering".into());
+        return Err(sent.err().map_or("broker: it closed the connection without answering".into(), |e| format!("broker: {e}")));
     }
     let v: Value = serde_json::from_str(&line).map_err(|e| format!("broker: {e}"))?;
     match v["error"].as_str() {
@@ -923,6 +993,59 @@ mod tests {
             assert!(Instant::now() < deadline, "never: {what}");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    fn question() -> Value {
+        json!({ "op": "check", "app": "no-such-app", "provider": "files", "method": "list",
+                "permission": "files.read", "title": "Read", "scope": "/x" })
+    }
+
+    fn waiting(b: &Broker) -> usize {
+        b.inner.lock().unwrap().pending.iter().map(|p| p.waiters.len()).sum()
+    }
+
+    #[test]
+    fn an_asker_that_leaves_takes_its_question_along() {
+        let b = broker("leaves");
+        let asker = open(&b, question());
+        until("it asks", || waiting(&b) == 1);
+        let id = b.inner.lock().unwrap().pending[0].id;
+        drop(asker);
+        until("it leaves", || b.inner.lock().unwrap().pending.is_empty());
+        let late = reply(&open(&b, json!({ "op": "decide", "id": id, "decision": "always" })));
+        assert_eq!(late["error"], "no such request");
+        let mut i = b.inner.lock().unwrap();
+        assert_eq!(i.db().unwrap().lookup("no-such-app", "files.read", "/x").unwrap(), None);
+        assert_eq!(i.db().unwrap().recent(None).unwrap()[0]["decision"], "asker gone");
+    }
+
+    #[test]
+    fn a_question_stays_while_someone_still_waits_for_it() {
+        let b = broker("stays");
+        let (first, second) = (open(&b, question()), open(&b, question()));
+        until("both ask", || waiting(&b) == 2);
+        let id = b.inner.lock().unwrap().pending[0].id;
+        drop(first);
+        until("one leaves", || waiting(&b) == 1);
+        let decided = reply(&open(&b, json!({ "op": "decide", "id": id, "decision": "once" })));
+        assert_eq!(decided["ok"], true);
+        assert_eq!(reply(&second)["allow"], true);
+    }
+
+    #[test]
+    fn who_joins_a_question_counts_against_the_app() {
+        let b = broker("joiners");
+        let askers: Vec<UnixStream> = (0..MAX_WAITERS_PER_APP).map(|_| open(&b, question())).collect();
+        until("they all ask", || waiting(&b) == MAX_WAITERS_PER_APP);
+        assert_eq!(reply(&open(&b, question()))["allow"], false, "one too many gets its no at once");
+        assert_eq!(waiting(&b), MAX_WAITERS_PER_APP);
+        let mut other = question();
+        other["app"] = "no-such-other-app".into();
+        let other = open(&b, other);
+        until("another app is still heard", || waiting(&b) == MAX_WAITERS_PER_APP + 1);
+        drop(askers);
+        until("they leave", || waiting(&b) == 1);
+        drop(other);
     }
 
     #[test]
