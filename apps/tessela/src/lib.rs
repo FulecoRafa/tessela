@@ -330,43 +330,22 @@ fn run_gpui(
     };
     shell.images = Arc::new(move |src| images.resolve(src));
     shell.dev_placement = dev;
-    shell.scheme = Some(chosen_scheme(desktop.context.color_scheme()));
+    follow_scheme_setting(desktop.context.clone());
+    shell.scheme = Some(desktop.context.color_scheme());
     shell.inspector = devtools.map(|d| tessela::gpui::Inspector(d));
     app.run(shell)
 }
 
-/// The desktop's `colorScheme` setting, or what the system says while it is `auto`.
+/// The desktop's `colorScheme` setting goes over what the system says, for the
+/// shell and for `ctx.colorScheme()` alike.
 #[cfg(feature = "gpui")]
-fn chosen_scheme(system: crossbeam_channel::Receiver<String>) -> crossbeam_channel::Receiver<String> {
-    use std::sync::Mutex;
-    let (tx, rx) = crossbeam_channel::unbounded();
-    let last_system = Arc::new(Mutex::new(None::<String>));
-    let chosen = Arc::new(Mutex::new(None::<String>));
-    let (seen, forced, out) = (last_system.clone(), chosen.clone(), tx.clone());
-    let spawned = std::thread::Builder::new().name("scheme".into()).spawn(move || {
-        while let Ok(s) = system.recv() {
-            *seen.lock().unwrap() = Some(s.clone());
-            if forced.lock().unwrap().is_none() && out.send(s).is_err() {
-                return;
-            }
-        }
-    });
-    if let Err(e) = spawned {
-        log::warn!("scheme: {e}");
-    }
+fn follow_scheme_setting(context: Arc<tessela::desktop::Context>) {
     let watch = broker::watching(serde_json::json!({ "op": "settings-watch", "app": "" }), move |s| {
-        let setting = s["global"]["colorScheme"].as_str().filter(|v| *v != "auto").map(str::to_string);
-        let mut held = chosen.lock().unwrap();
-        if *held == setting {
-            return;
-        }
-        *held = setting.clone();
-        let _ = tx.send(settings::shown_scheme(setting, last_system.lock().unwrap().clone()));
+        context.choose_scheme(s["global"]["colorScheme"].as_str().filter(|v| *v != "auto").map(str::to_string));
     });
     if let Err(e) = watch {
         log::warn!("settings: {e}");
     }
-    rx
 }
 
 #[cfg(not(feature = "gpui"))]

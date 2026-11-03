@@ -121,12 +121,6 @@ fn read_schema(path: &Path) -> anyhow::Result<Vec<Field>> {
     parse(&crate::project::read_limited(path, MAX_SCHEMA)?)
 }
 
-/// What the shell draws: the setting, or the system's while it is `auto`, or the
-/// shell's own default until the system has said.
-pub fn shown_scheme(setting: Option<String>, system: Option<String>) -> String {
-    setting.or(system).unwrap_or_else(|| "dark".to_string())
-}
-
 /// What is stored for one key, the layer that wins first.
 type Held = Vec<(Value, String)>;
 
@@ -318,13 +312,6 @@ mod tests {
         let again = t[0].fields.clone();
         assert_eq!(declared_again(&t, "files", &again), Some("scheme"));
         assert_eq!(declared_again(&t, "other", &again), None);
-    }
-
-    #[test]
-    fn auto_before_the_system_has_said_is_the_shells_default() {
-        assert_eq!(shown_scheme(Some("light".into()), Some("dark".into())), "light");
-        assert_eq!(shown_scheme(None, Some("light".into())), "light");
-        assert_eq!(shown_scheme(None, None), "dark");
     }
 
     #[test]

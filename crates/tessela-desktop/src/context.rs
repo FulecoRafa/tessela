@@ -3,7 +3,7 @@
 //!
 //! ```tsx
 //! ctx.user, ctx.hostname, ctx.home, ctx.locale, ctx.desktop, ctx.surface
-//! ctx.colorScheme()        // "dark" | "light", follows the desktop portal
+//! ctx.colorScheme()        // "dark" | "light", the setting or the desktop portal
 //! ctx.screen()             // focused monitor, logical pixels (Hyprland)
 //! ctx.now("minute")        // a Date that ticks every minute (or "second")
 //! ```
@@ -11,7 +11,7 @@
 //! Static facts are read once, on first access. The reactive ones are
 //! topics: one background producer each, started by the first subscriber.
 
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Mutex, Once};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -26,8 +26,35 @@ pub struct Context {
     hyprland: Option<Arc<Hyprland>>,
     clock: Once,
     scheme: Once,
+    shown: Arc<Scheme>,
     js: String,
     luau: String,
+}
+
+/// The scheme shown: what was chosen, or the system's while nothing is, or
+/// dark until the system has said.
+struct Scheme {
+    topics: Arc<Topics>,
+    chosen: Mutex<Option<String>>,
+    system: Mutex<Option<String>>,
+}
+
+impl Scheme {
+    fn publish(&self) {
+        let chosen = self.chosen.lock().unwrap().clone();
+        let shown = chosen.or_else(|| self.system.lock().unwrap().clone());
+        self.topics.publish("colorScheme", json!(shown.as_deref().unwrap_or("dark")));
+    }
+
+    fn system_says(&self, scheme: &str) {
+        *self.system.lock().unwrap() = Some(scheme.to_string());
+        self.publish();
+    }
+
+    fn choose(&self, scheme: Option<String>) {
+        *self.chosen.lock().unwrap() = scheme;
+        self.publish();
+    }
 }
 
 /// "pt_BR.UTF-8" → "pt-BR".
@@ -75,7 +102,7 @@ fn read_scheme(proxy: &zbus::blocking::Proxy<'_>) -> Option<u32> {
     u32::try_from(inner).ok()
 }
 
-fn watch_scheme(topics: Arc<Topics>) {
+fn watch_scheme(shown: Arc<Scheme>) {
     let run = || -> zbus::Result<()> {
         let conn = zbus::blocking::Connection::session()?;
         let proxy = zbus::blocking::Proxy::new(
@@ -85,7 +112,7 @@ fn watch_scheme(topics: Arc<Topics>) {
             "org.freedesktop.portal.Settings",
         )?;
         let initial = read_scheme(&proxy).unwrap_or(0);
-        topics.publish("colorScheme", json!(scheme_name(initial)));
+        shown.system_says(scheme_name(initial));
         for msg in proxy.receive_signal("SettingChanged")? {
             let Ok((ns, key, value)) = msg
                 .body()
@@ -95,14 +122,14 @@ fn watch_scheme(topics: Arc<Topics>) {
             };
             if ns == "org.freedesktop.appearance" && key == "color-scheme" {
                 let v = u32::try_from(value).unwrap_or(0);
-                topics.publish("colorScheme", json!(scheme_name(v)));
+                shown.system_says(scheme_name(v));
             }
         }
         Ok(())
     };
     if let Err(e) = run() {
         log::warn!("context: no desktop portal ({e}); colorScheme stays dark");
-        topics.publish("colorScheme", json!("dark"));
+        shown.system_says("dark");
     }
 }
 
@@ -168,8 +195,14 @@ ctx = setmetatable({{}}, {{
 }})
 "#
         );
+        let topics = Topics::new();
         Self {
-            topics: Topics::new(),
+            shown: Arc::new(Scheme {
+                topics: topics.clone(),
+                chosen: Mutex::default(),
+                system: Mutex::default(),
+            }),
+            topics,
             hyprland,
             clock: Once::new(),
             scheme: Once::new(),
@@ -178,16 +211,25 @@ ctx = setmetatable({{}}, {{
         }
     }
 
-    /// "dark" or "light" now and on every change, for host code (the
-    /// renderer's theme). Starts the portal watcher if needed.
-    pub fn color_scheme(&self) -> crossbeam_channel::Receiver<String> {
-        let topics = self.topics.clone();
+    fn watch_system_scheme(&self) {
+        let shown = self.shown.clone();
         self.scheme.call_once(|| {
             thread::Builder::new()
                 .name("context-scheme".into())
-                .spawn(move || watch_scheme(topics))
+                .spawn(move || watch_scheme(shown))
                 .expect("spawn scheme watcher");
         });
+    }
+
+    /// What the user chose over the system's scheme; `None` follows the system.
+    pub fn choose_scheme(&self, scheme: Option<String>) {
+        self.shown.choose(scheme);
+    }
+
+    /// "dark" or "light" now and on every change, for host code (the
+    /// renderer's theme). Starts the portal watcher if needed.
+    pub fn color_scheme(&self) -> crossbeam_channel::Receiver<String> {
+        self.watch_system_scheme();
         let values = self.topics.listen("colorScheme");
         let (tx, rx) = crossbeam_channel::unbounded();
         thread::spawn(move || {
@@ -248,13 +290,7 @@ impl Module for Context {
                     self.topics.subscribe(cx, t)
                 }
                 "colorScheme" => {
-                    let topics = self.topics.clone();
-                    self.scheme.call_once(|| {
-                        thread::Builder::new()
-                            .name("context-scheme".into())
-                            .spawn(move || watch_scheme(topics))
-                            .expect("spawn scheme watcher");
-                    });
+                    self.watch_system_scheme();
                     self.topics.subscribe(cx, "colorScheme")
                 }
                 "screen" => match &self.hyprland {
@@ -300,5 +336,30 @@ mod tests {
         assert_eq!(scheme_name(1), "dark");
         assert_eq!(scheme_name(2), "light");
         assert_eq!(scheme_name(0), "dark");
+    }
+
+    #[test]
+    fn a_chosen_scheme_goes_over_the_system_for_every_reader() {
+        let context = Context::new(None);
+        let shown = context.topics.listen("colorScheme");
+        let next = || shown.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        context.shown.system_says("light");
+        assert_eq!(next(), "light");
+        context.choose_scheme(Some("dark".into()));
+        assert_eq!(next(), "dark");
+        // The system changes while the choice stands: nobody hears of it.
+        context.shown.system_says("dark");
+        context.shown.system_says("light");
+        assert!(shown.try_recv().is_err());
+        context.choose_scheme(None);
+        assert_eq!(next(), "light");
+    }
+
+    #[test]
+    fn nothing_chosen_nor_said_is_dark() {
+        let context = Context::new(None);
+        context.choose_scheme(None);
+        assert_eq!(context.topics.get("colorScheme"), "dark");
     }
 }
