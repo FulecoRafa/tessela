@@ -1110,9 +1110,15 @@ pub fn run() -> anyhow::Result<()> {
 }
 
 /// Nobody can reach it without its socket: the session ended, and its runtime
-/// folder went with it. Nothing else would ever end this process.
+/// folder went with it. Nothing else would ever end this process. Another socket
+/// at that path is another broker's, and has the same effect.
 fn end_when_gone(path: PathBuf) {
-    let gone = move || std::fs::symlink_metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    use std::os::unix::fs::MetadataExt;
+    let ours = std::fs::symlink_metadata(&path).map(|m| m.ino()).ok();
+    let gone = move || match std::fs::symlink_metadata(&path) {
+        Ok(now) => Some(now.ino()) != ours,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
     let watch = std::thread::Builder::new().name("broker-gone".into()).spawn(move || {
         while !gone() {
             std::thread::sleep(Duration::from_secs(2));

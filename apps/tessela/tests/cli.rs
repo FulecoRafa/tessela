@@ -222,11 +222,28 @@ fn a_broker_nobody_can_reach_any_more_ends() {
     let mut w = World::new();
     w.broker();
     std::fs::remove_file(w.dir.join("tessela/broker.sock")).unwrap();
-    let broker = w.children.last_mut().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while broker.try_wait().unwrap().is_none() {
-        assert!(Instant::now() < deadline, "it stayed");
-        std::thread::sleep(Duration::from_millis(50));
+    w.waits_for_broker_to_end();
+}
+
+/// The folder can come back before the broker looks, with another broker in it.
+#[test]
+fn a_broker_whose_path_is_someone_elses_ends() {
+    let mut w = World::new();
+    w.broker();
+    let other = w.dir.join("tessela/other.sock");
+    std::fs::write(&other, "").unwrap();
+    std::fs::rename(&other, w.dir.join("tessela/broker.sock")).unwrap();
+    w.waits_for_broker_to_end();
+}
+
+impl World {
+    fn waits_for_broker_to_end(&mut self) {
+        let broker = self.children.last_mut().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while broker.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "it stayed");
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 }
 
