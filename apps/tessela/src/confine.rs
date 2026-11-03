@@ -97,7 +97,12 @@ impl Statement {
     }
 
     fn at(abi: u32) -> Self {
-        let mut enforced = vec!["files read, written and executed".to_string()];
+        let mut enforced = vec![
+            "files read, written and executed".to_string(),
+            "TCP connect and bind".to_string(),
+            "abstract Unix sockets and signals to other processes".to_string(),
+            "connecting to Unix sockets by path".to_string(),
+        ];
         let mut open = vec![];
         let mut by = |abi_needed: u32, what: &'static str, otherwise: &'static str| {
             if abi >= abi_needed {
@@ -107,24 +112,9 @@ impl Statement {
             }
         };
         by(
-            4,
-            "TCP connect and bind",
-            "TCP (needs Landlock ABI 4): it can connect anywhere",
-        );
-        by(
-            6,
-            "abstract Unix sockets and signals to other processes",
-            "abstract Unix sockets and signals (need ABI 6): it can reach those of the session and signal the user's processes",
-        );
-        by(
             if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) { 0 } else { u32::MAX },
             "sockets other than Unix ones, chmod, chown, extended attributes, the kernel's keyrings, typing into a terminal, io_uring",
             "sockets other than Unix ones, chmod, chown, extended attributes, the kernel's keyrings, typing into a terminal and io_uring (no filter for this processor): UDP goes anywhere",
-        );
-        by(
-            9,
-            "connecting to Unix sockets by path",
-            "connecting to Unix sockets by path (needs ABI 9): the session bus, the compositor's IPC, other apps' providers and the unprotected sockets of the user are all in reach, and through the session bus it can start anything: against native code, this is not confinement",
         );
         Self { confined: true, how: format!("Landlock ABI {abi}"), enforced, open }
     }
@@ -237,6 +227,24 @@ pub struct PluginRules {
     pub gated: PathBuf,
 }
 
+/// The first ABI that shuts what a confined app reaches by a socket's path: the
+/// session bus, the compositor's IPC, other apps' providers. Below it, the app would
+/// be called confined and could ask any of them to act for it.
+const ABI_THAT_HOLDS: u32 = 9;
+
+/// A confined app runs confined, or does not run: nobody reads a warning in a log,
+/// and the default level is the one nobody chose.
+fn holds(name: &str, found: Result<u32, String>) -> anyhow::Result<u32> {
+    let why = match found {
+        Ok(abi) if abi >= ABI_THAT_HOLDS => return Ok(abi),
+        Ok(abi) => format!("this kernel has Landlock ABI {abi}"),
+        Err(why) => why,
+    };
+    anyhow::bail!(
+        "{name} is a confined app and cannot be confined here: {why}, and it takes ABI {ABI_THAT_HOLDS} to keep it from the session bus, the compositor and other apps' providers. Nothing was started: it needs a newer kernel, with Landlock enabled"
+    )
+}
+
 /// What this run will be, and the domain to go into when it is time. `None`
 /// when it will not be confined, and [`Statement`] says why.
 pub fn prepare(project: &mut Project, services: &Path) -> anyhow::Result<(Statement, Option<Ruleset>)> {
@@ -249,8 +257,9 @@ pub fn prepare(project: &mut Project, services: &Path) -> anyhow::Result<(Statem
         return Ok((Statement::none(format!("this app is {trust}")), None));
     }
     let abi = match available() {
-        Ok(abi) => abi,
-        Err(why) => return Ok((Statement::none(why), None)),
+        // No sandbox to go by yet on this platform: the statement says so, in the log and the overview.
+        Err(why) if !cfg!(target_os = "linux") => return Ok((Statement::none(why), None)),
+        found => holds(&project.name, found)?,
     };
     let rules = Ruleset::for_runner(project, services, abi)?;
     let root = project.root.clone();
@@ -666,22 +675,24 @@ mod tests {
     }
 
     #[test]
-    fn the_statement_says_what_stays_open() {
+    fn the_statement_says_what_is_enforced() {
         let full = Statement::at(9);
         assert!(full.confined && full.open.is_empty(), "{full:?}");
         assert!(full.line().starts_with("confined by Landlock ABI 9"));
-
-        let old = Statement::at(8);
-        assert!(old.confined);
-        assert!(old.open.iter().any(|o| o.contains("not confinement")), "{old:?}");
-        assert!(old.line().contains("NOT enforced"));
-
-        let first = Statement::at(1);
-        assert_eq!(first.open.iter().filter(|o| o.contains("ABI")).count(), 3);
-        assert!(first.enforced[0].starts_with("files"));
+        assert!(full.enforced.iter().any(|e| e.contains("Unix sockets by path")), "{full:?}");
 
         let none = Statement::none("this kernel has no Landlock".into());
         assert_eq!(none.line(), "NOT confined: this kernel has no Landlock");
+    }
+
+    #[test]
+    fn a_kernel_that_cannot_hold_an_app_does_not_run_it() {
+        assert_eq!(holds("p", Ok(9)).unwrap(), 9);
+        assert_eq!(holds("p", Ok(10)).unwrap(), 10);
+        let old = holds("p", Ok(8)).unwrap_err().to_string();
+        assert!(old.contains("Landlock ABI 8") && old.contains("Nothing was started"), "{old}");
+        let none = holds("p", Err("this kernel has no Landlock".into())).unwrap_err().to_string();
+        assert!(none.contains("no Landlock"), "{none}");
     }
 
     #[test]
