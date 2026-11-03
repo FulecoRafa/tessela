@@ -180,9 +180,8 @@ pub fn deliver_or_start(app: &Project, name: &str, params: &Value) -> Result<(),
     if let Some(done) = send(&socket, name, params) {
         return done;
     }
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let mut command = Command::new(exe);
-    command.arg("run").arg(&app.root).arg("--for-intent").arg(name).stdin(Stdio::null()).stdout(Stdio::null()).stderr(app.fresh_stderr());
+    let mut command = starting(app, name).map_err(|e| e.to_string())?;
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(app.fresh_stderr());
     {
         use std::os::unix::process::CommandExt;
         // It outlives whoever asked.
@@ -190,6 +189,17 @@ pub fn deliver_or_start(app: &Project, name: &str, params: &Value) -> Result<(),
     }
     crate::broker::reap(command.spawn().map_err(|e| format!("cannot start {}: {e}", app.name))?, "app started for an intent");
     deliver_when_up(app, name, params)
+}
+
+fn starting(app: &Project, name: &str) -> std::io::Result<Command> {
+    let mut command = Command::new(std::env::current_exe()?);
+    command.arg("run").arg(&app.root).arg("--for-intent").arg(name);
+    // Under `--name` its manifest alone would start someone else, and this would
+    // wait in vain on a socket nobody opens.
+    if Project::load(&app.root).is_ok_and(|p| p.name != app.name) {
+        command.arg("--name").arg(&app.name);
+    }
+    Ok(command)
 }
 
 /// Delivers to an app that is running or about to be: it may not listen yet.
@@ -286,6 +296,19 @@ impl Module for Intents {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_runs_under_another_name_is_started_under_it() {
+        let dir = std::env::temp_dir().join(format!("tessela-starting-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("tessela.toml"), "name = \"a\"\n[surfaces]\n").unwrap();
+        let args = |app: &Project| starting(app, "go").unwrap().get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        let mut app = Project::load(&dir).unwrap();
+        assert!(!args(&app).contains(&"--name".to_string()));
+        app.rename("other").unwrap();
+        assert!(args(&app).ends_with(&["--name".to_string(), "other".to_string()]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_delivered_intent_raises_and_a_refused_one_does_not() {
