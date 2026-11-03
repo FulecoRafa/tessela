@@ -13,11 +13,13 @@ const page = signal("global/Aparência");
 // drawn again whenever any setting changes.
 const refused = signal<{ id: string; why: string } | null>(null);
 
+// A window can be any width. What does not fit beside the title goes below it,
+// so nothing has to give way to anything else.
 function Row(p: { title: string; children: Child }) {
   return (
-    <Box height={46} padding={[0, 12]} gap={12} align="center" radius={12} hoverBg="$hover">
-      <Box grow><Label text={p.title} size={13} color="$textBright" /></Box>
-      {p.children}
+    <Box wrap justify="between" padding={[9, 12]} gap={8} align="center" radius={12} hoverBg="$hover">
+      <Label text={p.title} size={13} color="$textBright" wrap />
+      <Box wrap gap={8} align="center" minWidth={0}>{p.children}</Box>
     </Box>
   );
 }
@@ -28,7 +30,7 @@ function Control(p: { space: string; field: Field }) {
   if (field.type === "bool") return <Toggle checked={field.value === true} onToggle={set} />;
   if (field.type === "choice") {
     return (
-      <Box gap={6}>
+      <Box wrap gap={6} minWidth={0}>
         {field.options.map((o) => <ActionButton key={o} label={field.labels?.[o] ?? o} primary={o === field.value} onClick={() => set(o)} />)}
       </Box>
     );
