@@ -1299,7 +1299,7 @@ mod tests {
         i.pending.push(Pending { id: 1, ask: ask.clone(), waiters: vec![Waiter { ask: ask.clone(), asked: now(), reply: tx }] });
         i.db().unwrap().save("files", "files", "files.read", scope, true).unwrap();
         i.trace(&ask, "denied");
-        let state = i.state(&[]);
+        let state = i.state(&Catalog::default());
         let line = serde_json::to_string(&json!({ "p": state["pending"], "t": state["trace"] })).unwrap();
         assert!(!line.contains('\u{202e}') && !line.contains('\u{2028}'), "{line}");
         // Forgetting a grant needs its real name.
