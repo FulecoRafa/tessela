@@ -733,11 +733,37 @@ fn surface(ask: &Ask, beside: bool) -> bool {
     true
 }
 
+/// Who answers for what a manifest cannot say of itself. No provider has this name.
+pub const TESSELA: &str = "tessela";
+/// Running with no sandbox, asked by an app that says it is trusted, under the folder it is in.
+pub const RUN_UNCONFINED: &str = "trust.run";
+pub const RUN_TITLE: &str = "Rodar sem sandbox, com acesso a tudo que é seu";
+
+/// The folder a [`RUN_UNCONFINED`] is for: another app with the name, elsewhere, asks anew.
+pub fn run_scope(root: &Path) -> String {
+    root.canonicalize().unwrap_or_else(|_| root.to_path_buf()).to_string_lossy().into_owned()
+}
+
+fn asks_to_run(provider: &str, permission: &str) -> bool {
+    provider == TESSELA && permission == RUN_UNCONFINED
+}
+
 /// Only a confined app is asked about. The others have no containment to
-/// protect (docs/adr/0024), and what they did is still in the trace.
-/// An app that is not installed counts as confined.
-fn confined(app: &str) -> bool {
-    Project::installed().into_iter().find(|p| p.name == app).is_none_or(|p| p.trust == Trust::Confined)
+/// protect (docs/adr/0024), and what they did is still in the trace. One that says
+/// it is trusted is that only once someone agreed, and until then is asked like
+/// the rest. An app that is not installed counts as confined.
+fn confined(broker: &Broker, app: &str) -> anyhow::Result<bool> {
+    let Some(p) = Project::installed().into_iter().find(|p| p.name == app) else {
+        return Ok(true);
+    };
+    Ok(match p.trust {
+        Trust::System => false,
+        Trust::Confined => true,
+        Trust::Trusted => {
+            let mut b = broker.inner.lock().unwrap();
+            b.db()?.lookup(app, TESSELA, RUN_UNCONFINED, &run_scope(&p.root))? != Some(true)
+        }
+    })
 }
 
 fn check(broker: &Broker, ask: Ask, conn: &UnixStream) -> anyhow::Result<Verdict> {
@@ -752,7 +778,7 @@ fn check(broker: &Broker, ask: Ask, conn: &UnixStream) -> anyhow::Result<Verdict
     if !well_formed(&ask.scope) || ask.app.is_empty() || ask.provider.is_empty() || ask.permission.is_empty() {
         return Ok(refused("malformed"));
     }
-    if !confined(&ask.app) {
+    if !asks_to_run(&ask.provider, &ask.permission) && !confined(broker, &ask.app)? {
         broker.inner.lock().unwrap().trace(&ask, "trusted");
         return Ok(Ok(()));
     }
@@ -870,7 +896,7 @@ fn answer(broker: &Broker, req: &Value, conn: &Arc<UnixStream>) -> anyhow::Resul
             anyhow::ensure!(fits(&ask), "a grant on something this long is refused");
             let mut b = broker.inner.lock().unwrap();
             b.db()?.save(&ask.app, &ask.provider, &ask.permission, &ask.scope, true)?;
-            b.trace(&ask, "picked");
+            b.trace(&ask, if asks_to_run(&ask.provider, &ask.permission) { "approved" } else { "picked" });
             broker.publish();
             json!({ "ok": true })
         }
@@ -950,7 +976,7 @@ fn answer(broker: &Broker, req: &Value, conn: &Arc<UnixStream>) -> anyhow::Resul
         }
         // What is saved, without asking: how a gate learns a subscription lost its grant.
         "decided" => {
-            let saved = if confined(text("app")) {
+            let saved = if asks_to_run(text("provider"), text("permission")) || confined(broker, text("app"))? {
                 broker.inner.lock().unwrap().db()?.lookup(text("app"), text("provider"), text("permission"), text("scope"))?
             } else {
                 None
@@ -1240,7 +1266,7 @@ fn state_to_show() -> anyhow::Result<Value> {
 /// `tessela permissions`: the same questions, for a person or a script.
 pub fn client(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
     let mut next = |what: &str| args.next().with_context(|| format!("expected {what}"));
-    let cmd = next("list, trace, pending, decide or revoke")?;
+    let cmd = next("list, trace, pending, decide, approve or revoke")?;
     // A list that is empty only because its database is broken is not an answer.
     let state = || {
         let state = state_to_show()?;
@@ -1258,6 +1284,13 @@ pub fn client(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
             let id: u64 = next("a request id")?.parse()?;
             let decision = next("once, always or deny")?;
             print(&request(&json!({ "op": "decide", "id": id, "decision": decision })).map_err(anyhow::Error::msg)?);
+        }
+        // The other way to say yes, for who has no display to be asked on.
+        "approve" => {
+            let project = Project::load(Path::new(&next("a project's folder")?))?;
+            anyhow::ensure!(project.trust == Trust::Trusted, "{} does not say it is trusted: there is nothing to approve", project.name);
+            let scope = run_scope(&project.root);
+            print(&request(&json!({ "op": "grant", "app": project.name, "provider": TESSELA, "permission": RUN_UNCONFINED, "scope": scope })).map_err(anyhow::Error::msg)?);
         }
         "revoke" => {
             let (app, provider, permission) = (next("an app")?, next("a provider")?, next("a permission")?);
@@ -1404,6 +1437,32 @@ mod tests {
         assert!(i.pending.is_empty());
         assert_eq!(i.db().unwrap().lookup("no-such-app", "files", "files.read", "/x").unwrap(), None, "nothing kept: it asks again");
         assert_eq!(i.db().unwrap().recent(None).unwrap()[0]["decision"], "unanswered");
+    }
+
+    #[test]
+    fn a_no_to_running_is_kept_and_a_once_is_not() {
+        let b = broker("run");
+        let ask = || {
+            let mut q = question();
+            q["provider"] = TESSELA.into();
+            q["permission"] = RUN_UNCONFINED.into();
+            q["scope"] = "/apps/one".into();
+            q
+        };
+        let asker = open(&b, ask());
+        until("it asks", || waiting(&b) == 1);
+        let id = b.inner.lock().unwrap().pending[0].id;
+        reply(&open(&b, json!({ "op": "decide", "id": id, "decision": "once" })));
+        assert_eq!(reply(&asker)["allow"], true);
+        let asker = open(&b, ask());
+        until("it asks again", || waiting(&b) == 1);
+        let id = b.inner.lock().unwrap().pending[0].id;
+        reply(&open(&b, json!({ "op": "decide", "id": id, "decision": "deny" })));
+        assert_eq!(reply(&asker)["why"], "person");
+        assert_eq!(reply(&open(&b, ask()))["why"], "kept");
+        let mut decided = ask();
+        decided["op"] = "decided".into();
+        assert_eq!(reply(&open(&b, decided))["allow"], false, "said before asking");
     }
 
     #[test]

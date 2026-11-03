@@ -249,6 +249,34 @@ fn holds(name: &str, found: Result<u32, String>) -> anyhow::Result<u32> {
     )
 }
 
+/// A manifest that says `trusted` is how an app leaves all of this, and it is the
+/// app that wrote it. Someone has to agree, once, for this app in this folder, before
+/// anything of it runs. `system` needs no one: only what comes with Tessela can say it.
+pub fn let_run(project: &Project) -> anyhow::Result<()> {
+    use crate::broker::{self, Denial, RUN_TITLE, RUN_UNCONFINED, TESSELA};
+    if project.trust != Trust::Trusted {
+        return Ok(());
+    }
+    let (name, here) = (&project.name, project.root.display());
+    let scope = broker::run_scope(&project.root);
+    let decided = serde_json::json!({ "op": "decided", "app": name, "provider": TESSELA, "permission": RUN_UNCONFINED, "scope": scope });
+    if broker::request(&decided).is_ok_and(|saved| saved["allow"].is_null()) {
+        eprintln!("{name} asks to run without a sandbox, with access to all that is yours. Waiting for an answer, in Settings or by `tessela permissions pending`");
+    }
+    let question = broker::question(name, TESSELA, "run", RUN_UNCONFINED, RUN_TITLE, &scope);
+    let verdict = broker::request(&question).map_or(Err(Denial::Broker), |reply| Denial::of_reply(&reply));
+    match verdict {
+        Ok(()) => Ok(()),
+        Err(Denial::Kept) => anyhow::bail!(
+            "{name} asks to run without a sandbox, and the answer kept is no. To be asked again: tessela permissions revoke {name} {TESSELA} {RUN_UNCONFINED} '{scope}'"
+        ),
+        Err(Denial::Person) => anyhow::bail!("{name} asks to run without a sandbox, and the answer was no"),
+        Err(_) => anyhow::bail!(
+            "{name} asks to run without a sandbox, and nobody could answer here. If you trust what is in {here}: tessela permissions approve '{here}'"
+        ),
+    }
+}
+
 /// What this run will be, and the domain to go into when it is time. `None`
 /// when it will not be confined, and [`Statement`] says why.
 pub fn prepare(project: &mut Project, services: &Path) -> anyhow::Result<(Statement, Option<Ruleset>)> {

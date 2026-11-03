@@ -557,6 +557,8 @@ fn unsubscribing_goes_after_a_subscribe_still_waiting() {
 fn asked_by_an_app_trusted_it_passes_and_the_map_still_holds() {
     let manifest = NOTES.replace("trust = \"confined\"", "trust = \"trusted\"");
     let w = World::new(&manifest);
+    let root = w.dir.join("apps/notes").canonicalize().unwrap();
+    w.broker(json!({ "op": "grant", "app": "notes", "provider": "tessela", "permission": "trust.run", "scope": root }));
     let mut guest = w.guest();
     let id = guest.call("list", json!({ "notebook": "casa" }));
     assert_eq!(guest.reply(id)["result"]["notebook"], "casa");

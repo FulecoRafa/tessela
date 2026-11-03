@@ -164,6 +164,34 @@ impl World {
         assert!(reply.contains(r#""ok":true"#), "{reply}");
     }
 
+    /// What a person agrees to once for an app that says it is trusted.
+    fn approve(&mut self, app: &std::path::Path) {
+        self.broker();
+        let approved = self.run(&["permissions", "approve", app.to_str().unwrap()]);
+        assert!(approved.status.success(), "{}", err(&approved));
+    }
+
+    /// The app, now saying it is trusted, with a plugin that leaves a mark if it gets to run.
+    fn says_trusted(&self) -> (String, PathBuf) {
+        let mark = self.dir.join("it-ran");
+        let manifest = format!(
+            "name = \"plain\"\ntrust = \"trusted\"\n[surfaces.window]\nentry = \"src/window.tsx\"\n[plugins.mark]\ncommand = [\"touch\", \"{}\"]\n",
+            mark.display()
+        );
+        std::fs::write(self.app().join("tessela.toml"), manifest).unwrap();
+        (self.app().canonicalize().unwrap().to_str().unwrap().to_string(), mark)
+    }
+
+    fn check(&self, permission: &str) -> String {
+        let token = std::fs::read_to_string(self.dir.join("tessela/broker.token")).unwrap();
+        let mut conn = UnixStream::connect(self.dir.join("tessela/broker.sock")).unwrap();
+        let request = format!(r#"{{"op":"check","app":"plain","provider":"files","method":"read","permission":"{permission}","scope":"/x","token":"{}"}}"#, token.trim());
+        writeln!(conn, "{request}").unwrap();
+        let mut reply = String::new();
+        BufReader::new(conn).read_line(&mut reply).unwrap();
+        reply
+    }
+
     fn devtools_answers(&self, project: &str) -> bool {
         self.run(&["devtools", "--project", project, "tree", "window", "--compact"]).status.success()
     }
@@ -186,6 +214,64 @@ fn out(o: &Output) -> String {
 
 fn err(o: &Output) -> String {
     String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+/// Saying `trusted` is how an app leaves the sandbox, and the app is who says it.
+#[test]
+fn a_manifest_saying_trusted_runs_nothing_until_someone_agrees() {
+    let mut w = World::new();
+    w.broker();
+    let (app, mark) = w.says_trusted();
+    let run = ["run", &app, "--headless", "--seconds", "1"];
+
+    let refused = w.run(&run);
+    assert!(!refused.status.success(), "{}", out(&refused));
+    assert!(err(&refused).contains(&format!("tessela permissions approve '{app}'")), "says how: {}", err(&refused));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!mark.exists(), "none of it ran");
+    assert!(w.check("files.read").contains("no-prompt"), "and until then it is asked about like the confined are");
+
+    let approved = w.run(&["permissions", "approve", &app]);
+    assert!(approved.status.success(), "{}", err(&approved));
+    let listed = out(&w.run(&["permissions", "list"]));
+    assert!(listed.contains("trust.run") && listed.contains(&app), "it is a grant like the others: {listed}");
+    let ran = w.run(&run);
+    assert!(ran.status.success(), "{}", err(&ran));
+    wait_for("its plugin", || mark.exists());
+    assert!(w.check("files.read").contains(r#""allow":true"#), "what it is trusted with needs no asking now");
+
+    std::fs::remove_file(&mark).unwrap();
+    let revoked = w.run(&["permissions", "revoke", "plain", "tessela", "trust.run", &app]);
+    assert!(revoked.status.success(), "{}", err(&revoked));
+    assert!(!w.run(&run).status.success(), "taken back, it is taken back");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!mark.exists());
+}
+
+#[test]
+fn being_approved_is_for_that_folder() {
+    let mut w = World::new();
+    w.broker();
+    let (app, _) = w.says_trusted();
+    assert!(w.run(&["permissions", "approve", &app]).status.success());
+
+    let copy = w.dir.join("elsewhere");
+    std::fs::create_dir_all(copy.join("src")).unwrap();
+    std::fs::copy(w.app().join("tessela.toml"), copy.join("tessela.toml")).unwrap();
+    std::fs::write(copy.join("src/window.tsx"), WINDOW).unwrap();
+    let there = w.run(&["run", copy.to_str().unwrap(), "--headless", "--seconds", "1"]);
+    assert!(!there.status.success(), "the same name in another folder is another app");
+}
+
+#[test]
+fn only_what_says_it_is_trusted_has_something_to_approve() {
+    let mut w = World::new();
+    w.broker();
+    let app = w.app();
+    let approved = w.run(&["permissions", "approve", app.to_str().unwrap()]);
+    assert!(!approved.status.success());
+    assert!(err(&approved).contains("does not say it is trusted"), "{}", err(&approved));
+    assert!(!out(&w.run(&["permissions", "list"])).contains("trust.run"));
 }
 
 #[test]
@@ -529,7 +615,7 @@ fn the_files_window_opens_on_the_last_folder() {
 /// Asked to stop while it still waits for a provider's socket: what it started stops too.
 #[test]
 fn a_signal_while_starting_stops_what_was_started() {
-    let w = World::new();
+    let mut w = World::new();
     let app = w.dir.join("apps/slow");
     let pid = w.dir.join("provider.pid");
     std::fs::create_dir_all(app.join("src")).unwrap();
@@ -545,6 +631,7 @@ fn a_signal_while_starting_stops_what_was_started() {
         "name = \"slow\"\ntrust = \"trusted\"\n[surfaces.window]\nentry = \"src/window.tsx\"\n[plugins.slow]\ncommand = [\"sh\", \"provider.sh\"]\nservices = [\"never-comes\"]\n",
     )
     .unwrap();
+    w.approve(&app);
     let mut run = w.tessela().args(["run", app.to_str().unwrap(), "--headless"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while !pid.exists() {
@@ -584,6 +671,7 @@ fn a_bar_with_a_widget(w: &mut World, widget: &str) {
     )
     .unwrap();
     std::fs::write(offers.join("src/w.tsx"), widget).unwrap();
+    w.approve(&bar);
     w.start(&["run", bar.to_str().unwrap(), "--headless", "--devtools"]);
 }
 

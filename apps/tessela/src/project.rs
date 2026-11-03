@@ -402,6 +402,11 @@ impl Project {
             p.name
         );
         check_reserved(&p.name, p.trust)?;
+        anyhow::ensure!(
+            p.provider.as_ref().is_none_or(|d| !d.name.eq_ignore_ascii_case(crate::broker::TESSELA)),
+            "the provider name '{}' is reserved: a request under it would be a request to run unconfined",
+            crate::broker::TESSELA
+        );
         for name in p.surfaces.keys().chain(p.plugins.keys()) {
             anyhow::ensure!(valid_name(name), "name '{name}' must be [a-zA-Z0-9_-]");
         }
@@ -1015,6 +1020,14 @@ mod tests {
         bad("[provider]\nname = \"notes\"\n[provider.permissions.a]\ntitle = \"A\"\nscope_arg = \"x\"\n", "not scoped");
         bad("[provider]\nname = \"notes\"\n[provider.permissions.a]\ntitle = \"A\"\nscoped = true\nscope_arg = \"a/b\"\n", "scope_arg");
         bad("[provider]\nname = \"notes\"\n[provider.permissions.a]\ntitle = \"A\"\nscoped = true\n[provider.topics]\nall = \"a\"\n", "no arguments");
+    }
+
+    #[test]
+    fn no_provider_may_ask_in_the_name_of_tessela() {
+        for name in ["tessela", "Tessela"] {
+            let err = with_provider(&NOTES.replace("\"notes\"", &format!("\"{name}\""))).unwrap_err();
+            assert!(err.to_string().contains("reserved"), "{err}");
+        }
     }
 
     #[test]
