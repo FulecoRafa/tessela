@@ -63,6 +63,8 @@ pub struct Project {
     #[serde(default)]
     pub widgets: Vec<WidgetConfig>,
     #[serde(default)]
+    pub settings: Vec<SettingsConfig>,
+    #[serde(default)]
     pub font: Option<String>,
     pub surfaces: BTreeMap<String, SurfaceConfig>,
     #[serde(default)]
@@ -127,6 +129,17 @@ impl IntentConfig {
         }
         Ok(())
     }
+}
+
+/// A page of settings, drawn by Settings from a schema (settings.rs).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SettingsConfig {
+    pub title: String,
+    pub schema: String,
+    /// The desktop's own, read by every app; only for a system app.
+    #[serde(default)]
+    pub global: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -254,6 +267,10 @@ impl Project {
                 "widget {}: entry must be a path inside the project",
                 w.name
             );
+        }
+        for t in &p.settings {
+            anyhow::ensure!(inside_project(&t.schema), "settings {}: schema must be a path inside the project", t.title);
+            anyhow::ensure!(!t.global || p.trust == Trust::System, "settings {}: only a system app has global settings", t.title);
         }
         if let Some(id) = &p.id {
             anyhow::ensure!(

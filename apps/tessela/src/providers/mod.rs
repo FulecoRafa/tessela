@@ -5,15 +5,17 @@
 mod files;
 mod permissions;
 mod registry;
+mod settings;
 
 pub fn official(name: &str) -> bool {
-    matches!(name, "files" | "permissions" | "registry")
+    matches!(name, "files" | "permissions" | "registry" | "settings")
 }
 
 pub fn run(name: &str) -> anyhow::Result<()> {
     match name {
         "files" => files::run(),
         "permissions" => permissions::run(),
+        "settings" => settings::run(),
         "registry" => registry::run_service(),
         other => anyhow::bail!("no official provider named '{other}'"),
     }

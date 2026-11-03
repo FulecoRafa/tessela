@@ -11,3 +11,9 @@ export const grants = () => broker.subscribe<Grant[]>("grants")() ?? [];
 export const trace = () => broker.subscribe<TraceEntry[]>("trace")() ?? [];
 export const decide = (id: number, decision: "once" | "always" | "deny") => broker.call("decide", { id, decision });
 export const revoke = (g: Grant) => broker.call("revoke", { app: g.app, permission: g.permission, scope: g.scope });
+
+export interface Field { key: string; title: string; type: "bool" | "number" | "text" | "choice"; options: string[]; default: unknown; value: unknown; layer: "default" | "system" | "user" }
+export interface Tab { space: string; title: string; fields: Field[] }
+
+export const tabs = () => broker.subscribe<Tab[]>("settings")() ?? [];
+export const setSetting = (space: string, key: string, value: unknown) => broker.call("setSetting", { space, key, value });

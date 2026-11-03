@@ -21,7 +21,8 @@
 //! `{"op":"check","app","provider","method","permission","title","scope"}`,
 //! `{"op":"grant","app","provider","permission","scope"}`, `{"op":"state"}`,
 //! `{"op":"watch"}`, `{"op":"decide","id","decision":"once|always|deny"}`,
-//! `{"op":"revoke","app","permission","scope"}`.
+//! `{"op":"revoke","app","permission","scope"}`,
+//! `{"op":"settings-watch","app"}`, `{"op":"settings-set","space","key","value","layer"}`.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
@@ -38,6 +39,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::project::{Project, Trust};
+use crate::settings::{self, Store, Tab};
 
 const MAX_REQUEST: u64 = 64 << 10;
 /// Unanswered, a call is denied and nothing is saved: it will ask again.
@@ -46,6 +48,8 @@ const ANSWER_WITHIN: Duration = Duration::from_secs(120);
 const MAX_PENDING_PER_APP: usize = 8;
 const TRACE_KEPT: i64 = 2000;
 const TRACE_SHOWN: i64 = 200;
+/// How long the installed apps' settings schemas are taken as read.
+const CATALOG_FOR: Duration = Duration::from_secs(5);
 
 fn tessela_runtime() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("tessela")
@@ -55,11 +59,24 @@ pub fn socket() -> PathBuf {
     tessela_runtime().join("broker.sock")
 }
 
-fn db_path() -> PathBuf {
+fn db_path(name: &str) -> PathBuf {
     std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state"))
-        .join("tessela/permissions.db")
+        .join("tessela")
+        .join(name)
+}
+
+/// A database only this user can read.
+pub fn open_private(path: &Path) -> anyhow::Result<Connection> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let c = Connection::open(path).with_context(|| path.display().to_string())?;
+    c.execute_batch("PRAGMA journal_mode = WAL;")?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(c)
 }
 
 /// Whether a grant on `grant` covers `scope`: the same path or one below it, by
@@ -77,13 +94,9 @@ struct Db(Connection);
 
 impl Db {
     fn open(path: &Path) -> anyhow::Result<Self> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let c = Connection::open(path).with_context(|| path.display().to_string())?;
+        let c = open_private(path)?;
         c.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             CREATE TABLE IF NOT EXISTS grants (
+            "CREATE TABLE IF NOT EXISTS grants (
                 app TEXT NOT NULL, permission TEXT NOT NULL, scope TEXT NOT NULL,
                 allow INTEGER NOT NULL, at INTEGER NOT NULL,
                 PRIMARY KEY (app, permission, scope));
@@ -92,10 +105,6 @@ impl Db {
                 provider TEXT NOT NULL, method TEXT NOT NULL, permission TEXT NOT NULL,
                 scope TEXT NOT NULL, decision TEXT NOT NULL);",
         )?;
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-        }
         Ok(Self(c))
     }
 
@@ -157,7 +166,7 @@ impl Db {
     }
 }
 
-fn now() -> i64 {
+pub fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
@@ -178,30 +187,68 @@ struct Pending {
     replies: Vec<Sender<bool>>,
 }
 
+/// Who is told of changes: Settings sees everything, an app (`for_app`) only
+/// its settings and the desktop's.
+struct Watcher {
+    out: UnixStream,
+    for_app: Option<String>,
+}
+
 struct Inner {
     db: Db,
+    settings: Store,
+    catalog: Option<(Instant, Vec<Tab>)>,
     pending: Vec<Pending>,
     next_id: u64,
-    watchers: Vec<UnixStream>,
+    watchers: Vec<Watcher>,
     surface_started: Option<Instant>,
 }
 
 impl Inner {
-    fn state(&self) -> anyhow::Result<Value> {
+    fn tabs(&mut self) -> Vec<Tab> {
+        match &self.catalog {
+            Some((at, tabs)) if at.elapsed() < CATALOG_FOR => tabs.clone(),
+            _ => {
+                let tabs = settings::catalog();
+                self.catalog = Some((Instant::now(), tabs.clone()));
+                tabs
+            }
+        }
+    }
+
+    fn state(&mut self) -> anyhow::Result<Value> {
+        let tabs = self.tabs();
         let pending: Vec<Value> = self
             .pending
             .iter()
             .map(|p| json!({ "id": p.id, "app": p.ask.app, "provider": p.ask.provider, "permission": p.ask.permission,
                              "title": p.ask.title, "scope": p.ask.scope }))
             .collect();
-        Ok(json!({ "pending": pending, "grants": self.db.grants()?, "trace": self.db.recent()? }))
+        Ok(json!({ "pending": pending, "grants": self.db.grants()?, "trace": self.db.recent()?,
+                    "settings": self.settings.described(&tabs)? }))
+    }
+
+    fn settings_of(&mut self, app: &str) -> anyhow::Result<Value> {
+        let tabs = self.tabs();
+        Ok(json!({ "own": self.settings.values(&tabs, app)?, "global": self.settings.values(&tabs, settings::GLOBAL)? }))
     }
 
     /// Tells whoever draws; a closed one just leaves the list.
     fn publish(&mut self) {
         let Ok(state) = self.state() else { return };
-        let line = format!("{state}\n");
-        self.watchers.retain_mut(|w| w.write_all(line.as_bytes()).is_ok());
+        let everything = format!("{state}\n");
+        let mut watchers = std::mem::take(&mut self.watchers);
+        watchers.retain_mut(|w| {
+            let line = match &w.for_app {
+                None => everything.clone(),
+                Some(app) => match self.settings_of(app) {
+                    Ok(v) => format!("{v}\n"),
+                    Err(_) => return true,
+                },
+            };
+            w.out.write_all(line.as_bytes()).is_ok()
+        });
+        self.watchers = watchers;
     }
 
     fn settle(&mut self, id: u64, allow: bool, how: &str) -> bool {
@@ -217,7 +264,7 @@ impl Inner {
     /// What draws the request is Settings, a system app, started if not there.
     /// `false` when no one can show it: the call is denied, not left waiting.
     fn surface(&mut self) -> bool {
-        if !self.watchers.is_empty() {
+        if self.watchers.iter().any(|w| w.for_app.is_none()) {
             return true;
         }
         if self.surface_started.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) {
@@ -332,8 +379,24 @@ fn answer(broker: &Mutex<Inner>, req: &Value, conn: &UnixStream) -> anyhow::Resu
             let mut b = broker.lock().unwrap();
             let mut out = conn.try_clone()?;
             writeln!(out, "{}", b.state()?)?;
-            b.watchers.push(out);
+            b.watchers.push(Watcher { out, for_app: None });
             return Ok(None);
+        }
+        "settings-watch" => {
+            let mut b = broker.lock().unwrap();
+            let mut out = conn.try_clone()?;
+            let app = text("app").to_string();
+            writeln!(out, "{}", b.settings_of(&app)?)?;
+            b.watchers.push(Watcher { out, for_app: Some(app) });
+            return Ok(None);
+        }
+        "settings-set" => {
+            let mut b = broker.lock().unwrap();
+            let tabs = b.tabs();
+            let layer = req["layer"].as_str().unwrap_or("user");
+            b.settings.set(&tabs, text("space"), text("key"), layer, &req["value"])?;
+            b.publish();
+            json!({ "ok": true })
         }
         "decide" => {
             let id = req["id"].as_u64().context("missing id")?;
@@ -397,12 +460,13 @@ pub fn run() -> anyhow::Result<()> {
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         return Ok(());
     }
-    let db = Db::open(&db_path())?;
+    let db = Db::open(&db_path("permissions.db"))?;
+    let settings = Store::open(&db_path("settings.db"))?;
     let path = socket();
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path).with_context(|| path.display().to_string())?;
     log::info!("broker: listening on {}", path.display());
-    let broker = Arc::new(Mutex::new(Inner { db, pending: Vec::new(), next_id: 0, watchers: Vec::new(), surface_started: None }));
+    let broker = Arc::new(Mutex::new(Inner { db, settings, catalog: None, pending: Vec::new(), next_id: 0, watchers: Vec::new(), surface_started: None }));
     for conn in listener.incoming() {
         let Ok(conn) = conn else { continue };
         let broker = broker.clone();
@@ -455,6 +519,31 @@ pub fn request(req: &Value) -> Result<Value, String> {
     }
 }
 
+/// Keeps `on_state` told of what `req` watches, in a thread of its own. A broker
+/// that goes away is started again by the next connection.
+pub fn watching(req: Value, on_state: impl FnMut(Value) + Send + 'static) -> std::io::Result<()> {
+    let mut on_state = on_state;
+    std::thread::Builder::new().name("broker-watch".into()).spawn(move || {
+        loop {
+            let run = (|| -> std::io::Result<()> {
+                let mut conn = connect()?;
+                writeln!(conn, "{req}")?;
+                for line in BufReader::new(conn).lines() {
+                    if let Ok(state) = serde_json::from_str(&line?) {
+                        on_state(state);
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(e) = run {
+                log::warn!("broker: {e}");
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    })?;
+    Ok(())
+}
+
 /// For a provider, before it acts. Blocks while the user decides; any failure
 /// here is a no.
 pub fn allowed(provider: &str, method: &str, permission: &str, title: &str, scope: &str) -> bool {
@@ -495,6 +584,27 @@ pub fn client(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
             let scope = next("a scope").unwrap_or_default();
             print(&request(&json!({ "op": "revoke", "app": app, "permission": permission, "scope": scope })).map_err(anyhow::Error::msg)?);
         }
+        other => anyhow::bail!("unknown command '{other}'"),
+    }
+    Ok(())
+}
+
+/// `tessela settings`: `list`, `set SPACE KEY JSON [--system]`, `reset SPACE KEY [--system]`.
+pub fn settings_client(args: impl Iterator<Item = String>) -> anyhow::Result<()> {
+    let mut args: Vec<String> = args.collect();
+    let layer = if args.iter().any(|a| a == "--system") { "system" } else { "user" };
+    args.retain(|a| a != "--system");
+    let arg = |i: usize| args.get(i).map(String::as_str).context("expected: list | set SPACE KEY JSON | reset SPACE KEY");
+    let set = |value: Value| {
+        request(&json!({ "op": "settings-set", "space": arg(1)?, "key": arg(2)?, "value": value, "layer": layer })).map_err(anyhow::Error::msg)
+    };
+    match arg(0)? {
+        "list" => {
+            let state = request(&json!({ "op": "state" })).map_err(anyhow::Error::msg)?;
+            println!("{}", serde_json::to_string_pretty(&state["settings"])?);
+        }
+        "set" => drop(set(serde_json::from_str(arg(3)?).context("the value is JSON: true, 3, \"dark\"")?)?),
+        "reset" => drop(set(Value::Null)?),
         other => anyhow::bail!("unknown command '{other}'"),
     }
     Ok(())

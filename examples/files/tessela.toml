@@ -8,7 +8,7 @@ trust = "confined"
 
 [surfaces.window]
 entry = "src/window.tsx"
-capabilities = ["provider:files"]
+capabilities = ["provider:files", "provider:settings"]
 
 # What it offers to the rest of the desktop; read without running the app.
 [[intents]]
@@ -22,3 +22,8 @@ title = "Pastas recentes"
 entry = "src/widgets/recent.tsx"
 refresh = "5m"
 capabilities = ["provider:files"]
+
+# A tab in Settings, from data alone.
+[[settings]]
+title = "Arquivos"
+schema = "settings.schema.toml"

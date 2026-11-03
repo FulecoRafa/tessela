@@ -1,0 +1,6 @@
+[[field]]
+key = "colorScheme"
+title = "Esquema de cores"
+type = "choice"
+options = ["auto", "dark", "light"]
+default = "auto"

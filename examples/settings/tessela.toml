@@ -15,8 +15,14 @@ capabilities = ["provider:permissions"]
 
 [surfaces.window]
 entry = "src/window.tsx"
-capabilities = ["provider:permissions", "provider:registry"]
+capabilities = ["provider:permissions"]
 
 [[intents]]
 name = "open"
 title = "Abrir configurações"
+
+# The desktop's own settings: every app reads them, and the shell follows them.
+[[settings]]
+title = "Aparência"
+schema = "appearance.schema.toml"
+global = true

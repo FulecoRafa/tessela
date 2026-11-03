@@ -1,0 +1,5 @@
+[[field]]
+key = "showSizes"
+title = "Mostrar o tamanho dos arquivos"
+type = "bool"
+default = true

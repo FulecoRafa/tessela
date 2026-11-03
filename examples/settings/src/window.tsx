@@ -1,38 +1,96 @@
-// The settings window: what was decided, and what happened.
+// The settings window: a page for each app that has settings, what was
+// decided, and what happened. All of it drawn from data: no app's code runs here.
 import { ActionButton } from "@tessela/kit/components/ActionButton";
-import { SectionTitle } from "@tessela/kit/components/SectionTitle";
+import { Toggle } from "@tessela/kit/components/Toggle";
 import * as permissions from "./permissions";
+import type { Field, Tab } from "./permissions";
 
 const open = signal(false);
 onIntent("open", () => open.set(true));
 
-function Permissions() {
-  return () => {
-    const all = permissions.grants();
-    if (all.length === 0) return <Label text="Nenhum app pediu nada ainda" color="$textMuted" />;
-    return (
-      <Box direction="column" gap={4}>
-        {all.map((g) => (
-          <Box key={`${g.app}/${g.permission}/${g.scope}`} height={46} padding={[0, 12]} gap={12} align="center" radius={12} hoverBg="$hover">
-            <Box direction="column" gap={1} grow>
-              <Label text={`${g.app} · ${g.permission}`} size={13} color="$textBright" />
-              <Label text={g.scope || "em tudo"} size={11} color="$textFaint" maxWidth={420} />
-            </Box>
-            <Label text={g.allow ? "permitido" : "negado"} size={11} color={g.allow ? "$green" : "$red"} />
-            <ActionButton label="Esquecer" onClick={() => permissions.revoke(g)} />
-          </Box>
-        ))}
-      </Box>
-    );
-  };
+const page = signal("global/Aparência");
+
+function Row(p: { title: string; children: unknown }) {
+  return (
+    <Box height={46} padding={[0, 12]} gap={12} align="center" radius={12} hoverBg="$hover">
+      <Box grow><Label text={p.title} size={13} color="$textBright" /></Box>
+      {p.children}
+    </Box>
+  );
 }
 
-function Trace() {
-  return () => (
-    <Box direction="column" gap={2}>
-      {permissions.trace().slice(0, 30).map((t) => (
-        <Label key={`${t.at}${t.method}${t.scope}`} size={11} color="$textMuted" text={`${t.app} → ${t.provider}.${t.method} · ${t.permission} ${t.scope} · ${t.decision}`} maxWidth={760} />
+function Control(p: { space: string; field: Field }) {
+  const { space, field } = p;
+  const set = (v: unknown) => permissions.setSetting(space, field.key, v);
+  if (field.type === "bool") return <Toggle checked={field.value === true} onToggle={set} />;
+  if (field.type === "choice") {
+    return (
+      <Box gap={6}>
+        {field.options.map((o) => <ActionButton key={o} label={o} primary={o === field.value} onClick={() => set(o)} />)}
+      </Box>
+    );
+  }
+  return (
+    <Box width={220}>
+      <Input
+        value={String(field.value)}
+        size={13}
+        onSubmit={(e) => {
+          if (field.type === "text") return set(e.value);
+          const n = Number(e.value);
+          if (!Number.isNaN(n)) set(n);
+        }}
+      />
+    </Box>
+  );
+}
+
+function Settings(p: { tab: Tab }) {
+  return (
+    <Box direction="column" gap={4}>
+      {p.tab.fields.map((f) => (
+        <Row key={f.key} title={f.title}>
+          <Control space={p.tab.space} field={f} />
+          {f.layer === "user" ? <ActionButton label="Padrão" onClick={() => permissions.setSetting(p.tab.space, f.key, null)} /> : null}
+        </Row>
       ))}
+    </Box>
+  );
+}
+
+function Permissions() {
+  const all = permissions.grants();
+  if (all.length === 0) return <Label text="Nenhum app pediu nada ainda" color="$textMuted" />;
+  return (
+    <Box direction="column" gap={4}>
+      {all.map((g) => (
+        <Box key={`${g.app}/${g.permission}/${g.scope}`} height={46} padding={[0, 12]} gap={12} align="center" radius={12} hoverBg="$hover">
+          <Box direction="column" gap={1} grow>
+            <Label text={`${g.app} · ${g.permission}`} size={13} color="$textBright" />
+            <Label text={g.scope || "em tudo"} size={11} color="$textFaint" maxWidth={420} />
+          </Box>
+          <Label text={g.allow ? "permitido" : "negado"} size={11} color={g.allow ? "$green" : "$red"} />
+          <ActionButton label="Esquecer" onClick={() => permissions.revoke(g)} />
+        </Box>
+      ))}
+    </Box>
+  );
+}
+
+function Activity() {
+  return (
+    <Box direction="column" gap={2}>
+      {permissions.trace().slice(0, 40).map((t) => (
+        <Label key={`${t.at}${t.method}${t.scope}`} size={11} color="$textMuted" text={`${t.app} → ${t.provider}.${t.method} · ${t.permission} ${t.scope} · ${t.decision}`} maxWidth={560} />
+      ))}
+    </Box>
+  );
+}
+
+function NavItem(p: { id: string; title: string }) {
+  return (
+    <Box height={34} padding={[0, 12]} align="center" radius={10} bg={() => (page() === p.id ? "$raised" : "#00000000")} hoverBg="$hover" onClick={() => page.set(p.id)}>
+      <Label text={p.title} size={13} color="$text" />
     </Box>
   );
 }
@@ -40,11 +98,21 @@ function Trace() {
 export default function SettingsWindow() {
   return (
     <Window title="Configurações" width={820} height={560} visible={open} onClose={() => open.set(false)}>
-      <Box grow scroll direction="column" gap={18} padding={22} bg="$surface">
-        <SectionTitle label="Permissões" />
-        <Permissions />
-        <SectionTitle label="Atividade" />
-        <Trace />
+      <Box grow bg="$surface">
+        <Box width={200} direction="column" gap={2} padding={12} bg="$sunken">
+          {() => permissions.tabs().map((t) => <NavItem key={`${t.space}/${t.title}`} id={`${t.space}/${t.title}`} title={t.title} />)}
+          <NavItem id="permissions" title="Permissões" />
+          <NavItem id="activity" title="Atividade" />
+        </Box>
+        <Box grow scroll direction="column" padding={22}>
+          {() => {
+            const shown = page();
+            if (shown === "permissions") return <Permissions />;
+            if (shown === "activity") return <Activity />;
+            const tab = permissions.tabs().find((t) => `${t.space}/${t.title}` === shown);
+            return tab ? <Settings tab={tab} /> : null;
+          }}
+        </Box>
       </Box>
     </Window>
   );

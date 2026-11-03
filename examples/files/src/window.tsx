@@ -28,6 +28,9 @@ onIntent("open-folder", ({ path }: { path: string }) => go(path));
 
 const parent = (path: string) => path.split("/").slice(0, -1).join("/") || "/";
 
+const settings = provider("settings");
+const showSizes = () => settings.subscribe<{ showSizes?: boolean }>("own")()?.showSizes ?? true;
+
 function size(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(0)} KB`;
@@ -41,7 +44,7 @@ function Row({ entry }: { entry: Entry }) {
     <ListRow
       title={entry.name}
       icon={entry.dir ? "folder" : "file"}
-      trailing={entry.dir ? "" : size(entry.size)}
+      trailing={() => (entry.dir || !showSizes() ? "" : size(entry.size))}
       height={36}
       selected={() => selected() === entry.path}
       onClick={() => (selected() === entry.path ? activate() : selected.set(entry.path))}
