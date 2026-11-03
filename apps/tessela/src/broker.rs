@@ -117,7 +117,7 @@ fn well_formed(scope: &str) -> bool {
 }
 
 fn fits(a: &Ask) -> bool {
-    a.scope.len() <= MAX_SCOPE && [&a.app, &a.provider, &a.method, &a.permission, &a.title].iter().all(|f| f.len() <= MAX_FIELD)
+    a.scope.len() <= MAX_SCOPE && [&a.app, &a.provider, &a.method, &a.permission, &a.title, &a.wayland, &a.x11].iter().all(|f| f.len() <= MAX_FIELD)
 }
 
 /// The same, shortened to where it can be written down.
@@ -136,6 +136,7 @@ fn clipped(a: &Ask) -> Ask {
         permission: clip(&a.permission, MAX_FIELD),
         title: clip(&a.title, MAX_FIELD),
         scope: clip(&a.scope, MAX_SCOPE),
+        ..Ask::default()
     }
 }
 
@@ -276,6 +277,10 @@ pub struct Ask {
     pub permission: String,
     pub title: String,
     pub scope: String,
+    /// `WAYLAND_DISPLAY` and `DISPLAY` of who asks: where they are, the broker
+    /// may have been started from a tty.
+    pub wayland: String,
+    pub x11: String,
 }
 
 /// A call standing on a question. Several can stand on one, each with its own
@@ -485,14 +490,26 @@ impl Inner {
 
 /// What draws the request is Settings, a system app, started if not there.
 /// `false` when no one can show it: the call is denied, not left waiting.
-fn surface() -> bool {
+fn surface(ask: &Ask) -> bool {
+    // Without one GPUI runs headless, without an error: nobody would see it.
+    if !cfg!(target_os = "macos") && ask.wayland.is_empty() && ask.x11.is_empty() {
+        log::warn!("broker: {} asks from no display, cannot show the request", ask.app);
+        return false;
+    }
     let Some(app) = Project::installed().into_iter().find(|p| p.name == "settings" && p.trust == Trust::System) else {
         log::warn!("broker: no system app named 'settings' to show permission requests");
         return false;
     };
     let started = std::env::current_exe().and_then(|exe| {
         let mut c = Command::new(exe);
-        c.arg("run").arg(&app.root).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        c.arg("run").arg(&app.root).stdin(Stdio::null()).stdout(Stdio::null()).stderr(log_file());
+        for (var, value) in [("WAYLAND_DISPLAY", &ask.wayland), ("DISPLAY", &ask.x11)] {
+            if value.is_empty() {
+                c.env_remove(var);
+            } else {
+                c.env(var, value);
+            }
+        }
         {
             use std::os::unix::process::CommandExt;
             c.process_group(0);
@@ -561,7 +578,7 @@ fn check(broker: &Broker, ask: Ask, conn: &UnixStream) -> anyhow::Result<bool> {
         }
     };
     broker.publish();
-    if start_surface && !surface() {
+    if start_surface && !surface(&ask) {
         let mut b = broker.inner.lock().unwrap();
         b.surface_started = None;
         let waiting: Vec<u64> = b.pending.iter().map(|p| p.id).collect();
@@ -931,8 +948,10 @@ pub fn watching(req: Value, on_state: impl FnMut(Value) + Send + 'static) -> std
 /// here is a no.
 pub fn allowed(provider: &str, method: &str, permission: &str, title: &str, scope: &str) -> bool {
     let app = std::env::var("TESSELA_APP").unwrap_or_default();
+    let env = |var| std::env::var(var).unwrap_or_default();
     let req = json!({ "op": "check", "app": app, "provider": provider, "method": method,
-                      "permission": permission, "title": title, "scope": scope });
+                      "permission": permission, "title": title, "scope": scope,
+                      "wayland": env("WAYLAND_DISPLAY"), "x11": env("DISPLAY") });
     match request(&req) {
         Ok(v) => v["allow"].as_bool().unwrap_or(false),
         Err(e) => {
