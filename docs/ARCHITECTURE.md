@@ -116,7 +116,7 @@ caminho para isso é rodar o engine em WASM, sem mudar a API do guest.
 | **1** ✓ | ids estáveis e patches, schemas e componentes de app com fallback, eventos de ponteiro, ações declarativas, timers, pool de workers, quotas, `persist` | marathon usando tudo isso, benchmark igual |
 | **1.5** ✓ | projetos com entradas e pacotes, primitivos estilizados e temas, superfícies e popups, módulos de dados, `memo`, runner com plugins, devtools (CLI e gráfico, com destaque e seleção na shell) e `--nested` | adwaita-shell (barra, gaveta, launcher) |
 | **2a** ✓ só no macOS | corte vertical da [ADR 0024](adr/0024-ecossistema-broker-e-confinamento.md): providers oficiais, intents, widgets como superfícies remotas, broker e permissões em runtime, configurações, app Settings, cadeia de chamadas no devtools | `examples/files`, `examples/sidebar`, `examples/settings` |
-| **2b** | confinamento: sandbox do sistema, identidade dada pela instalação, broker no caminho das chamadas, permissões de providers de terceiros, testes adversários | `examples/files` confinado de fato, com um provider de miniaturas |
+| **2b** em parte | confinamento: sandbox do sistema ✓ só no Linux, testes adversários ✓ (veja [Confinamento](#confinamento)); falta identidade dada pela instalação, broker no caminho das chamadas | `examples/files` confinado de fato, com um provider de miniaturas |
 | **2c** | catálogo de providers (apps, janelas, timers), contribuições de busca, schemas → tipos, navegação por teclado | launcher completo; farol e adwaita-shell sobre os providers |
 | **3** | modo remoto (patches + eventos pela rede), renderer HTML para celular | launchpad, controle de jogo |
 | **4** | pacotes assinados, rede P2P; mensageria interna | "Malha", mensageria |
@@ -162,15 +162,59 @@ Permissões saíram da fase 4 e vieram com os providers, como a ADR 0024 pede. A
   aberto por um intent, e `--project files.widget-recent` um widget. Quem é aberto pelo
   broker herda o ambiente do broker, não o de quem pediu.
 
+### Confinamento
+
+No Linux, `trust = "confined"` é Landlock mais um filtro seccomp
+(`apps/tessela/src/confine.rs`), contra o engine ou a GPU tomados por código nativo.
+O que vale em cada execução sai em uma linha no início do log e em
+`tessela devtools overview`. `tessela run <app> --confine-check` tenta tudo de dentro
+do sandbox e mostra o errno de cada tentativa; `apps/tessela/tests/confine.rs` faz o
+mesmo num mundo só dele.
+
+- **Um processo fica de fora.** O domínio passa para tudo que o processo inicia, e
+  providers existem para fazer o que o runner não pode. Então o runner se divide antes
+  de entrar, ainda com uma só thread. A metade de fora (`outside.rs`) inicia os
+  providers e o gate com o que o manifesto dizia antes do fork, e não aceita
+  pedido para iniciar nada. Só ouve um tipo de pedido pelo par de sockets: um intent
+  do próprio app, conferido com o manifesto. Ela morre junto com o runner.
+- **O runner** lê o sistema (`/usr`, `/lib*`, `/bin`, `/opt`, `/etc`, `/sys`, a store
+  do Nix ou do Guix), o projeto, as fontes e os ícones. Escreve só em
+  `<state>/<app>`, abre a GPU e conecta, por caminho, só ao compositor e a `services/`.
+  Não executa nada, não tem TCP nem UDP, não sinaliza nem inspeciona outro processo, e
+  de `/proc` lê só uma lista de entradas.
+- **O provider do próprio app** roda atrás do gate, num domínio dele: executa o sistema
+  e o projeto, lê `/proc`, escreve só em `<state>/.data/<app>` e cria seu socket em
+  `gated/`. Não tem rede nenhuma, como a ADR pede: ainda não há como declarar rede.
+- **Providers oficiais, gate e broker ficam de fora.** Quem é o app sai do ambiente que
+  a metade de fora deu ao provider, nunca do guest. Apps `trusted` e `system` rodam
+  como sempre.
+- **O broker** não sobe de dentro de um sandbox: `broker::connect` recusa, e quem o
+  inicia é a metade de fora. Todo pedido a ele carrega um token de um arquivo 0600 que
+  nenhuma regra cobre, então um processo confinado não pode se dizer `settings` nem
+  mandar `decide`, nem nos kernels em que alcança o socket.
+- **O portal** é alcançado de fora: o esquema de cores chega ao runner pela metade de
+  fora, e o seletor de pasta roda no provider `files`.
+- **O que depende do kernel:** sem Landlock, ou fora do Linux, o app roda como antes,
+  e o log e o overview dizem `NOT confined`. Abaixo do ABI 9, o log diz o que ficou de
+  fora (TCP no 4, sockets abstratos e sinais no 6, sockets Unix por caminho no 9).
+
 ### O que ainda não é verdade
 
-- **O nível confinado não confina.** Não há bubblewrap nem Landlock em lugar nenhum.
-  `trust = "confined"` só faz o runner recusar `plugins` e `provider:registry` e
-  avisar no log; o processo roda como qualquer outro.
-- **A identidade é declarada.** Vem de `TESSELA_APP`, definido pelo runner e trocável
-  com `--name`. Até haver confinamento, os sockets (broker, providers, `intents.sock`)
-  estão ao alcance de qualquer processo do mesmo usuário. O broker decide para apps
-  que cooperam.
+- **Só o Linux com Landlock ABI 9 confina contra código nativo.** Abaixo disso, um
+  processo tomado alcança o barramento da sessão, que inicia qualquer coisa fora do
+  sandbox, e os sockets de outros apps. O token protege só o broker. Sem Landlock, e no
+  macOS, nada é imposto, embora o app rode.
+- **O Wayland não isola os apps.** O socket do compositor é todo o protocolo: nada usa
+  `wp_security_context_v1`, então um runner tomado pode pedir layer-shell, captura de
+  tela, teclado virtual ou a área de transferência, se o compositor os oferecer.
+- **O que o Landlock não vê continua aberto.** `stat`, `access`, `readlink` e a
+  caminhada por caminhos mostram nomes e tamanhos do home. `/etc` e `/sys` são legíveis,
+  e um dotfile que é link para a store (home-manager) também. `setpriority` e `prlimit`
+  alcançam outros processos do usuário. O filtro só existe em x86_64 e aarch64.
+- **A identidade é declarada entre os que estão fora do sandbox.** Vem de `TESSELA_APP`,
+  definido pelo runner e trocável com `--name`. Qualquer processo do mesmo usuário fora
+  de um sandbox lê o token e alcança os sockets (broker, providers, `intents.sock`), e
+  pode reescrever `permissions.db`. O broker decide para apps que cooperam.
 - **O manifesto declara a própria confiança.** Só `system` depende de onde o app está.
   `trusted` vale para quem escrever `trusted`, e sem o campo o padrão no código é
   `Trusted`, enquanto a ADR diz Confinado.
@@ -186,10 +230,14 @@ Permissões saíram da fase 4 e vieram com os providers, como a ADR 0024 pede. A
   runner por widget. O `refresh` da ADR não existe no manifesto, que recusa o campo.
 - **Revogar vale só para as próximas chamadas.** Assinaturas ativas não são encerradas.
 - **`context` não foi separado:** relógio continua junto com usuário, hostname e home.
-- **Nada disto foi verificado no Linux ou no Wayland.** O corte rodou no macOS, sem
-  layer-shell nem Hyprland.
-- **Validação da ADR 0024:** faltam o provider de miniaturas, os testes adversários e a
-  migração do farol para os providers de apps, janelas e arquivos. O SIGSEGV do QuickJS
-  segue em aberto, e nenhum teste o reproduz.
+- **O confinamento foi verificado numa máquina só:** NixOS, kernel 7.1.5, Landlock
+  ABI 9, GPU Intel com Mesa, sway sem tela. Não foram verificados Hyprland (o socket
+  dele é recusado, então o que `tessela-desktop` lê de lá deve ficar vazio num app
+  confinado), X11, NVIDIA, outra distro e kernels com ABI abaixo de 9. O caso sem
+  Landlock só foi simulado, com as chamadas respondendo `ENOSYS`.
+- **Validação da ADR 0024:** faltam o provider de miniaturas e a migração do farol para
+  os providers de apps, janelas e arquivos. Os testes adversários usam um provider em
+  shell, no lugar do de miniaturas. O SIGSEGV do QuickJS segue em aberto, e nenhum teste
+  o reproduz.
 
 Decisões registradas em [`docs/adr/`](adr/).

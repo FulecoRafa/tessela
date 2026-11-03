@@ -9,11 +9,13 @@
 //!                                           broker ──▶ Settings
 //! ```
 //!
-//! A process and not a check in the runner: the runner is meant to end up in
-//! the app's sandbox (and no faith in the engine is needed meanwhile), while the
-//! gate stays out, and the provider just gets another directory for its socket.
-//! Until that sandbox exists, what keeps a process of the same user away from
-//! `gated/` is nothing: guests cannot name it, that is all.
+//! A process and not a check in the runner: the runner of a confined app is in
+//! its sandbox (confine.rs), while the gate stays out, started by what stays out
+//! with it (outside.rs), and the provider, in a sandbox of its own, just gets
+//! another directory for its socket. The sandbox has no rule for `gated/`, so the
+//! runner cannot get past the gate. That takes Landlock ABI 9: below it, and for any
+//! process of the same user outside a sandbox, what keeps them away from `gated/`
+//! is nothing: guests cannot name it, that is all.
 //!
 //! What is not in the manifest is denied here. What is goes to the broker on
 //! every call, no answer kept, so a revocation holds from the next one. A

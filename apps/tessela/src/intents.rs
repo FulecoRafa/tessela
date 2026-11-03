@@ -8,7 +8,7 @@
 //!
 //! The intent runs in this process, with this app's authority. Parameters are
 //! checked against the manifest here too, since the socket has no broker in
-//! front of it yet: any process of the same user can reach it.
+//! front of it yet: any process of the same user outside a sandbox can reach it.
 //!
 //! ```tsx
 //! // True in a run started for this intent, which is on its way.

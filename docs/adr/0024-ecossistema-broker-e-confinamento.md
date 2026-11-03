@@ -1,13 +1,15 @@
 # 0024 — Ecossistema: níveis de confiança, broker, contribuições e permissões
 
-Estado: aceita, implementada em parte. O corte vertical existe e roda no macOS:
-intents, widgets como superfícies remotas, broker (`tessela broker`),
-`permissions.db`, `settings.db`, o app Settings e a cadeia de chamadas no devtools.
-**O nível confinado ainda não confina nada:** não há sandbox do sistema, a identidade
-vem de `TESSELA_APP`, definido pelo runner, e os sockets estão ao alcance de qualquer
-processo do mesmo usuário. O manifesto declara a própria confiança, e o padrão no
-código é `Trusted`, não Confinado como decidido aqui. O estado de cada parte está no
-[roteiro](../ARCHITECTURE.md#roteiro), fases 2a e 2b.
+Estado: aceita, implementada em parte. O corte vertical existe: intents, widgets como
+superfícies remotas, broker (`tessela broker`), `permissions.db`, `settings.db`, o app
+Settings e a cadeia de chamadas no devtools.
+**O nível confinado confina só no Linux,** com Landlock e um filtro seccomp, e por
+inteiro só a partir do ABI 9 do Landlock (veja
+[Confinamento](../ARCHITECTURE.md#confinamento)). No macOS e num Linux sem Landlock, um
+app confinado roda sem sandbox, e o log e o devtools dizem isso. Entre os processos fora
+de um sandbox, a identidade ainda vem de `TESSELA_APP`, definido pelo runner. O manifesto
+declara a própria confiança, e o padrão no código é `Trusted`, não Confinado como decidido
+aqui. O estado de cada parte está no [roteiro](../ARCHITECTURE.md#roteiro), fases 2a e 2b.
 
 Complementa as ADRs [0004](0004-capacidades.md),
 [0006](0006-pontos-de-extensao-sob-demanda.md) e
@@ -65,7 +67,10 @@ Parâmetros de sandbox são fixados ao iniciar o processo. Acesso à rede, porta
 é declarado no manifesto, aprovado pelo usuário e só muda com um reinício.
 
 Enquanto não houver mecanismo equivalente em outra plataforma, o nível confinado
-fica indisponível nela: os apps de lá são só de sistema ou confiáveis.
+não confina nela. Isto mudou o que se decidiu de início, que era deixá-lo indisponível:
+um app confinado roda sem sandbox, para que o mesmo projeto rode no macOS, e diz isso no
+log e em `tessela devtools overview`. Um Linux sem Landlock faz o mesmo, com um aviso.
+Se ali o app deve se recusar a iniciar continua em aberto.
 
 ### Um broker como centro
 O desenho põe o Tessela no centro, e isso passa a ser um processo: um broker
@@ -163,9 +168,11 @@ provider. Caracteres de controle, invisíveis e de direção são recusados. Um 
 que apenas soa como o sistema ("Atualização de segurança") não dá para detectar:
 quem protege disso é o nome do app ao lado, e, um dia, a origem assinada do pacote.
 
-O provider em si ainda roda fora de sandbox, com o mesmo uid do usuário: enquanto o
-sandbox não existir, o gate protege o provider de um guest, e não o sistema de um
-provider. `examples/notes` é o caminho inteiro, com o provider em Node.
+O provider do próprio app roda num sandbox dele, e os dados dele saem do estado do
+app, para `<state>/.data/<app>`: assim, o runner não alcança o que está atrás do gate.
+Os providers oficiais e o gate ficam fora do sandbox do app, iniciados antes de ele
+começar por um processo que não recebe comandos (`apps/tessela/src/outside.rs`).
+`examples/notes` é o caminho inteiro, com o provider em Node.
 
 O catálogo inicial vem do que já está duplicado: apps, Hyprland e timers. Depois,
 serviços da adwaita-shell e do farol. Atrás deles fica o que varia por plataforma
@@ -304,10 +311,9 @@ direto de permissão: pedir a home.
    permissão, e todas as tentativas falham.
 
 **Bloqueia aceitar apps de terceiros de verdade:** o SIGSEGV do QuickJS investigado;
-o provider de terceiro rodando em sandbox (um projeto confinado já pode trazer o
-único plugin que é o seu `[provider]`, atrás do gate, mas ele ainda roda solto, com
-o uid do usuário; qualquer outro plugin continua recusado fora do nível confiável);
-identidade atribuída pela instalação; `context` separado.
+o que um cliente do Wayland confinado ainda pode pedir ao compositor (veja "Em aberto");
+identidade atribuída pela instalação; `context` separado. Um projeto confinado pode
+trazer só o plugin que é o seu `[provider]`, atrás do gate e em sandbox.
 
 ## Consequências
 - O tessela ganha um processo residente, ao contrário de "um app, um processo e
@@ -326,9 +332,18 @@ identidade atribuída pela instalação; `context` separado.
   isso o corte vertical vem antes de qualquer outro tipo de contribuição.
 
 ## Em aberto
-- **Runner confinado com GPU e Wayland:** não foi testado. Se o custo ou a
-  compatibilidade não servirem, o guest volta a depender só do sandbox do engine,
-  e o caminho para WASM, citado na arquitetura, ganha prioridade.
+- **Runner confinado com GPU e Wayland:** funciona com Mesa e GPU Intel, em sway. Não
+  foi testado com NVIDIA, cujos dispositivos têm regra, mas cuja biblioteca pode querer o
+  que o domínio não dá, nem com Hyprland. Se o custo ou a compatibilidade não servirem,
+  o guest volta a depender só do sandbox do engine, e o caminho para WASM, citado na
+  arquitetura, ganha prioridade.
+- **Kernels sem o ABI 9 do Landlock:** sem o direito de conectar por caminho, um runner
+  tomado alcança o barramento da sessão, e por ele inicia o que quiser fora do sandbox.
+  O app roda e diz isso no log. Falta decidir se deveria se recusar a iniciar, ou
+  receber os sockets já abertos, com um filtro que feche `connect`, ou usar outro meio
+  (bubblewrap, um namespace de montagem).
+- **Rede de um provider:** um provider confinado não tem rede nenhuma, e ainda não há
+  como declará-la no manifesto.
 - **Protocolos privilegiados do Wayland:** um runner confinado com acesso ao Wayland
   pode abrir layer-shell e cobrir a tela se o compositor não restringir. O caminho
   esperado é `wp_security_context_v1`, que marca o cliente como confinado e permite ao
