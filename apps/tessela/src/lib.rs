@@ -100,6 +100,7 @@ impl log::Log for Logger {
             {
                 d.host_log(r.level(), &r.args().to_string());
             }
+            outside::to_console(r.level(), &r.args().to_string());
         }
     }
     fn flush(&self) {}
@@ -285,11 +286,14 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
     let offers = intents::Intents::new(manifest, args.for_intent.clone());
     let raises = offers.raises();
 
+    // Nobody looks at these, and for them a broker would stay behind after the run.
+    let follows_setting = !args.headless && !args.confine_check;
     // In a sandbox the plugins are what stays out of it (outside.rs). Until going
     // in, this stays one thread.
     let (plugins, relay) = if sandbox.is_some() {
         let lock = _instance.as_ref().map(std::os::fd::AsRawFd::as_raw_fd);
-        (None, Some(Arc::new(outside::start(&project, &offers, &services, lock)?)))
+        let wants = outside::Wants { console: args.devtools, setting: follows_setting };
+        (None, Some(Arc::new(outside::start(&project, &offers, &services, lock, wants)?)))
     } else {
         project.keep_stderr_log_short();
         (Some(Arc::new(Plugins::start(&project.plugins, &project.root, &services))), None)
@@ -381,6 +385,11 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
     }
     let app = builder.build()?;
 
+    // In a sandbox the broker is out of reach: what stayed out follows the
+    // setting, and what it tells is already the chosen scheme.
+    if relay.is_none() && follows_setting {
+        follow_scheme_setting(desktop.context.clone());
+    }
     let result = if args.widget.is_some() {
         app.run(widgets::Remote)
     } else if args.headless {
@@ -390,11 +399,6 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
         }
         app.run(r)
     } else {
-        // In a sandbox the broker is out of reach: what stayed out follows the
-        // setting, and what it tells is already the chosen scheme.
-        if relay.is_none() {
-            follow_scheme_setting(desktop.context.clone());
-        }
         run_gpui(app, &project, &desktop, args.dev, devtools, raises)
     };
     if let Some(plugins) = plugins {

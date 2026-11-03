@@ -351,6 +351,33 @@ fn a_signal_for_the_group_stops_the_provider_and_what_it_started() {
     wait_for("the provider's child to go", || !Path::new("/proc").join(&child).exists());
 }
 
+/// What it says is outside, and the console is on the other side of the sandbox.
+#[test]
+fn what_a_provider_says_reaches_the_console() {
+    let w = World::new(WITH_PROVIDER);
+    let provider = w.path("apps/probe/provider.sh");
+    write(&provider, "#!/bin/sh\nwhile :; do echo said-by-the-provider; sleep 0.1; done\n");
+    std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut run = w.command().args(["--headless", "--seconds", "30", "--devtools"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let console = || base_command(&w.dir).args(["devtools", "--project", "probe", "console"]).output().unwrap();
+    wait_for("the line in the console", || String::from_utf8_lossy(&console().stdout).contains("said-by-the-provider"));
+    let _ = run.kill();
+    let _ = run.wait();
+}
+
+/// `--confine-check` is meant to be harmless on a real session.
+#[test]
+fn a_check_leaves_no_broker_behind() {
+    let mut w = World::new(FILES);
+    w.broker.kill().unwrap();
+    w.broker.wait().unwrap();
+    let socket = w.path("run/tessela/broker.sock");
+    let _ = std::fs::remove_file(&socket);
+    w.check();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!socket.exists());
+}
+
 #[test]
 fn a_trusted_app_is_told_it_has_no_sandbox() {
     let w = World::new(&FILES.replace("confined", "trusted"));

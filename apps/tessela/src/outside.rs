@@ -24,7 +24,8 @@
 //!
 //! Because a widget cannot start the app that offers it, nor reach its socket. And it
 //! tells the runner what it can no longer ask: `{"scheme":"dark"}` (the portal's,
-//! or what the user chose over it) and `{"plugins":{...}}`. The log the runner writes
+//! or what the user chose over it) and `{"plugins":{...}}`, and, for a devtools
+//! console, what it logs: `{"log":"INFO","text":"..."}`. The log the runner writes
 //! to is kept short from here, as it cannot be opened from inside.
 //!
 //! It ends when the pair closes, which the runner dying also does, stopping the
@@ -36,7 +37,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -51,6 +52,25 @@ use crate::project::Project;
 /// The longest line either side reads: more than this closes the pair.
 const MAX_LINE: u64 = 1 << 20;
 const PLUGINS_EVERY: Duration = Duration::from_secs(1);
+
+/// What the run needs of this side, beyond the plugins.
+pub struct Wants {
+    /// A devtools console is listening, on the other side.
+    pub console: bool,
+    /// Someone looks at this app, so it follows the `colorScheme` setting, which
+    /// starts the broker if it is not there.
+    pub setting: bool,
+}
+
+/// How what is logged here reaches the console, when one is listening.
+static CONSOLE: OnceLock<Box<dyn Fn(log::Level, &str) + Send + Sync>> = OnceLock::new();
+
+/// For the logger: a line logged on this side.
+pub fn to_console(level: log::Level, text: &str) {
+    if let Some(tell) = CONSOLE.get() {
+        tell(level, text);
+    }
+}
 
 /// The runner's end.
 pub struct Relay {
@@ -67,7 +87,7 @@ pub struct Relay {
 
 /// Forks. In the runner this returns; the other side never does. The caller is
 /// on the process's only thread, which fork would otherwise leave half-held locks of.
-pub fn start(project: &Project, offers: &Arc<Intents>, services: &Path, lock: Option<RawFd>) -> anyhow::Result<Relay> {
+pub fn start(project: &Project, offers: &Arc<Intents>, services: &Path, lock: Option<RawFd>, wants: Wants) -> anyhow::Result<Relay> {
     let threads = std::fs::read_dir("/proc/self/task").map(Iterator::count).unwrap_or(1);
     anyhow::ensure!(threads == 1, "a sandbox needs to start on one thread, and this process has {threads}");
     let (ours, theirs) = UnixStream::pair().context("a socket pair")?;
@@ -83,7 +103,7 @@ pub fn start(project: &Project, offers: &Arc<Intents>, services: &Path, lock: Op
                 // lock with the runner's copy of the descriptor.
                 unsafe { libc::close(lock) };
             }
-            stay_outside(theirs, project, offers, services)
+            stay_outside(theirs, project, offers, services, wants)
         }
         outside => Ok(Relay {
             outside,
@@ -100,7 +120,7 @@ pub fn start(project: &Project, offers: &Arc<Intents>, services: &Path, lock: Op
 /// stopped with one of these. A handler goes away there.
 extern "C" fn left_to_the_runner(_: libc::c_int) {}
 
-fn stay_outside(conn: UnixStream, project: &Project, offers: &Arc<Intents>, services: &Path) -> ! {
+fn stay_outside(conn: UnixStream, project: &Project, offers: &Arc<Intents>, services: &Path, wants: Wants) -> ! {
     for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
         // SAFETY: the handler does nothing.
         unsafe {
@@ -125,7 +145,6 @@ fn stay_outside(conn: UnixStream, project: &Project, offers: &Arc<Intents>, serv
         }
     }
     project.keep_stderr_log_short();
-    let plugins = Arc::new(Plugins::start(&project.plugins, &project.root, services));
     let out = Arc::new(Mutex::new(conn.try_clone().expect("the other half of a socket pair")));
 
     let tell = {
@@ -134,8 +153,15 @@ fn stay_outside(conn: UnixStream, project: &Project, offers: &Arc<Intents>, serv
             let _ = writeln!(out.lock().unwrap(), "{v}");
         }
     };
+    if wants.console {
+        let tell = tell.clone();
+        let _ = CONSOLE.set(Box::new(move |level, text| tell(json!({ "log": level.as_str(), "text": text }))));
+    }
+    let plugins = Arc::new(Plugins::start(&project.plugins, &project.root, services));
     let context = Arc::new(Context::new(None));
-    crate::follow_scheme_setting(context.clone());
+    if wants.setting {
+        crate::follow_scheme_setting(context.clone());
+    }
     let forward = |values: Receiver<String>, key: &'static str| {
         let tell = tell.clone();
         std::thread::spawn(move || {
@@ -215,6 +241,10 @@ impl Relay {
                 } else if let Some(p) = told.get("plugins") {
                     if let Ok(status) = serde_json::from_value(p.clone()) {
                         *this.plugins.lock().unwrap() = status;
+                    }
+                } else if let Some(level) = told["log"].as_str().and_then(|l| l.parse().ok()) {
+                    if let Some(d) = crate::DEVTOOLS.get() {
+                        d.host_log(level, told["text"].as_str().unwrap_or_default());
                     }
                 } else if let Some(delivered) = told["delivered"].as_bool() {
                     let error = told["error"].as_str().unwrap_or("the app did not answer").to_string();
