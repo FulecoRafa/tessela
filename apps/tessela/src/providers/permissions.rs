@@ -43,6 +43,7 @@ pub fn run() -> anyhow::Result<()> {
     let grants = svc.topic("grants", Value::Array(Vec::new()));
     let trace = svc.topic("trace", Value::Array(Vec::new()));
     let settings = svc.topic("settings", Value::Array(Vec::new()));
+    let problems = svc.topic("problems", json!({ "truncated": false }));
     svc.method("decide", |a: Decide| async move {
         unblock(move || broker::request(&json!({ "op": "decide", "id": a.id, "decision": a.decision })))
             .await
@@ -72,6 +73,7 @@ pub fn run() -> anyhow::Result<()> {
         grants.publish(s["grants"].clone());
         trace.publish(s["trace"].clone());
         settings.publish(s["settings"].clone());
+        problems.publish(json!({ "permissions": s["permissions_error"], "settings": s["settings_error"], "truncated": s["truncated"] == true }));
     })?;
     svc.run(async {
         loop {

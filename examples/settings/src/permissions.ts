@@ -9,6 +9,9 @@ const broker = provider("permissions");
 export const pending = () => broker.subscribe<Request[]>("pending")() ?? [];
 export const grants = () => broker.subscribe<Grant[]>("grants")() ?? [];
 export const trace = () => broker.subscribe<TraceEntry[]>("trace")() ?? [];
+/** What the broker could not read or send: without it, an empty list looks like an answer. */
+export interface Problems { permissions?: string | null; settings?: string | null; truncated?: boolean }
+export const problems = () => broker.subscribe<Problems>("problems")() ?? {};
 export const decide = (id: number, decision: "once" | "always" | "deny") => broker.call("decide", { id, decision });
 export const revoke = (g: Grant) => broker.call("revoke", { app: g.app, provider: g.provider, permission: g.permission, scope: g.scope });
 

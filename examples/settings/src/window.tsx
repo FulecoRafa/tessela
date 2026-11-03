@@ -87,6 +87,21 @@ function Activity() {
   );
 }
 
+function Problems() {
+  const p = permissions.problems();
+  const lines = [
+    p.permissions ? `As permissões não puderam ser lidas, e o que depende delas está sendo negado. ${p.permissions}` : "",
+    p.settings ? `As configurações não puderam ser lidas: os apps seguem nos valores padrão, e nada do que mudar aqui será salvo. ${p.settings}` : "",
+    p.truncated ? "Há dados demais para mostrar: parte da atividade, das permissões ou das configurações ficou de fora." : "",
+  ].filter((l) => l !== "");
+  if (lines.length === 0) return null;
+  return (
+    <Box direction="column" gap={6} padding={[10, 12]} radius={12} bg="$raised" border="$red">
+      {lines.map((l) => <Label key={l} text={l} size={12} color="$textBright" wrap lines={4} maxWidth={530} />)}
+    </Box>
+  );
+}
+
 function NavItem(p: { id: string; title: string }) {
   return (
     <Box height={34} padding={[0, 12]} align="center" radius={10} bg={() => (page() === p.id ? "$raised" : "#00000000")} hoverBg="$hover" onClick={() => page.set(p.id)}>
@@ -104,7 +119,8 @@ export default function SettingsWindow() {
           <NavItem id="permissions" title="Permissões" />
           <NavItem id="activity" title="Atividade" />
         </Box>
-        <Box grow scroll direction="column" padding={22}>
+        <Box grow scroll direction="column" gap={14} padding={22}>
+          {() => <Problems />}
           {() => {
             const shown = page();
             if (shown === "permissions") return <Permissions />;
