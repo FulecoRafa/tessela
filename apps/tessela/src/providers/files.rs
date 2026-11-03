@@ -206,8 +206,23 @@ fn choose_folder() -> Result<Option<String>, String> {
         log::warn!("files: no folder chooser: {e}");
         NO_CHOOSER.to_string()
     })?;
+    chooser_answer(&out, cfg!(target_os = "macos"))
+}
+
+/// What a chooser's end means. Cancelling is an answer, nothing was chosen; a
+/// chooser that broke is not, and must not look like the user changed their mind.
+/// zenity cancels with exit 1. osascript exits 1 for any error, and names this one.
+fn chooser_answer(out: &std::process::Output, osascript: bool) -> Result<Option<String>, String> {
+    let said = String::from_utf8_lossy(&out.stderr);
+    if out.status.code() == Some(1) && (!osascript || said.contains("(-128)")) {
+        return Ok(None);
+    }
+    if !out.status.success() {
+        log::warn!("files: the folder chooser failed ({}): {}", out.status, said.trim());
+        return Err(format!("O seletor de pastas falhou ({})", out.status));
+    }
     let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    Ok((out.status.success() && !chosen.is_empty()).then_some(chosen))
+    Ok((!chosen.is_empty()).then_some(chosen))
 }
 
 /// `~/.local/state/tessela/<app>/files-recent.json`: per app, and read back
@@ -307,6 +322,26 @@ pub fn run() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chooser_that_fails_is_not_a_cancel() {
+        // A stand-in for the chooser: prints, complains and exits as told.
+        let ends = |script: &str, osascript: bool| {
+            let out = std::process::Command::new("sh").args(["-c", script]).output().unwrap();
+            chooser_answer(&out, osascript)
+        };
+        for osascript in [false, true] {
+            assert_eq!(ends("echo /casa/pasta", osascript), Ok(Some("/casa/pasta".to_string())));
+            assert_eq!(ends("exit 0", osascript), Ok(None), "nothing chosen");
+            assert!(ends("echo /casa; exit 5", osascript).is_err());
+        }
+        // zenity: 1 is cancel, 5 the timeout, 255 its own error.
+        assert_eq!(ends("exit 1", false), Ok(None));
+        assert!(ends("exit 255", false).is_err());
+        // osascript: 1 either way.
+        assert_eq!(ends("echo 'execution error: User canceled. (-128)' >&2; exit 1", true), Ok(None));
+        assert!(ends("echo 'execution error: boom (-2700)' >&2; exit 1", true).is_err());
+    }
 
     #[test]
     fn folders_come_first_and_hidden_entries_stay_out() {
