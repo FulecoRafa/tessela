@@ -185,3 +185,58 @@ fn an_app_that_uses_console_keeps_its_intents_and_its_lines_reach_devtools() {
     assert!(console.contains("warn"), "{console}");
     assert!(console.contains("cuidado {\"a\":1}"), "{console}");
 }
+
+const THROWS: &str = r#"
+throw new Error("quebrei ao iniciar");
+"#;
+
+#[test]
+fn an_app_that_throws_at_start_says_so_and_does_not_keep_anyone_waiting() {
+    let run = Run::with_window(THROWS, &[]);
+    run.wait_for_text("Error");
+    let asked = Instant::now();
+    let reply = run.send(r#"{"name":"open","params":{}}"#);
+    assert!(asked.elapsed() < Duration::from_secs(2), "{:?}", asked.elapsed());
+    assert!(reply.contains("\"ok\":false"), "{reply}");
+    assert!(reply.contains("'window' failed: quebrei ao iniciar"), "{reply}");
+    assert!(reply.contains("'open'"), "{reply}");
+}
+
+#[test]
+fn asked_before_it_threw_the_answer_is_still_why() {
+    // Who starts an app for an intent asks as soon as the socket is there.
+    let run = Run::with_window(THROWS, &[]);
+    let socket = runtime(&run.dir).join("intents.sock");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while UnixStream::connect(&socket).is_err() {
+        assert!(Instant::now() < deadline, "no socket");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let asked = Instant::now();
+    let reply = run.send(r#"{"name":"open","params":{}}"#);
+    assert!(asked.elapsed() < Duration::from_secs(4), "{:?}", asked.elapsed());
+    assert!(reply.contains("quebrei ao iniciar"), "{reply}");
+}
+
+#[test]
+fn fixed_while_running_it_answers_again() {
+    let run = Run::with_window(THROWS, &[]);
+    run.wait_for_text("Error");
+    assert!(run.send(r#"{"name":"open","params":{}}"#).contains("quebrei"));
+    std::fs::write(run.dir.join("app/src/window.tsx"), WINDOW).unwrap();
+    run.wait_for_text("shown:");
+    let reply = run.send(r#"{"name":"open","params":{}}"#);
+    assert!(reply.contains("\"ok\":true"), "{reply}");
+    run.wait_for_text("shown:opened");
+}
+
+#[test]
+fn an_app_that_is_well_and_handles_nothing_still_says_that() {
+    // Not a failure to report, and it may register late: the old wait and words.
+    let run = Run::with_window(r#"export default function W() { return <Window title="w"><Label text="up" /></Window>; }"#, &[]);
+    run.wait_for_text("up");
+    let asked = Instant::now();
+    let reply = run.send(r#"{"name":"open","params":{}}"#);
+    assert!(asked.elapsed() >= Duration::from_secs(4), "{:?}", asked.elapsed());
+    assert!(reply.contains("no surface handles the intent 'open'"), "{reply}");
+}

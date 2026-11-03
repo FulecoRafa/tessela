@@ -27,7 +27,7 @@ use tessela_core::{EngineFactory, Handler, Module, Node};
 
 pub use headless::Headless;
 pub use manifest::Manifest;
-pub use probe::{GraphStats, Probe};
+pub use probe::{GraphStats, Health, Probe};
 pub use sources::Entry;
 
 use sources::Origin;
@@ -141,6 +141,7 @@ pub struct AppBuilder {
     extensions: Vec<Origin>,
     workers: usize,
     probe: Option<Arc<dyn Probe>>,
+    health: Option<Health>,
 }
 
 impl Default for AppBuilder {
@@ -155,6 +156,7 @@ impl Default for AppBuilder {
             extensions: Vec::new(),
             workers: cores.clamp(1, 4),
             probe: None,
+            health: None,
         }
     }
 }
@@ -206,6 +208,12 @@ impl AppBuilder {
         self
     }
 
+    /// Hear how each extension fares. See [`Health`].
+    pub fn health(mut self, health: Health) -> Self {
+        self.health = Some(health);
+        self
+    }
+
     /// Worker threads shared by all extensions (default: cores, at most 4).
     pub fn workers(mut self, n: usize) -> Self {
         self.workers = n.max(1);
@@ -224,6 +232,7 @@ impl AppBuilder {
             extensions: self.extensions,
             workers: self.workers,
             probe: self.probe,
+            health: self.health,
         })
     }
 }
@@ -235,6 +244,7 @@ pub struct App {
     extensions: Vec<Origin>,
     workers: usize,
     probe: Option<Arc<dyn Probe>>,
+    health: Option<Health>,
 }
 
 impl App {
@@ -274,6 +284,7 @@ impl App {
             supported,
             frames: frames_tx,
             probe: self.probe.clone(),
+            health: self.health,
         });
         let (slots, workers) = worker::spawn_pool(shared, self.extensions, self.workers);
         if let Some(p) = &self.probe {

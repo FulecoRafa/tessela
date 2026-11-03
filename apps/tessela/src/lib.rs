@@ -364,7 +364,8 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
         .module(UnixServices::new([services.clone()]))
         .module(Timers::new())
         .shared_module(state.clone())
-        .shared_module(offers)
+        .shared_module(offers.clone())
+        .health(Arc::new(move |surface, error| offers.surface_fares(surface, error)))
         .module(widgets::Widgets::default());
     let devtools = args.devtools.then(|| {
         let d = Devtools::new();

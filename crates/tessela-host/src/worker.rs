@@ -20,7 +20,7 @@ use tessela_core::{
     PersistStore, Sink,
 };
 
-use crate::probe::{GraphStats, Probe};
+use crate::probe::{GraphStats, Health, Probe};
 use crate::sources::{FileSources, Origin};
 use crate::{Frame, Slot, UiEvent};
 
@@ -31,6 +31,7 @@ pub(crate) struct Shared {
     pub supported: HashSet<String>,
     pub frames: Sender<Frame>,
     pub probe: Option<Arc<dyn Probe>>,
+    pub health: Option<Health>,
 }
 
 pub(crate) enum Msg {
@@ -93,6 +94,17 @@ struct Ext {
     reconciler: Reconciler,
     persist: PersistStore,
     dirty: bool,
+    /// Last said to [`Shared::health`]: `None` before anything was.
+    health: Option<Option<String>>,
+}
+
+/// Tells [`Shared::health`] how `name` fares, if that is news.
+fn tell_health(shared: &Shared, name: &str, said: &mut Option<Option<String>>, error: Option<&str>) {
+    let Some(tell) = &shared.health else { return };
+    if said.as_ref().is_none_or(|said| said.as_deref() != error) {
+        *said = Some(error.map(String::from));
+        tell(name, error);
+    }
 }
 
 struct Worker {
@@ -116,6 +128,7 @@ impl Worker {
                 reconciler: Reconciler::new(),
                 persist: PersistStore::default(),
                 dirty: false,
+                health: None,
             })
             .collect();
         Self { shared, me, exts }
@@ -310,6 +323,7 @@ impl Worker {
                 if let Some(p) = &shared.probe {
                     p.failed(slot, &name, &message);
                 }
+                tell_health(&shared, &ext.name, &mut ext.health, Some(&message));
                 let node = Node::error(&ext.name, &message);
                 Self::emit(&shared, ext, node, Instant::now(), GraphStats::default());
             }
@@ -330,7 +344,11 @@ impl Worker {
             let node = inst.render();
             Self::logs(&shared.probe, ext.slot, inst);
             if node.is(tessela_core::view::ERROR) {
-                log::warn!("{}: {}", ext.name, node.str("message").unwrap_or(""));
+                let message = node.str("message").unwrap_or("");
+                log::warn!("{}: {message}", ext.name);
+                tell_health(&shared, &ext.name, &mut ext.health, Some(message));
+            } else {
+                tell_health(&shared, &ext.name, &mut ext.health, None);
             }
             let stats = if shared.probe.is_some() {
                 let (bindings, signals) = inst.live_counts();

@@ -8,6 +8,7 @@
 //! them cheap (record and return).
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tessela_core::{Inbound, InvokeRecord, LogLevel};
@@ -22,6 +23,13 @@ pub struct GraphStats {
     /// Module resources: subscriptions, timers...
     pub resources: usize,
 }
+
+/// Told how each extension fares: its name and, when it cannot draw, why.
+/// `None` after a render that went well. Said when that changes, and the first
+/// time whatever it is, so a listener also learns who has started. Unlike a
+/// [`Probe`] this is always on, in the runs that have no devtools: what an app
+/// answers others depends on it. Runs on a worker thread: keep it cheap.
+pub type Health = Arc<dyn Fn(&str, Option<&str>) + Send + Sync>;
 
 #[allow(unused_variables)]
 pub trait Probe: Send + Sync + 'static {

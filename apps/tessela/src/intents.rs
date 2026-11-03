@@ -16,7 +16,7 @@
 //! if (!opening) go(lastFolder());
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -68,6 +68,10 @@ pub struct Intents {
     /// The intent this run was started for, until it arrives.
     awaited: Mutex<Option<String>>,
     registered: Condvar,
+    /// How each surface fares, once it has come to anything: why a surface
+    /// has not registered is the first thing whoever asked needs to hear.
+    /// Changed with `handlers` held, so that a wait on `registered` misses nothing.
+    fares: Mutex<BTreeMap<String, Option<String>>>,
     next_key: AtomicU64,
     raise: (Sender<()>, Receiver<()>),
     /// In a sandbox, delivering is done from outside it (outside.rs).
@@ -82,6 +86,7 @@ impl Intents {
             handlers: Mutex::default(),
             awaited: Mutex::new(awaited),
             registered: Condvar::new(),
+            fares: Mutex::default(),
             next_key: AtomicU64::new(1),
             // One is enough however many arrive, and it waits for nobody.
             raise: bounded(1),
@@ -107,6 +112,24 @@ impl Intents {
         deliver_or_start(&self.app, name, params)
     }
 
+    /// From the host: `error` is why this surface cannot draw.
+    pub fn surface_fares(&self, surface: &str, error: Option<&str>) {
+        let _handlers = self.handlers.lock().unwrap();
+        self.fares.lock().unwrap().insert(surface.to_string(), error.map(String::from));
+        self.registered.notify_all();
+    }
+
+    /// Why nothing handles `name`, if a surface failed: with `done`, whoever
+    /// else there is must have settled too, since they may yet register it.
+    fn nobody_will_handle(&self, name: &str, done: bool) -> Option<String> {
+        let fares = self.fares.lock().unwrap();
+        if !done && !self.app.surfaces.keys().all(|s| fares.contains_key(s)) {
+            return None;
+        }
+        let failed: Vec<String> = fares.iter().filter_map(|(s, e)| Some(format!("'{s}' failed: {}", e.as_ref()?))).collect();
+        (!failed.is_empty()).then(|| format!("nothing handles the intent '{name}', because {}", failed.join("; ")))
+    }
+
     fn deliver(&self, name: &str, params: Value) -> Result<(), String> {
         let intent = self
             .declared
@@ -127,6 +150,9 @@ impl Intents {
                 return Ok(());
             }
             let left = deadline.saturating_duration_since(Instant::now());
+            if let Some(why) = self.nobody_will_handle(name, left.is_zero()) {
+                return Err(why);
+            }
             if left.is_zero() {
                 return Err(format!("no surface handles the intent '{name}' (onIntent)"));
             }
@@ -331,5 +357,61 @@ mod tests {
         intents.deliver("go", json!({ "to": "y" })).unwrap();
         assert!(raises.try_recv().is_ok());
         assert!(raises.try_recv().is_err());
+    }
+
+    /// An app with these surfaces and one intent, `go`.
+    fn offering(what: &str, surfaces: &[&str]) -> Arc<Intents> {
+        let dir = std::env::temp_dir().join(format!("tessela-fares-{what}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let surfaces: String = surfaces.iter().map(|s| format!("[surfaces.{s}]\nentry = \"{s}.tsx\"\n")).collect();
+        let intent = "[[intents]]\nname = \"go\"\ntitle = \"Go\"\n";
+        std::fs::write(dir.join("tessela.toml"), format!("name = \"a\"\n{surfaces}{intent}")).unwrap();
+        let intents = Intents::new(Project::load(&dir).unwrap(), None);
+        std::fs::remove_dir_all(dir).unwrap();
+        intents
+    }
+
+    #[test]
+    fn a_surface_that_failed_is_the_answer_and_at_once() {
+        let intents = offering("once", &["window"]);
+        intents.surface_fares("window", Some("boom"));
+        let started = Instant::now();
+        let error = intents.deliver("go", json!({})).unwrap_err();
+        assert!(started.elapsed() < REGISTERS_WITHIN / 2, "{:?}", started.elapsed());
+        assert!(error.contains("'window' failed: boom"), "{error}");
+        assert!(error.contains("'go'"), "{error}");
+    }
+
+    #[test]
+    fn who_waits_for_a_surface_hears_when_it_fails() {
+        let intents = offering("waits", &["window"]);
+        let waiting = intents.clone();
+        let started = Instant::now();
+        let asked = std::thread::spawn(move || waiting.deliver("go", json!({})));
+        std::thread::sleep(Duration::from_millis(100));
+        intents.surface_fares("window", Some("boom"));
+        let error = asked.join().unwrap().unwrap_err();
+        assert!(started.elapsed() < REGISTERS_WITHIN / 2, "{:?}", started.elapsed());
+        assert!(error.contains("boom"), "{error}");
+    }
+
+    #[test]
+    fn a_surface_still_starting_may_yet_register_it() {
+        let intents = offering("beside", &["other", "window"]);
+        intents.surface_fares("other", Some("boom"));
+        assert_eq!(intents.nobody_will_handle("go", false), None, "window may have it");
+        intents.handlers.lock().unwrap().insert("go".into(), Handler { key: 1, sink: Sink::none(), f: 1 });
+        intents.deliver("go", json!({})).unwrap();
+        intents.handlers.lock().unwrap().clear();
+        // Out of time, it is still the best reason there is.
+        assert!(intents.nobody_will_handle("go", true).unwrap().contains("boom"));
+        // Settled, and the one that failed is said, not the one that is well.
+        intents.surface_fares("window", None);
+        let why = intents.nobody_will_handle("go", false).unwrap();
+        assert!(why.contains("'other' failed") && !why.contains("'window'"), "{why}");
+        // Fixed, there is no failure to blame.
+        intents.surface_fares("other", None);
+        assert_eq!(intents.nobody_will_handle("go", false), None);
+        assert_eq!(intents.nobody_will_handle("go", true), None);
     }
 }
