@@ -87,8 +87,11 @@ pub enum Lang {
 pub enum Inbound {
     /// Set a signal (a subscription delivered a value; `null` = unavailable).
     Signal { sig: SigId, value: Value },
-    /// Call a guest handler, untracked (call results, timers).
+    /// Call a guest handler, untracked (timers).
     Callback { f: FnId, value: Value },
+    /// Call a handler given to [`ModuleCx::detach`], once, then release it
+    /// (call results).
+    Reply { f: FnId, value: Value },
     /// A resource finished on its own (a one-shot timer fired): stop counting
     /// it against the quota. The module is not asked to release it.
     Finished(ResourceRef),
@@ -193,6 +196,13 @@ impl ModuleCx<'_> {
             module: self.index,
             key,
         });
+    }
+
+    /// Keep a handler from `args` alive when the calling code is disposed,
+    /// until an [`Inbound::Reply`] runs it: an answer still arrives after the
+    /// click that asked re-rendered the button it came from.
+    pub fn detach(&mut self, f: FnId) {
+        self.core.detach_fn(f);
     }
 
     pub fn sink(&self) -> Sink {
@@ -606,6 +616,17 @@ impl Instance {
                 Ok(())
             }
             Inbound::Callback { f, value } => self.run_untracked(f, value),
+            Inbound::Reply { f, value } => {
+                // Owned by the instance root, like actions: what it starts
+                // must not end with this one call.
+                self.ctx.arm();
+                let prev = self.ctx.core.borrow_mut().enter(None);
+                let r = self.engine.call(f, value);
+                let mut core = self.ctx.core.borrow_mut();
+                core.leave(prev);
+                core.release_fn(f);
+                r.map(|_| ())
+            }
             Inbound::Finished(r) => {
                 self.ctx.core.borrow_mut().finish_resource(r);
                 Ok(())
@@ -726,7 +747,7 @@ impl Instance {
                 // A hidden surface or a closed popup shows nothing: leave its
                 // children unevaluated (their bindings keep their caches).
                 let gate = match m.get("type").and_then(Value::as_str) {
-                    Some(view::styled::SURFACE) => Some("visible"),
+                    Some(view::styled::SURFACE | view::styled::WINDOW) => Some("visible"),
                     Some(view::styled::POPUP) => Some("open"),
                     _ => None,
                 };

@@ -26,9 +26,10 @@ pub const INPUT: &str = "Input";
 pub const SLIDER: &str = "Slider";
 /// Root of an entry; only valid as the root of a tree.
 pub const SURFACE: &str = "Surface";
+pub const WINDOW: &str = "Window";
 
 /// Names of the styled primitives.
-pub const STYLED: &[&str] = &[BOX, LABEL, IMAGE, RING, SLIDER, POPUP, INPUT, SURFACE];
+pub const STYLED: &[&str] = &[BOX, LABEL, IMAGE, RING, SLIDER, POPUP, INPUT, SURFACE, WINDOW];
 
 const fn opt(name: &'static str, ty: PropType) -> PropSpec {
     PropSpec {
@@ -200,6 +201,17 @@ const SURFACE_PROPS: &[PropSpec] = &[
     opt("on_dismiss", CLICK),
 ];
 
+/// A normal window of the desktop: the compositor places and sizes it, so
+/// `width` and `height` are only how it opens.
+const WINDOW_PROPS: &[PropSpec] = &[
+    req("title", PropType::String),
+    opt("width", PropType::Number),
+    opt("height", PropType::Number),
+    opt("minWidth", PropType::Number),
+    opt("minHeight", PropType::Number),
+    opt("visible", PropType::Bool),
+];
+
 fn container(n: &Node, direction: &str) -> Node {
     let kind = if direction == "column" {
         "Column"
@@ -265,6 +277,7 @@ pub(crate) fn specs() -> Vec<ComponentSpec> {
             Node::new("Text").prop("text", text)
         }),
         spec(SURFACE, None, SURFACE_PROPS, true, |n| container(n, "row")),
+        spec(WINDOW, None, WINDOW_PROPS, true, |n| container(n, "row")),
     ]
 }
 

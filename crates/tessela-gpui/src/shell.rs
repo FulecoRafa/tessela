@@ -121,6 +121,9 @@ struct Placement {
     /// Takes the keyboard while shown (`keyboard="exclusive"`: launchers,
     /// lock screens), instead of on demand.
     grab: bool,
+    /// A normal window of the desktop (`Window`): `min` is its smallest size,
+    /// and the layer-shell fields above mean nothing.
+    native: Option<[f32; 2]>,
 }
 
 impl Placement {
@@ -154,6 +157,40 @@ impl Placement {
             beside: dev,
             keyboard: false,
             grab: false,
+            native: None,
+        }
+    }
+
+    /// A `Window` root. Its title is not here: changing it must not reopen it.
+    fn window(r: &Retained) -> Self {
+        let p = P(r);
+        Placement {
+            width: p.f32("width").unwrap_or(800.0),
+            height: p.f32("height").unwrap_or(600.0),
+            keyboard: true,
+            native: Some([
+                p.f32("minWidth").unwrap_or(0.0),
+                p.f32("minHeight").unwrap_or(0.0),
+            ]),
+            ..Self::fallback(false)
+        }
+    }
+
+    /// `WindowOptions` of a `Window`, centered on the display.
+    fn native_options(&self, app_id: &str, min: [f32; 2], display: Size<Pixels>) -> WindowOptions {
+        let size = Size::new(px(self.width), px(self.height));
+        WindowOptions {
+            titlebar: Some(gpui::TitlebarOptions {
+                title: Some(app_id.to_string().into()),
+                ..Default::default()
+            }),
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin: point((display.width - size.width) / 2.0, (display.height - size.height) / 2.0),
+                size,
+            })),
+            app_id: Some(app_id.to_string()),
+            window_min_size: Some(Size::new(px(min[0]), px(min[1]))),
+            ..Default::default()
         }
     }
 
@@ -173,6 +210,7 @@ impl Placement {
             beside: dev,
             keyboard: false,
             grab: false,
+            native: None,
         }
     }
 
@@ -191,6 +229,7 @@ impl Placement {
             beside: dev,
             keyboard: false,
             grab: false,
+            native: None,
         }
     }
 
@@ -411,11 +450,20 @@ impl Model {
             let Some((tree, id, root)) = self.root(slot) else {
                 continue;
             };
-            if root.kind != styled::SURFACE {
+            if root.kind != styled::SURFACE && root.kind != styled::WINDOW {
                 out.push((WindowKey::Surface(slot), Placement::fallback(self.dev)));
                 continue;
             }
             if root.props.get("visible").and_then(Value::as_bool) == Some(false) {
+                continue;
+            }
+            if root.kind == styled::WINDOW {
+                out.push((WindowKey::Surface(slot), Placement::window(root)));
+                for popup in open_popups(tree, id) {
+                    let mut p = Placement::popup(self.dev);
+                    p.keyboard = has_kind(tree, popup, styled::INPUT);
+                    out.push((WindowKey::Popup(slot, popup), p));
+                }
                 continue;
             }
             let mut placement = Placement::of(root, self.dev);
@@ -583,6 +631,14 @@ impl Draw<'_> {
         };
         match r.kind.as_str() {
             styled::BOX | styled::SURFACE => self.boxed(id, r, window, cx),
+            // Its size is the desktop's: width and height are only how it opens.
+            styled::WINDOW => {
+                let mut children = div().size_full().flex().flex_row();
+                for c in r.children.iter() {
+                    children = children.child(self.node(*c, window, cx));
+                }
+                children.into_any_element()
+            }
             styled::LABEL => self.label(r),
             styled::IMAGE => self.image(r, window),
             styled::RING => self.ring(id, r, window, cx),
@@ -2072,6 +2128,7 @@ fn begin_drag(
 /// Opens, closes and reopens windows to match what the model wants.
 struct Windows {
     open: HashMap<WindowKey, (Placement, WindowHandle<SurfaceView>)>,
+    titles: HashMap<WindowKey, String>,
     app_id: String,
 }
 
@@ -2113,8 +2170,20 @@ impl Windows {
                     .primary_display()
                     .map(|d| d.bounds().size)
                     .unwrap_or_default();
-                let options = placement.options(&self.app_id, namespace.clone(), display);
-                cx.open_window(options, |_, cx| {
+                let options = match placement.native {
+                    Some(min) => placement.native_options(&self.app_id, min, display),
+                    None => placement.options(&self.app_id, namespace.clone(), display),
+                };
+                let native = placement.native.is_some();
+                cx.open_window(options, |window, cx| {
+                    if native {
+                        // A guest does not decide yet: closing it ends the app.
+                        window.on_window_should_close(cx, |_, cx| {
+                            cx.quit();
+                            true
+                        });
+                        cx.activate(true);
+                    }
                     cx.new(|cx| SurfaceView::new(m, key, p, cx))
                 })
             }) {
@@ -2123,6 +2192,28 @@ impl Windows {
                     self.open.insert(key, (placement, handle));
                 }
                 Err(e) => log::error!("shell: cannot open {namespace} (layer-shell?): {e}"),
+            }
+        }
+        // Titles change without reopening the window.
+        let titles: Vec<(WindowKey, String)> = model.read_with(cx, |m, _| {
+            self.open
+                .keys()
+                .filter_map(|k| {
+                    let WindowKey::Surface(slot) = *k else { return None };
+                    let (_, _, root) = m.root(slot)?;
+                    if root.kind != styled::WINDOW {
+                        return None;
+                    }
+                    Some((*k, P(root).str("title")?))
+                })
+                .collect()
+        });
+        for (key, title) in titles {
+            if self.titles.get(&key) != Some(&title) {
+                if let Some((_, handle)) = self.open.get(&key) {
+                    let _ = handle.update(cx, |_, window, _| window.set_window_title(&title));
+                }
+                self.titles.insert(key, title);
             }
         }
         model.read_with(cx, |m, _| {
@@ -2223,6 +2314,7 @@ impl Renderer for Shell {
                 let m = model.clone();
                 let mut windows = Windows {
                     open: HashMap::new(),
+                    titles: HashMap::new(),
                     app_id: app_id.clone(),
                 };
                 cx.spawn(async move |cx| {

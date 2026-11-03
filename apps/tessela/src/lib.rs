@@ -4,6 +4,7 @@
 //!
 //! ```text
 //! tessela run <project> [--dev | --nested[=WxH@SCALE]] [--devtools] [--name NAME] [--headless [--seconds N]]
+//! tessela provider <name>   (started by the runner: an official provider)
 //! tessela devtools [--project NAME] <command>     (see devtools.rs)
 //! ```
 //!
@@ -21,6 +22,7 @@ mod devtools_ui;
 mod nested;
 mod plugins;
 mod project;
+mod providers;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -40,6 +42,7 @@ use crate::project::Project;
 
 const USAGE: &str = "\
 tessela run <project> [--dev | --nested[=WxH@SCALE]] [--devtools] [--name NAME] [--headless [--seconds N]]
+tessela provider <name>   (started by the runner: an official provider)
 tessela devtools [--project NAME] <command>   (tessela devtools --help)";
 
 /// Set when running with --devtools: log lines also go to its console.
@@ -147,6 +150,13 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
             "--name must be [a-zA-Z0-9_-]"
         );
         project.name = name.clone();
+    }
+    project.add_providers()?;
+    if project.trust == project::Trust::Confined {
+        log::warn!(
+            "{}: trust = \"confined\" is not enforced yet: it runs without OS confinement or a broker",
+            project.name
+        );
     }
     let runtime = project.runtime_dir();
     let services = runtime.join("services");
@@ -286,6 +296,7 @@ pub fn main(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
     init_log();
     match args.next().as_deref() {
         Some("run") => run(run_args(args)?),
+        Some("provider") => providers::run(args.next().as_deref().unwrap_or_default()),
         Some("devtools") => {
             // Piped into `head`: exit quietly instead of panicking. (Only
             // here: the runner must survive writes to closed sockets.)

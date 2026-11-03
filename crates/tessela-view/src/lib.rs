@@ -391,10 +391,10 @@ impl Vocabulary {
             .get(&kind)
             .filter(|s| s.name != ERROR)
             .ok_or_else(|| InvalidTree(format!("unknown component '{kind}'")))?;
-        if kind == styled::SURFACE && depth > 0 {
-            return Err(InvalidTree(
-                "Surface is only valid as the root of an entry".into(),
-            ));
+        if (kind == styled::SURFACE || kind == styled::WINDOW) && depth > 0 {
+            return Err(InvalidTree(format!(
+                "{kind} is only valid as the root of an entry"
+            )));
         }
         let key = match map.remove("key") {
             None | Some(Value::Null) => None,

@@ -1,0 +1,118 @@
+// The window: places on the left, the current folder on the right. Enter or a
+// click opens; Backspace goes up.
+
+import { ActionButton } from "@tessela/kit/components/ActionButton";
+import { Icon } from "@tessela/kit/components/Icon";
+import { ListRow } from "@tessela/kit/components/ListRow";
+import * as files from "./data/files";
+import type { Entry, Listing } from "./data/files";
+
+const current = persist("current", "~");
+const selected = signal("");
+const listing = signal<Listing>({ state: "loading" });
+
+export function go(path: string) {
+  current.set(path);
+  selected.set("");
+  listing.set({ state: "loading" });
+  files.list(path, (l) => {
+    // A newer folder may have been asked for meanwhile.
+    if (current() !== path) return;
+    // The provider answers with the real path (`~` expanded).
+    if (l.state === "ready") current.set(l.path);
+    listing.set(l);
+  });
+}
+
+const parent = (path: string) => path.split("/").slice(0, -1).join("/") || "/";
+
+function size(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(0)} KB`;
+  if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+  return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
+}
+
+function Row({ entry }: { entry: Entry }) {
+  const activate = () => (entry.dir ? go(entry.path) : files.open(entry.path));
+  return (
+    <ListRow
+      title={entry.name}
+      icon={entry.dir ? "folder" : "file"}
+      trailing={entry.dir ? "" : size(entry.size)}
+      height={36}
+      selected={() => selected() === entry.path}
+      onClick={() => (selected() === entry.path ? activate() : selected.set(entry.path))}
+    />
+  );
+}
+
+function Message(p: { icon: string; text: string; children?: unknown }) {
+  return (
+    <Box grow direction="column" gap={12} align="center" justify="center">
+      <Icon name={p.icon} size={40} color="$textFaint" />
+      <Label text={p.text} color="$textMuted" />
+      {p.children}
+    </Box>
+  );
+}
+
+function Folder() {
+  return () => {
+    const l = listing();
+    switch (l.state) {
+      case "loading":
+        return <Message icon="hourglass" text="Carregando" />;
+      case "denied":
+        return (
+          <Message icon="lock-key" text="Sem permissão para esta pasta">
+            <ActionButton label="Escolher pasta" primary onClick={() => files.pick(go)} />
+          </Message>
+        );
+      case "error":
+        return <Message icon="warning" text={l.message} />;
+      case "ready":
+        return l.entries.length === 0 ? (
+          <Message icon="folder-open" text="Pasta vazia" />
+        ) : (
+          <Box grow scroll direction="column" gap={2} padding={8}>
+            {l.entries.map((entry) => (
+              <Row key={entry.path} entry={entry} />
+            ))}
+          </Box>
+        );
+    }
+  };
+}
+
+export default function FilesWindow() {
+  go(current());
+  return (
+    <Window title={() => `${current()} — Arquivos`} width={900} height={600} minWidth={480} minHeight={320}>
+      <Box grow bg="$surface">
+        <Box width={200} direction="column" gap={2} padding={8} bg="$sunken">
+          {() =>
+            files.places().map((p) => (
+              <ListRow
+                key={p.path}
+                title={p.title}
+                icon={p.icon}
+                height={36}
+                selected={() => current() === p.path}
+                onClick={() => go(p.path)}
+              />
+            ))
+          }
+        </Box>
+        <Box grow direction="column">
+          <Box height={44} padding={[0, 12]} gap={8} align="center">
+            <ActionButton label="↑" onClick={() => go(parent(current()))} />
+            <Label text={current} color="$textMuted" />
+          </Box>
+          <Box height={1} bg="$divider" />
+          <Folder />
+        </Box>
+      </Box>
+    </Window>
+  );
+}

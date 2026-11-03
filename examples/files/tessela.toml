@@ -1,0 +1,25 @@
+# files: a file manager written as if the ecosystem of ADR 0024 were done.
+# Everything it knows about the disk comes from the official `files` provider;
+# nothing here is native. It is the reference app for the confined level.
+
+name = "files"
+id = "io.github.fuleco.Files"
+trust = "confined"
+
+[surfaces.window]
+entry = "src/window.tsx"
+capabilities = ["provider:files"]
+
+# What it offers to the rest of the desktop; read without running the app.
+[[intents]]
+name = "open-folder"
+title = "Abrir pasta"
+entry = "src/intents.ts"
+params = { path = "string" }
+
+[[widgets]]
+name = "recent"
+title = "Pastas recentes"
+entry = "src/widgets/recent.tsx"
+refresh = "5m"
+capabilities = ["provider:files"]

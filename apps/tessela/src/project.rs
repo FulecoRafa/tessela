@@ -2,6 +2,8 @@
 //!
 //! ```toml
 //! name = "my-shell"
+//! id = "io.github.me.MyShell"          # identity of an installed app (docs/adr/0024)
+//! trust = "trusted"                    # "system", "trusted" (default) or "confined"
 //! font = "Inter"
 //! themes = ["../my-kit/theme.toml"]   # [dark] and [light] tokens, merged in order
 //!
@@ -19,6 +21,19 @@
 //!
 //! [imports]                            # packages: import { Icon } from "@kit/Icon"
 //! kit = "../my-kit"                     # a directory, relative to the project
+//!
+//! [[intents]]                          # what other apps may ask this one to do
+//! name = "open-folder"
+//! title = "Abrir pasta"
+//! entry = "src/intents.ts"
+//! params = { path = "string" }
+//!
+//! [[widgets]]                          # what other apps may show
+//! name = "recent"
+//! title = "Pastas recentes"
+//! entry = "src/widgets/recent.tsx"
+//! refresh = "5m"
+//! capabilities = ["provider:files"]
 //!
 //! [theme.dark]                         # tokens for "$name" colors (override the files)
 //! surface = "#232834"
@@ -40,6 +55,14 @@ use tessela::host::Entry;
 pub struct Project {
     pub name: String,
     #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub trust: Trust,
+    #[serde(default)]
+    pub intents: Vec<IntentConfig>,
+    #[serde(default)]
+    pub widgets: Vec<WidgetConfig>,
+    #[serde(default)]
     pub font: Option<String>,
     pub surfaces: BTreeMap<String, SurfaceConfig>,
     #[serde(default)]
@@ -52,6 +75,43 @@ pub struct Project {
     pub theme: ThemeConfig,
     #[serde(skip)]
     pub root: PathBuf,
+}
+
+/// How much the system trusts a project (docs/adr/0024). The runner only
+/// refuses what `Confined` may not declare; the OS confinement itself and the
+/// broker's permissions do not exist yet.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Trust {
+    System,
+    #[default]
+    Trusted,
+    Confined,
+}
+
+// Declared and validated; nothing runs them until the registry exists.
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntentConfig {
+    pub name: String,
+    pub title: String,
+    pub entry: String,
+    #[serde(default)]
+    pub params: BTreeMap<String, String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WidgetConfig {
+    pub name: String,
+    pub title: String,
+    pub entry: String,
+    #[serde(default)]
+    pub refresh: Option<String>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -95,6 +155,24 @@ fn valid_name(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+fn inside_project(entry: &str) -> bool {
+    !entry.starts_with('/') && !entry.split('/').any(|c| c == "..")
+}
+
+/// Where `@tessela/...` lives: `$TESSELA_PACKAGES`, next to an installed
+/// binary, or this checkout.
+fn packages_dir() -> Option<PathBuf> {
+    let installed = std::env::current_exe()
+        .ok()
+        .and_then(|e| Some(e.parent()?.parent()?.join("share/tessela/packages")));
+    std::env::var_os("TESSELA_PACKAGES")
+        .map(PathBuf::from)
+        .into_iter()
+        .chain(installed)
+        .chain([Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages")])
+        .find(|d| d.is_dir())
+}
+
 impl Project {
     pub fn load(dir: &Path) -> anyhow::Result<Self> {
         let root = dir
@@ -128,8 +206,32 @@ impl Project {
         }
         for (name, s) in &p.surfaces {
             anyhow::ensure!(
-                !s.entry.starts_with('/') && !s.entry.split('/').any(|c| c == ".."),
+                inside_project(&s.entry),
                 "surface {name}: entry must be a path inside the project"
+            );
+        }
+        let contributions = p
+            .intents
+            .iter()
+            .map(|i| ("intent", &i.name, &i.entry))
+            .chain(p.widgets.iter().map(|w| ("widget", &w.name, &w.entry)));
+        for (kind, name, entry) in contributions {
+            anyhow::ensure!(valid_name(name), "{kind} name '{name}' must be [a-zA-Z0-9_-]");
+            anyhow::ensure!(
+                inside_project(entry),
+                "{kind} {name}: entry must be a path inside the project"
+            );
+        }
+        if let Some(id) = &p.id {
+            anyhow::ensure!(
+                id.split('.').count() >= 3 && id.split('.').all(valid_name),
+                "id '{id}' must look like org.example.App"
+            );
+        }
+        if p.trust == Trust::Confined {
+            anyhow::ensure!(
+                p.plugins.is_empty(),
+                "a confined project cannot declare plugins: they run unsandboxed"
             );
         }
         for (name, dir) in p.imports.iter_mut() {
@@ -142,10 +244,17 @@ impl Project {
                 .canonicalize()
                 .with_context(|| format!("import '{name}': no directory {}", full.display()))?;
         }
-        // Theme files first, then the manifest's own tokens on top.
+        // The kit's theme first, then theme files, then the manifest's own
+        // tokens on top. `@tessela` is always there, unless declared otherwise.
+        let packages = packages_dir();
+        if let Some(dir) = &packages {
+            p.imports
+                .entry("tessela".into())
+                .or_insert(dir.canonicalize()?);
+        }
+        let builtin = packages.iter().map(|d| d.join("kit/theme.toml"));
         let mut theme = ThemeConfig::default();
-        for file in &p.themes {
-            let path = root.join(file);
+        for path in builtin.chain(p.themes.iter().map(|f| root.join(f))) {
             let text = std::fs::read_to_string(&path)
                 .with_context(|| format!("theme {}", path.display()))?;
             let t: ThemeConfig =
@@ -166,6 +275,42 @@ impl Project {
         }
         p.root = root;
         Ok(p)
+    }
+
+    /// Starts the official providers the surfaces ask for, as plugins of this
+    /// run (`tessela provider <name>`), unless the project serves them itself.
+    pub fn add_providers(&mut self) -> anyhow::Result<()> {
+        let exe = std::env::current_exe()?.to_string_lossy().into_owned();
+        let asked: std::collections::BTreeSet<&str> = self
+            .surfaces
+            .values()
+            .flat_map(|s| &s.capabilities)
+            .filter_map(|c| c.strip_prefix("provider:"))
+            .collect();
+        let mut added = Vec::new();
+        for name in asked {
+            let served = self
+                .plugins
+                .iter()
+                .any(|(n, c)| n == name || c.services.iter().any(|s| s == name));
+            if served {
+                continue;
+            }
+            anyhow::ensure!(
+                crate::providers::official(name),
+                "provider:{name}: no official provider has this name and no plugin serves it"
+            );
+            added.push((
+                format!("provider-{name}"),
+                PluginConfig {
+                    command: vec![exe.clone(), "provider".into(), name.into()],
+                    env: HashMap::new(),
+                    services: vec![name.into()],
+                },
+            ));
+        }
+        self.plugins.extend(added);
+        Ok(())
     }
 
     pub fn entries(&self) -> Vec<Entry> {
@@ -248,5 +393,32 @@ mod tests {
             "name = \"p\"\n[surfaces]\n[plugins.a]\ncommand = [\"a\"]\nservices = [\"../x\"]\n",
         );
         assert!(bad.is_err());
+    }
+
+    #[test]
+    fn a_confined_project_declares_no_plugins() {
+        let ok = project("name = \"p\"\ntrust = \"confined\"\n[surfaces]\n").unwrap();
+        assert_eq!(ok.trust, Trust::Confined);
+        let refused = project(
+            "name = \"p\"\ntrust = \"confined\"\n[surfaces]\n[plugins.a]\ncommand = [\"a\"]\n",
+        );
+        assert!(refused.unwrap_err().to_string().contains("confined"));
+    }
+
+    #[test]
+    fn contributions_stay_inside_the_project() {
+        let bad = project(
+            "name = \"p\"\n[surfaces]\n[[widgets]]\nname = \"w\"\ntitle = \"W\"\nentry = \"../w.tsx\"\n",
+        );
+        assert!(bad.unwrap_err().to_string().contains("inside the project"));
+    }
+
+    #[test]
+    fn unknown_providers_are_refused() {
+        let mut p = project(
+            "name = \"p\"\n[surfaces.a]\nentry = \"a.tsx\"\ncapabilities = [\"provider:nope\"]\n",
+        )
+        .unwrap();
+        assert!(p.add_providers().is_err());
     }
 }

@@ -279,6 +279,43 @@ return Pill {
 }
 
 #[test]
+fn a_call_answers_even_if_the_view_that_made_it_is_gone() {
+    // The click re-runs the binding that made the button, which disposes the
+    // handler: the answer still has to arrive.
+    let dir = temp_dir("reply");
+    let _calls = recording_service(&dir);
+    let mut h = h(
+        "b.tsx",
+        r#"
+const mode = signal(0);
+const answer = signal("waiting");
+const power = use("power");
+export default (
+  <Box>
+    <Label text={() => answer()} />
+    {() => {
+      const m = mode();
+      return <Pill label={`${m}`} onClick={() => {
+        mode.set(m + 1);
+        power.call("x", null, (r) => answer.set(r.ok ? "answered" : "failed"));
+      }} />;
+    }}
+  </Box>
+);
+"#,
+        &["service:power"],
+        vec![Arc::new(UnixServices::new([dir.clone()]))],
+    );
+    let node = h.inst.render();
+    let click = node.children[1].handler("on_click").unwrap();
+    h.inst.trigger(&click, Value::Null).unwrap();
+    h.inst.render();
+    let node = h.pump(Duration::from_millis(500));
+    assert_eq!(node.children[0].props["text"], json!("answered"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn timers_need_the_capability() {
     let err = build(
         "t.luau",

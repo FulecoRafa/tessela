@@ -19,6 +19,7 @@ tessela = { workspace = true, features = ["luau", "quickjs", "unix", "timer", "s
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
+tessela-service = { path = "../../sdk/rust", default-features = false }
 anyhow.workspace = true
 log.workspace = true
 crossbeam-channel.workspace = true

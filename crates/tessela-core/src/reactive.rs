@@ -198,6 +198,26 @@ impl Core {
         id
     }
 
+    /// Hand `f`, just registered by the current owner, to the instance root.
+    pub fn detach_fn(&mut self, f: FnId) {
+        if let Some(items) = self.owned.get_mut(&self.owner)
+            && let Some(pos) = items.iter().position(|o| matches!(o, Owned::Fn(x) if *x == f))
+        {
+            items.swap_remove(pos);
+            self.owned.entry(None).or_default().push(Owned::Fn(f));
+        }
+    }
+
+    /// Dispose a function [`detach_fn`](Self::detach_fn) kept.
+    pub fn release_fn(&mut self, f: FnId) {
+        if let Some(items) = self.owned.get_mut(&None)
+            && let Some(pos) = items.iter().position(|o| matches!(o, Owned::Fn(x) if *x == f))
+        {
+            items.swap_remove(pos);
+            self.released_fns.push(f);
+        }
+    }
+
     /// Make binding `f` a memo: its result is kept in a signal (returned)
     /// that changes only when the result differs from the last one. The
     /// instance re-evaluates dirty memos before every render, so code that

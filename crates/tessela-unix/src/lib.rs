@@ -59,6 +59,8 @@ function use(name)
 	handles[name] = table.freeze(svc)
 	return handles[name]
 end
+-- The same handle, for a provider: needs "provider:<name>".
+provider = use
 "#;
 
 const JS: &str = r#"
@@ -70,7 +72,7 @@ const JS: &str = r#"
   // One handle per service: `use(name)` in a binding must not call the host
   // every time (it counts against the call quota).
   const handles = new Map();
-  rt.define("use", (name) => {
+  const use = (name) => {
     const cached = handles.get(name);
     if (cached) return cached;
     rt.invoke("service", "open", { service: name });
@@ -93,7 +95,10 @@ const JS: &str = r#"
     });
     handles.set(name, handle);
     return handle;
-  });
+  };
+  rt.define("use", use);
+  // The same handle, for a provider: needs "provider:<name>".
+  rt.define("provider", use);
 })();
 "#;
 
@@ -143,7 +148,9 @@ impl UnixServices {
         if !valid_service_name(name) {
             return Err(format!("invalid service name '{name}'"));
         }
-        cx.require(&format!("service:{name}"))?;
+        if cx.require(&format!("provider:{name}")).is_err() {
+            cx.require(&format!("service:{name}"))?;
+        }
         Ok(name)
     }
 }
@@ -221,6 +228,9 @@ impl Module for UnixServices {
                     return Err("functions cannot be sent to services".into());
                 }
                 let callback = args["cb"].get(FN).and_then(Value::as_u64);
+                if let Some(f) = callback {
+                    cx.detach(f);
+                }
                 let key = self.next_key.fetch_add(1, Ordering::Relaxed);
                 let sink = cx.sink();
                 self.connector.call(
@@ -233,7 +243,7 @@ impl Module for UnixServices {
                                 Ok(v) => json!({ "ok": true, "value": v }),
                                 Err(e) => json!({ "ok": false, "error": e }),
                             };
-                            sink.send(Inbound::Callback { f, value });
+                            sink.send(Inbound::Reply { f, value });
                         }
                         true
                     }),
