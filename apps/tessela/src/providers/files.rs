@@ -5,10 +5,13 @@
 //! back as `denied`. Per-folder permissions belong to the broker (docs/adr/0024).
 
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use tessela_service::{Service, unblock};
+use tessela_service::{Service, Timer, unblock};
+
+const MAX_RECENT: usize = 20;
+const RECENT_POLL: Duration = Duration::from_secs(2);
 
 #[derive(Serialize, Clone, PartialEq)]
 struct Place {
@@ -120,17 +123,67 @@ fn open(path: &Path) -> std::io::Result<()> {
         .map(drop)
 }
 
+/// `~/.local/state/tessela/<app>/files-recent.json`: per app, and read back
+/// from disk because a widget of the app runs this provider in its own process.
+fn recent_file() -> PathBuf {
+    let state = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join(".local/state"));
+    let app = std::env::var("TESSELA_APP").unwrap_or_else(|_| "unknown".into());
+    state.join("tessela").join(app).join("files-recent.json")
+}
+
+fn read_recent(file: &Path) -> Vec<String> {
+    std::fs::read(file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// Most recent first; replaced whole, so a reader never sees half of it.
+fn remember(file: &Path, path: &str) -> std::io::Result<Vec<String>> {
+    let mut all = read_recent(file);
+    all.retain(|p| p != path);
+    all.insert(0, path.to_string());
+    all.truncate(MAX_RECENT);
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = file.with_extension("tmp");
+    std::fs::write(&tmp, serde_json::to_vec(&all)?)?;
+    std::fs::rename(tmp, file)?;
+    Ok(all)
+}
+
 pub fn run() -> anyhow::Result<()> {
     let mut svc = Service::new("files");
     let _places = svc.topic("places", places());
-    svc.method("list", |a: PathArg| async move {
-        Ok(unblock(move || list(&expand(&a.path))).await)
+    let file = recent_file();
+    let recent = svc.topic("recent", read_recent(&file));
+    let seen = recent.clone();
+    let opened = file.clone();
+    svc.method("list", move |a: PathArg| {
+        let (seen, opened) = (seen.clone(), opened.clone());
+        async move {
+            let l = unblock(move || list(&expand(&a.path))).await;
+            if let Listing::Ready { path, .. } = &l {
+                match remember(&opened, path) {
+                    Ok(all) => {
+                        seen.publish(all);
+                    }
+                    Err(e) => log::warn!("files: {e}"),
+                }
+            }
+            Ok(l)
+        }
     });
     svc.method_sync("open", |a: PathArg| {
         open(&expand(&a.path))?;
         Ok(())
     });
-    svc.run(std::future::pending())?;
+    svc.run(async move {
+        loop {
+            Timer::after(RECENT_POLL).await;
+            recent.publish(read_recent(&file));
+        }
+    })?;
     Ok(())
 }
 
@@ -149,6 +202,17 @@ mod tests {
         assert_eq!(names[0].0, "z-folder");
         assert_eq!(names[1], ("a-file", false, 2));
         assert_eq!(names.len(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recent_folders_move_to_the_front_without_repeating() {
+        let dir = std::env::temp_dir().join(format!("tessela-recent-{}", std::process::id()));
+        let file = dir.join("deep/recent.json");
+        remember(&file, "/a").unwrap();
+        remember(&file, "/b").unwrap();
+        assert_eq!(remember(&file, "/a").unwrap(), ["/a", "/b"]);
+        assert_eq!(read_recent(&file), ["/a", "/b"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
