@@ -159,12 +159,16 @@ impl Module for Widgets {
         match func {
             "open" => {
                 let (app, name) = (args["app"].as_str().ok_or("missing app")?, args["name"].as_str().ok_or("missing name")?);
-                let project = Project::installed()
-                    .into_iter()
-                    .find(|p| p.name == app)
-                    .ok_or_else(|| format!("no app named '{app}'"))?;
+                // Apps come and go, and whoever shows a widget should outlive
+                // one that is gone: what is wrong goes where it would be.
+                let who = format!("{app}/{name}");
+                let Some(project) = Project::installed().into_iter().find(|p| p.name == app) else {
+                    let sig = cx.signal(failed(&who, &format!("Não há um app chamado {app} instalado.")), None)?;
+                    return Ok(json!({ "sig": sig }));
+                };
                 if !project.widgets.iter().any(|w| w.name == name) {
-                    return Err(format!("{app} offers no widget '{name}'"));
+                    let sig = cx.signal(failed(&who, &format!("{app} não oferece um widget chamado {name}.")), None)?;
+                    return Ok(json!({ "sig": sig }));
                 }
                 let key = self.next_key.fetch_add(1, Ordering::Relaxed) + 1;
                 let sig = cx.signal(Value::Null, Some(key))?;
@@ -191,7 +195,6 @@ impl Module for Widgets {
                 let stdout = child.stdout.take().ok_or("no stdout")?;
                 self.running.lock().unwrap().insert(key, Running { child, stdin });
                 let sink = cx.sink();
-                let who = format!("{app}/{name}");
                 std::thread::Builder::new().name("widget".into()).spawn(move || {
                     let mut lines = BufReader::new(stdout);
                     let mut tree = ViewTree::default();

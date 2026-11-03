@@ -695,6 +695,11 @@ fn a_signal_while_starting_stops_what_was_started() {
 
 /// A bar that shows one widget, and the app that offers it, with this entry.
 fn a_bar_with_a_widget(w: &mut World, widget: &str) {
+    a_bar_showing(w, "offers", "w", widget);
+}
+
+/// The same bar, asking for this widget of this app; `offers/w` is what there is.
+fn a_bar_showing(w: &mut World, app: &str, name: &str, widget: &str) {
     let bar = w.dir.join("apps/bar");
     std::fs::create_dir_all(bar.join("src")).unwrap();
     std::fs::write(
@@ -704,7 +709,7 @@ fn a_bar_with_a_widget(w: &mut World, widget: &str) {
     .unwrap();
     std::fs::write(
         bar.join("src/bar.tsx"),
-        r#"export default function B() { return <Window title="bar"><Box><Widget app="offers" name="w" /></Box></Window>; }"#,
+        format!(r#"export default function B() {{ return <Window title="bar"><Box><Widget app="{app}" name="{name}" /></Box></Window>; }}"#),
     )
     .unwrap();
     let offers = w.dir.join("apps/offers");
@@ -738,6 +743,17 @@ fn a_widget_that_throws_is_said_by_whoever_shows_it() {
     a_bar_with_a_widget(&mut w, r#"throw new Error("quebrei o widget");"#);
     wait_for_bar_to_say(&w, "quebrei o widget");
     wait_for_bar_to_say(&w, "O widget offers/w falhou");
+}
+
+/// Removing an app must not take down whoever shows its widget.
+#[test]
+fn a_widget_that_is_not_there_is_said_by_whoever_shows_it() {
+    for (app, name, says) in [("sumiu", "w", "Não há um app chamado sumiu"), ("offers", "outro", "offers não oferece um widget")] {
+        let mut w = World::new();
+        a_bar_showing(&mut w, app, name, r#"export default function W() { return <Box />; }"#);
+        wait_for_bar_to_say(&w, &format!("O widget {app}/{name} falhou"));
+        wait_for_bar_to_say(&w, says);
+    }
 }
 
 #[test]
