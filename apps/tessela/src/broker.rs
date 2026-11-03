@@ -1078,6 +1078,7 @@ pub fn run() -> anyhow::Result<()> {
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path).with_context(|| path.display().to_string())?;
     log::info!("broker: listening on {}", path.display());
+    end_when_gone(path);
     let max = max_connections();
     let seats = Arc::new(());
     for conn in listener.incoming() {
@@ -1106,6 +1107,22 @@ pub fn run() -> anyhow::Result<()> {
     }
     drop(lock);
     Ok(())
+}
+
+/// Nobody can reach it without its socket: the session ended, and its runtime
+/// folder went with it. Nothing else would ever end this process.
+fn end_when_gone(path: PathBuf) {
+    let gone = move || std::fs::symlink_metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    let watch = std::thread::Builder::new().name("broker-gone".into()).spawn(move || {
+        while !gone() {
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        log::info!("broker: its socket is gone");
+        std::process::exit(0);
+    });
+    if let Err(e) = watch {
+        log::warn!("broker: {e}");
+    }
 }
 
 /// Its own: holding the stderr of whoever asked would keep their pipe open for as long as it lives.

@@ -216,6 +216,20 @@ fn err(o: &Output) -> String {
     String::from_utf8_lossy(&o.stderr).into_owned()
 }
 
+/// A session's runtime folder goes when it ends, and takes the socket along.
+#[test]
+fn a_broker_nobody_can_reach_any_more_ends() {
+    let mut w = World::new();
+    w.broker();
+    std::fs::remove_file(w.dir.join("tessela/broker.sock")).unwrap();
+    let broker = w.children.last_mut().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while broker.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "it stayed");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Saying `trusted` is how an app leaves the sandbox, and the app is who says it.
 #[test]
 fn a_manifest_saying_trusted_runs_nothing_until_someone_agrees() {
