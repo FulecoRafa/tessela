@@ -266,7 +266,7 @@ mod tests {
             "name = \"a\"\n[surfaces]\n[[intents]]\nname = \"go\"\ntitle = \"Go\"\nparams = { to = \"string\" }\n",
         )
         .unwrap();
-        let intents = Intents::new(Project::load(&dir).unwrap());
+        let intents = Intents::new(Project::load(&dir).unwrap(), None);
         std::fs::remove_dir_all(dir).unwrap();
         intents.handlers.lock().unwrap().insert("go".into(), Handler { key: 1, sink: Sink::none(), f: 1 });
         let raises = intents.raises();
