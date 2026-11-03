@@ -413,13 +413,20 @@ pub fn run() -> anyhow::Result<()> {
 }
 
 /// A connection to the broker, starting it if nobody listens.
+/// Its own: holding the stderr of whoever asked would keep their pipe open for as long as it lives.
+fn log_file() -> Stdio {
+    let dir = tessela_runtime();
+    let file = std::fs::create_dir_all(&dir).and_then(|_| std::fs::File::options().create(true).append(true).open(dir.join("broker.log")));
+    file.map_or_else(|_| Stdio::null(), Stdio::from)
+}
+
 pub fn connect() -> std::io::Result<UnixStream> {
     if let Ok(c) = UnixStream::connect(socket()) {
         return Ok(c);
     }
     let mut c = Command::new(std::env::current_exe()?);
     // Not on behalf of the app that happened to ask first.
-    c.arg("broker").env_remove("TESSELA_APP").stdin(Stdio::null()).stdout(Stdio::null());
+    c.arg("broker").env_remove("TESSELA_APP").stdin(Stdio::null()).stdout(Stdio::null()).stderr(log_file());
     {
         use std::os::unix::process::CommandExt;
         // It outlives whoever asked.
