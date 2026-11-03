@@ -19,5 +19,6 @@ export interface Field { key: string; title: string; type: "bool" | "number" | "
 export interface Tab { space: string; title: string; fields: Field[] }
 
 export const tabs = () => broker.subscribe<Tab[]>("settings")() ?? [];
-export const setSetting = (space: string, key: string, value: unknown) => broker.call("setSetting", { space, key, value });
+export const setSetting = (space: string, key: string, value: unknown, done?: (r: { ok: boolean; error?: string }) => void) =>
+  broker.call("setSetting", { space, key, value }, done);
 export const resetSetting = (space: string, key: string) => broker.call("resetSetting", { space, key });

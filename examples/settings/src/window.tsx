@@ -9,6 +9,9 @@ const open = signal(false);
 onIntent("open", () => open.set(true));
 
 const page = signal("global/Aparência");
+// The field whose last value was refused, and why. Out here because a page is
+// drawn again whenever any setting changes.
+const refused = signal<{ id: string; why: string } | null>(null);
 
 function Row(p: { title: string; children: Child }) {
   return (
@@ -30,17 +33,33 @@ function Control(p: { space: string; field: Field }) {
       </Box>
     );
   }
+  const id = `${space}/${field.key}`;
+  const submit = (v: unknown) => {
+    refused.set(null);
+    permissions.setSetting(space, field.key, v, (r) => {
+      if (!r.ok) refused.set({ id, why: `Não foi salvo: ${r.error}` });
+    });
+  };
   return (
-    <Box width={220}>
+    <Box direction="column" gap={4} width={220}>
       <Input
         value={String(field.value)}
         size={13}
+        onChange={() => {
+          if (refused()?.id === id) refused.set(null);
+        }}
         onSubmit={(e) => {
-          if (field.type === "text") return set(e.value);
+          if (field.type === "text") return submit(e.value);
           const n = Number(e.value);
-          if (e.value.trim() !== "" && Number.isFinite(n)) set(n);
+          if (e.value.trim() !== "" && Number.isFinite(n)) submit(n);
+          else refused.set({ id, why: "Digite um número, como 12 ou 1.5" });
         }}
       />
+      {/* Below the field: above it, the field would be drawn anew and lose what was typed. */}
+      {() => {
+        const r = refused();
+        return r?.id === id ? <Label text={r.why} size={11} color="$red" wrap lines={3} maxWidth={220} /> : null;
+      }}
     </Box>
   );
 }
@@ -104,7 +123,7 @@ function Problems() {
 
 function NavItem(p: { id: string; title: string }) {
   return (
-    <Box height={34} padding={[0, 12]} align="center" radius={10} bg={() => (page() === p.id ? "$raised" : "#00000000")} hoverBg="$hover" onClick={() => page.set(p.id)}>
+    <Box height={34} padding={[0, 12]} align="center" radius={10} bg={() => (page() === p.id ? "$raised" : "#00000000")} hoverBg="$hover" onClick={() => { refused.set(null); page.set(p.id); }}>
       <Label text={p.title} size={13} color="$text" />
     </Box>
   );
