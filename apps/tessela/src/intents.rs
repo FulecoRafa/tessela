@@ -169,7 +169,7 @@ pub fn deliver_or_start(app: &Project, name: &str, params: &Value) -> Result<(),
         // It outlives whoever asked.
         command.process_group(0);
     }
-    command.spawn().map_err(|e| format!("cannot start {}: {e}", app.name))?;
+    crate::broker::reap(command.spawn().map_err(|e| format!("cannot start {}: {e}", app.name))?, "app started for an intent");
     let deadline = Instant::now() + STARTS_WITHIN;
     while Instant::now() < deadline {
         if let Some(done) = send(&socket, name, params) {
