@@ -60,11 +60,9 @@ struct Entry {
 }
 
 #[derive(Serialize)]
-#[serde(tag = "state", rename_all = "lowercase")]
-enum Listing {
-    Denied,
-    Error { message: String },
-    Ready { path: String, entries: Vec<Entry> },
+struct Listing {
+    path: String,
+    entries: Vec<Entry>,
 }
 
 #[derive(Deserialize)]
@@ -109,14 +107,25 @@ fn places() -> Vec<Place> {
     out
 }
 
+/// A call's error for what the system answered, with the system's words after
+/// the `:` for whoever looks at the calls. What comes first is what an app reads
+/// (`@tessela/kit/lib/failure`). The system refusing is a refusal, and not the
+/// person's: nothing they can release in Settings changes it.
+fn failure(e: &std::io::Error) -> String {
+    use std::io::ErrorKind::{NotADirectory, NotFound, PermissionDenied};
+    let kind = match e.kind() {
+        PermissionDenied => "denied/system",
+        NotFound => "missing",
+        NotADirectory => "not-a-folder",
+        _ => "failed",
+    };
+    format!("{kind}: {e}")
+}
+
 /// Folders first, by name; hidden entries are left out. Reads `real`, what the
 /// permission was asked about, and answers in the path the app knows it by.
-fn list(real: &Path, shown: &Path) -> Listing {
-    let read = match std::fs::read_dir(real) {
-        Ok(read) => read,
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Listing::Denied,
-        Err(e) => return Listing::Error { message: e.to_string() },
-    };
+fn list(real: &Path, shown: &Path) -> Result<Listing, String> {
+    let read = std::fs::read_dir(real).map_err(|e| failure(&e))?;
     let mut entries: Vec<Entry> = read
         .filter_map(Result::ok)
         .filter_map(|e| {
@@ -137,7 +146,7 @@ fn list(real: &Path, shown: &Path) -> Listing {
         })
         .collect();
     entries.sort_by_key(|e| (!e.dir, e.name.to_lowercase()));
-    Listing::Ready { path: shown.to_string_lossy().into_owned(), entries }
+    Ok(Listing { path: shown.to_string_lossy().into_owned(), entries })
 }
 
 fn open(path: &Path) -> std::io::Result<()> {
@@ -166,8 +175,10 @@ fn resolved(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn may_read(method: &str, real: &Path) -> bool {
-    broker::allowed("files", method, READ, READ_TITLE, &real.to_string_lossy())
+/// A refusal is the call's error, as a gate's is, and not a listing that came out
+/// fine: what looks at the calls sees what happened, and an app reads one kind of no.
+fn may_read(method: &str, real: &Path) -> Result<(), String> {
+    broker::allowed("files", method, READ, READ_TITLE, &real.to_string_lossy()).map_err(|denial| denial.error(READ))
 }
 
 /// Whether the system's opener would run this instead of showing it. Asks the
@@ -272,13 +283,13 @@ pub fn run() -> anyhow::Result<()> {
             let l = unblock(move || {
                 let path = expand(&a.path);
                 let real = resolved(&path);
-                if may_read("list", &real) { list(&real, &path) } else { Listing::Denied }
+                may_read("list", &real)?;
+                list(&real, &path)
             })
-            .await;
-            if let Listing::Ready { path, .. } = &l
-                && asked.load(Ordering::SeqCst) == turn
-            {
-                match remember(&opened, path) {
+            .await
+            .map_err(Error::msg)?;
+            if asked.load(Ordering::SeqCst) == turn {
+                match remember(&opened, &l.path) {
                     Ok(all) => {
                         seen.publish(all);
                     }
@@ -291,21 +302,24 @@ pub fn run() -> anyhow::Result<()> {
     svc.method("open", |a: PathArg| async move {
         unblock(move || {
             let real = resolved(&expand(&a.path));
-            if !may_read("open", &real) {
-                return Err(Error::msg("denied"));
+            may_read("open", &real).map_err(Error::msg)?;
+            if launches(&real) {
+                broker::allowed("files", "open", LAUNCH, LAUNCH_TITLE, &real.to_string_lossy()).map_err(|denial| Error::msg(denial.error(LAUNCH)))?;
             }
-            if launches(&real) && !broker::allowed("files", "open", LAUNCH, LAUNCH_TITLE, &real.to_string_lossy()) {
-                return Err(Error::msg("denied"));
-            }
-            open(&real).map_err(|e| Error::msg(e.to_string()))
+            // What failed here is the opener. Not found means it, not the file.
+            open(&real).map_err(|e| Error::msg(format!("cannot-open: {e}")))
         })
         .await
     });
     svc.method("pick", |_: Value| async move {
         unblock(|| {
-            let chosen = choose_folder().map_err(Error::msg)?;
+            // Already written for the person.
+            let chosen = choose_folder().map_err(|e| Error::msg(format!("say: {e}")))?;
             let Some(chosen) = chosen else { return Ok(Value::Null) };
-            broker::grant("files", READ, &resolved(Path::new(&chosen)).to_string_lossy()).map_err(Error::msg)?;
+            broker::grant("files", READ, &resolved(Path::new(&chosen)).to_string_lossy()).map_err(|e| {
+                log::warn!("files: the chosen folder could not be granted: {e}");
+                Error::msg(broker::Denial::Broker.error(READ))
+            })?;
             Ok(Value::String(chosen))
         })
         .await
@@ -349,7 +363,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("z-folder")).unwrap();
         std::fs::write(dir.join("a-file"), "hi").unwrap();
         std::fs::write(dir.join(".hidden"), "").unwrap();
-        let Listing::Ready { entries, .. } = list(&dir, &dir) else { panic!("not ready") };
+        let Listing { entries, .. } = list(&dir, &dir).unwrap();
         let names: Vec<_> = entries.iter().map(|e| (e.name.as_str(), e.dir, e.size)).collect();
         assert_eq!(names[0].0, "z-folder");
         assert_eq!(names[1], ("a-file", false, 2));
@@ -372,7 +386,7 @@ mod tests {
         // Swapped after the question: what was asked about is what gets read.
         std::fs::remove_file(&link).unwrap();
         symlink(dir.join("other"), &link).unwrap();
-        let Listing::Ready { path, entries } = list(&real, &link) else { panic!("not ready") };
+        let Listing { path, entries } = list(&real, &link).unwrap();
         assert_eq!(path, link.to_string_lossy());
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].path, link.join("a").to_string_lossy());
@@ -421,9 +435,25 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_folder_is_an_error_and_the_tilde_is_home() {
+    fn what_the_system_answers_is_told_apart_and_the_tilde_is_home() {
+        use std::os::unix::fs::PermissionsExt;
+        let error = |path: &Path| list(path, path).err().unwrap();
         let missing = Path::new("/no/such/folder");
-        assert!(matches!(list(missing, missing), Listing::Error { .. }));
+        assert!(error(missing).starts_with("missing: "), "{}", error(missing));
+
+        let dir = std::env::temp_dir().join(format!("tessela-failure-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a-file"), "").unwrap();
+        assert!(error(&dir.join("a-file")).starts_with("not-a-folder: "), "{}", error(&dir.join("a-file")));
+        std::fs::create_dir_all(dir.join("closed")).unwrap();
+        std::fs::set_permissions(dir.join("closed"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        // As root nothing is closed.
+        if std::fs::read_dir(dir.join("closed")).is_err() {
+            assert!(error(&dir.join("closed")).starts_with("denied/system: "), "{}", error(&dir.join("closed")));
+        }
+        std::fs::set_permissions(dir.join("closed"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+
         assert_eq!(expand("~"), home());
         assert_eq!(expand("~/x"), home().join("x"));
         assert_eq!(expand("/x"), PathBuf::from("/x"));

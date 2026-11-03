@@ -22,7 +22,10 @@ export const recent = () => files.subscribe<string[]>("recent")() ?? [];
 
 /** Asks once: a listing does not follow later changes in the folder. */
 export const list = (path: string, done: (l: Listing) => void) =>
-  files.call<Listing>("list", { path }, (r) => done(r.ok ? r.value! : { state: "error", message: r.error! }));
+  files.call<{ path: string; entries: Entry[] }>("list", { path }, (r) => {
+    if (r.ok) done({ state: "ready", ...r.value! });
+    else done(r.error!.startsWith("denied") ? { state: "denied" } : { state: "error", message: r.error! });
+  });
 
 export const open = (path: string, failed: (message: string) => void) =>
   files.call("open", { path }, (r) => r.ok || failed(r.error!));

@@ -114,6 +114,7 @@ fn tessela(dir: &Path) -> Command {
         .env("XDG_STATE_HOME", dir.join("state"))
         .env("XDG_DATA_HOME", dir.join("data"))
         .env("TESSELA_APPS", dir.join("apps"))
+        .env("TESSELA_SYSTEM_APPS", dir.join("system"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -122,7 +123,13 @@ fn tessela(dir: &Path) -> Command {
 
 impl World {
     fn new(manifest: &str) -> Self {
-        let mut world = Self::without_a_gate(manifest);
+        Self::start(manifest, true, |_| {})
+    }
+
+    /// `settings`: whether something stands in for Settings. `before` gets the
+    /// directory before anything has run in it.
+    fn start(manifest: &str, settings: bool, before: impl FnOnce(&Path)) -> Self {
+        let mut world = Self::alone(manifest, settings, before);
         provider(&world.dir.join("gated/notes.sock"), world.received.clone());
         let gate = tessela(&world.dir)
             .arg("gate")
@@ -138,6 +145,10 @@ impl World {
     }
 
     fn without_a_gate(manifest: &str) -> Self {
+        Self::alone(manifest, true, |_| {})
+    }
+
+    fn alone(manifest: &str, settings: bool, before: impl FnOnce(&Path)) -> Self {
         static WORLDS: AtomicU32 = AtomicU32::new(0);
         // Short: a socket path has about 100 bytes on macOS.
         let dir = PathBuf::from(format!("/tmp/tg{}-{}", std::process::id(), WORLDS.fetch_add(1, Ordering::Relaxed)));
@@ -146,13 +157,16 @@ impl World {
             std::fs::create_dir_all(dir.join(sub)).unwrap();
         }
         std::fs::write(dir.join("apps/notes/tessela.toml"), manifest).unwrap();
+        before(&dir);
         let broker = tessela(&dir).arg("broker").spawn().unwrap();
         let socket = dir.join("run/tessela/broker.sock");
         wait_for("the broker", || UnixStream::connect(&socket).is_ok());
-        let mut settings = UnixStream::connect(&socket).unwrap();
-        writeln!(settings, "{}", with_token(&dir, json!({ "op": "watch" }))).unwrap();
-        // Being connected makes the broker take this for Settings.
-        std::thread::spawn(move || std::io::copy(&mut settings, &mut std::io::sink()));
+        if settings {
+            let mut settings = UnixStream::connect(&socket).unwrap();
+            writeln!(settings, "{}", with_token(&dir, json!({ "op": "watch" }))).unwrap();
+            // Being connected makes the broker take this for Settings.
+            std::thread::spawn(move || std::io::copy(&mut settings, &mut std::io::sink()));
+        }
         Self { dir, children: vec![broker], received: Arc::default() }
     }
 
@@ -207,8 +221,37 @@ impl World {
         self.received().iter().filter_map(|r| r["method"].as_str().map(Into::into)).collect()
     }
 
+    /// Gone, and it cannot come back: what the broker starts from has become a
+    /// file, and the gate would otherwise start another one when asked.
+    fn broker_dies(&mut self) {
+        let run = self.dir.join("run/tessela");
+        std::fs::rename(&run, self.dir.join("run/moved")).unwrap();
+        std::fs::write(&run, "").unwrap();
+        let broker = &mut self.children[0];
+        broker.kill().unwrap();
+        broker.wait().unwrap();
+    }
+
+    /// The official `files`, which asks the broker itself, on behalf of this app.
+    fn files(&mut self) -> Guest {
+        let child = tessela(&self.dir)
+            .args(["provider", "files"])
+            .env("TESSELA_APP", "notes")
+            .env("TESSELA_SERVICES_DIR", self.dir.join("services"))
+            .spawn()
+            .unwrap();
+        self.children.push(child);
+        let socket = self.dir.join("services/files.sock");
+        wait_for("the files provider", || UnixStream::connect(&socket).is_ok());
+        self.guest_of("files")
+    }
+
     fn guest(&self) -> Guest {
-        guest_at(&self.dir.join("services/notes.sock"))
+        self.guest_of("notes")
+    }
+
+    fn guest_of(&self, service: &str) -> Guest {
+        guest_at(&self.dir.join(format!("services/{service}.sock")))
     }
 }
 
@@ -776,4 +819,95 @@ fn a_prompt_stays_for_whoever_still_waits() {
     assert!(!w.nothing_pending());
     w.answer("notes.read", "casa", "once");
     assert_eq!(stays.reply(id)["result"]["notebook"], "casa");
+}
+
+/// The error of a call that had to be refused. Not a result, and nothing of what
+/// a person could read as theirs when it was not.
+fn error_of(reply: &Value) -> &str {
+    assert!(reply.get("result").is_none(), "{reply}");
+    reply["error"].as_str().unwrap_or_else(|| panic!("{reply}"))
+}
+
+#[test]
+fn a_no_says_whose_it_is_and_the_provider_never_sees_it() {
+    let w = World::new(NOTES);
+    let mut guest = w.guest();
+
+    let id = guest.call("list", json!({ "notebook": "casa" }));
+    w.answer("notes.read", "casa", "deny");
+    assert_eq!(error_of(&guest.reply(id)), "denied/person: notes.read", "just now, by the person");
+
+    let id = guest.call("list", json!({ "notebook": "casa" }));
+    assert_eq!(error_of(&guest.reply(id)), "denied/kept: notes.read", "from then on, without asking");
+    assert!(w.nothing_pending());
+    assert!(w.methods_received().is_empty(), "{:?}", w.received());
+}
+
+#[test]
+fn with_nothing_to_ask_with_nobody_denied_anything() {
+    // No Settings connected and none installed to start.
+    let w = World::start(NOTES, false, |_| {});
+    let mut guest = w.guest();
+    let id = guest.call("list", json!({ "notebook": "casa" }));
+    assert_eq!(error_of(&guest.reply(id)), "denied/no-prompt: notes.read");
+    assert!(w.methods_received().is_empty(), "{:?}", w.received());
+    assert!(w.state()["trace"].to_string().contains("nothing to ask with"));
+}
+
+#[test]
+fn a_broker_that_cannot_be_reached_fails_closed_and_blames_nobody() {
+    let mut w = World::new(NOTES);
+    let mut guest = w.guest();
+    w.broker_dies();
+    let id = guest.call("list", json!({ "notebook": "casa" }));
+    assert_eq!(error_of(&guest.reply(id)), "denied/broker: notes.read");
+    assert!(w.methods_received().is_empty(), "{:?}", w.received());
+}
+
+#[test]
+fn a_broker_that_cannot_read_its_decisions_fails_closed_and_blames_nobody() {
+    let w = World::start(NOTES, true, |dir| {
+        std::fs::create_dir_all(dir.join("state/tessela")).unwrap();
+        std::fs::write(dir.join("state/tessela/permissions.db"), [7u8; 8192]).unwrap();
+    });
+    let mut guest = w.guest();
+    let id = guest.call("list", json!({ "notebook": "casa" }));
+    let error = guest.reply(id);
+    assert_eq!(error_of(&error), "denied/broker: notes.read", "and what is wrong stays out of the guest's sight");
+    assert!(w.methods_received().is_empty(), "{:?}", w.received());
+}
+
+#[test]
+fn files_says_no_the_way_a_gate_does() {
+    let mut w = World::new(NOTES);
+    let mut guest = w.files();
+    let dir = w.dir.canonicalize().unwrap();
+    let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    std::fs::create_dir_all(dir.join("closed")).unwrap();
+
+    let id = guest.call("list", json!({ "path": path("closed") }));
+    w.answer("files.read", &path("closed"), "deny");
+    assert_eq!(error_of(&guest.reply(id)), "denied/person: files.read", "not a listing that says denied");
+    let id = guest.call("list", json!({ "path": path("closed") }));
+    assert_eq!(error_of(&guest.reply(id)), "denied/kept: files.read");
+    let id = guest.call("open", json!({ "path": path("closed") }));
+    assert_eq!(error_of(&guest.reply(id)), "denied/kept: files.read");
+
+    let id = guest.call("list", json!({ "path": path("run") }));
+    w.answer("files.read", &path("run"), "once");
+    let listed = guest.reply(id);
+    assert_eq!(listed["result"]["path"], path("run"), "{listed}");
+    assert!(listed["result"]["entries"].is_array(), "{listed}");
+
+    // Asked first: a missing folder answers no more than a forbidden one.
+    let id = guest.call("list", json!({ "path": path("gone") }));
+    w.answer("files.read", &path("gone"), "once");
+    let missing = guest.reply(id);
+    assert!(error_of(&missing).starts_with("missing: "), "{missing}");
+
+    w.broker_dies();
+    let id = guest.call("list", json!({ "path": path("state") }));
+    assert_eq!(error_of(&guest.reply(id)), "denied/broker: files.read");
+    let id = guest.call("open", json!({ "path": path("state") }));
+    assert_eq!(error_of(&guest.reply(id)), "denied/broker: files.read");
 }

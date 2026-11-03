@@ -221,15 +221,11 @@ impl Gate {
         }
     }
 
-    /// As `broker::allowed` asks it, on a connection `Conn::close` can reach. Any
-    /// failure is a no.
-    fn allowed(&self, conn: &Conn, lane: &Lane, method: &str) -> bool {
+    /// As `broker::allowed` asks it, on a connection `Conn::close` can reach.
+    fn allowed(&self, conn: &Conn, lane: &Lane, method: &str) -> broker::Verdict {
         let (permission, scope) = lane;
         let title = self.rules.permissions.get(permission).map_or("", |p| p.title.as_str());
-        let env = |var| std::env::var(var).unwrap_or_default();
-        let req = json!({ "op": "check", "app": self.app, "provider": self.rules.name, "method": method,
-                          "permission": permission, "title": title, "scope": scope,
-                          "wayland": env("WAYLAND_DISPLAY"), "x11": env("DISPLAY") });
+        let req = broker::question(&self.app, &self.rules.name, method, permission, title, scope);
         let answer = (|| {
             let question = broker::connect().map_err(|e| format!("broker: {e}"))?;
             let ours = question.try_clone().map_err(|e| format!("broker: {e}"))?;
@@ -246,12 +242,12 @@ impl Gate {
             answer
         })();
         match answer {
-            Ok(v) => v["allow"].as_bool().unwrap_or(false),
+            Ok(reply) => broker::Denial::of_reply(&reply),
             Err(e) => {
                 if !conn.closed.load(Ordering::Relaxed) {
                     log::warn!("{e}: denying {permission} on {scope}");
                 }
-                false
+                Err(broker::Denial::Broker)
             }
         }
     }
@@ -260,8 +256,8 @@ impl Gate {
         let Job { id, line, work } = job;
         match work {
             Work::Ask { method, permission, scope, subscribes } => {
-                if !self.allowed(conn, lane, &method) {
-                    conn.reply(&Response::error(id, format!("denied: {permission}")));
+                if let Err(denial) = self.allowed(conn, lane, &method) {
+                    conn.reply(&Response::error(id, denial.error(&permission)));
                     return;
                 }
                 let open = if subscribes {

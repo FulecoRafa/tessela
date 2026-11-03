@@ -343,12 +343,70 @@ pub struct Ask {
     pub x11: String,
 }
 
+/// Why a question came back no. All of them fail closed; they differ in what is
+/// true to tell the person, who refused nothing in most of them, and in whether
+/// asking again can change the answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Denial {
+    /// A decision kept from before: it answers without asking.
+    Kept,
+    /// The person chose to deny, on this question.
+    Person,
+    /// Nobody answered in time. Nothing was kept: the next call asks again.
+    Unanswered,
+    /// There was no way to ask: no display, or no Settings to draw the question.
+    NoPrompt,
+    /// Not something that gets asked: malformed, too long, one too many.
+    Refused,
+    /// The broker could not be reached, or could not answer. It decided nothing.
+    Broker,
+}
+
+impl Denial {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Kept => "kept",
+            Self::Person => "person",
+            Self::Unanswered => "unanswered",
+            Self::NoPrompt => "no-prompt",
+            Self::Refused => "refused",
+            Self::Broker => "broker",
+        }
+    }
+
+    /// What a guest gets as the call's error, about `what` it needed. It starts
+    /// with `denied`, as every refusal does, and the part up to the `:` is what an
+    /// app reads (`@tessela/kit/lib/failure`). What went wrong with a broker stays
+    /// in the log: a guest has no use for the paths of who decides for it.
+    pub fn error(self, what: &str) -> String {
+        format!("denied/{}: {what}", self.code())
+    }
+
+    /// The answer to a `check`. Only a plain yes passes. A no with no reason we
+    /// know comes from a broker of another version, still up after an update.
+    pub fn of_reply(reply: &Value) -> Verdict {
+        if reply["allow"] == true {
+            return Ok(());
+        }
+        Err(match reply["why"].as_str() {
+            Some("kept") => Self::Kept,
+            Some("person") => Self::Person,
+            Some("unanswered") => Self::Unanswered,
+            Some("no-prompt") => Self::NoPrompt,
+            Some("broker") => Self::Broker,
+            _ => Self::Refused,
+        })
+    }
+}
+
+pub type Verdict = Result<(), Denial>;
+
 /// A call standing on a question. Several can stand on one, each with its own
 /// method and its own wait.
 struct Waiter {
     ask: Ask,
     asked: i64,
-    reply: Sender<bool>,
+    reply: Sender<Verdict>,
 }
 
 struct Pending {
@@ -431,11 +489,13 @@ struct Inner {
     watchers: Vec<Watcher>,
     /// Display → when a Settings was last started for it.
     surfaces_started: HashMap<String, Instant>,
+    /// `ANSWER_WITHIN`, but for a test that cannot wait that long.
+    answer_within: Duration,
 }
 
 impl Inner {
     fn new(dir: PathBuf) -> Self {
-        Self { dir, db: None, settings: None, pending: Vec::new(), next_id: 0, watchers: Vec::new(), surfaces_started: HashMap::new() }
+        Self { dir, db: None, settings: None, pending: Vec::new(), next_id: 0, watchers: Vec::new(), surfaces_started: HashMap::new(), answer_within: ANSWER_WITHIN }
     }
 
     fn db(&mut self) -> anyhow::Result<&Db> {
@@ -521,19 +581,19 @@ impl Inner {
         self.watchers = watchers;
     }
 
-    fn settle(&mut self, id: u64, allow: bool, how: &str) -> bool {
+    fn settle(&mut self, id: u64, verdict: Verdict, how: &str) -> bool {
         let Some(at) = self.pending.iter().position(|p| p.id == id) else { return false };
         let p = self.pending.remove(at);
         for w in p.waiters {
             self.trace_waited(&w.ask, how, (now() - w.asked).max(0));
-            let _ = w.reply.send(allow);
+            let _ = w.reply.send(verdict);
         }
         true
     }
 
     /// Someone who asked has left. With nobody else waiting, the question leaves
     /// too: it stops being shown, and no answer gets saved for no one.
-    fn withdraw(&mut self, id: u64, who: &Sender<bool>) {
+    fn withdraw(&mut self, id: u64, who: &Sender<Verdict>) {
         let Some(at) = self.pending.iter().position(|p| p.id == id) else { return };
         let waiters = &mut self.pending[at].waiters;
         let left = waiters.iter().position(|w| w.reply.same_channel(who)).map(|i| waiters.remove(i));
@@ -634,21 +694,21 @@ fn confined(app: &str) -> bool {
     Project::installed().into_iter().find(|p| p.name == app).is_none_or(|p| p.trust == Trust::Confined)
 }
 
-fn check(broker: &Broker, ask: Ask, conn: &UnixStream) -> anyhow::Result<bool> {
+fn check(broker: &Broker, ask: Ask, conn: &UnixStream) -> anyhow::Result<Verdict> {
     let refused = |why: &str| {
         broker.inner.lock().unwrap().trace(&ask, why);
-        false
+        Err(Denial::Refused)
     };
     if !fits(&ask) {
         broker.inner.lock().unwrap().trace(&clipped(&ask), "too long");
-        return Ok(false);
+        return Ok(Err(Denial::Refused));
     }
     if !well_formed(&ask.scope) || ask.app.is_empty() || ask.provider.is_empty() || ask.permission.is_empty() {
         return Ok(refused("malformed"));
     }
     if !confined(&ask.app) {
         broker.inner.lock().unwrap().trace(&ask, "trusted");
-        return Ok(true);
+        return Ok(Ok(()));
     }
     let display = drawn_on(&ask.wayland, &ask.x11);
     let (tx, rx) = bounded(1);
@@ -657,12 +717,12 @@ fn check(broker: &Broker, ask: Ask, conn: &UnixStream) -> anyhow::Result<bool> {
         if let Some(allow) = b.db()?.lookup(&ask.app, &ask.provider, &ask.permission, &ask.scope)? {
             b.trace(&ask, if allow { "allowed" } else { "denied" });
             broker.publish();
-            return Ok(allow);
+            return Ok(if allow { Ok(()) } else { Err(Denial::Kept) });
         }
         let waiting: usize = b.pending.iter().filter(|p| p.ask.app == ask.app).map(|p| p.waiters.len()).sum();
         if waiting >= MAX_WAITERS_PER_APP {
             b.trace(&ask, "too many requests");
-            return Ok(false);
+            return Ok(Err(Denial::Refused));
         }
         // The same question from a window and its widget is one question.
         let same = |p: &&mut Pending| p.ask.app == ask.app && p.ask.provider == ask.provider && p.ask.permission == ask.permission && p.ask.scope == ask.scope;
@@ -674,7 +734,7 @@ fn check(broker: &Broker, ask: Ask, conn: &UnixStream) -> anyhow::Result<bool> {
         } else {
             if b.pending.iter().filter(|p| p.ask.app == ask.app).count() >= MAX_PENDING_PER_APP {
                 b.trace(&ask, "too many requests");
-                return Ok(false);
+                return Ok(Err(Denial::Refused));
             }
             let start_surface = b.claim_surface(display).then(|| b.surface_elsewhere(display));
             b.next_id += 1;
@@ -692,23 +752,25 @@ fn check(broker: &Broker, ask: Ask, conn: &UnixStream) -> anyhow::Result<bool> {
         let here = |p: &&Pending| drawn_on(&p.ask.wayland, &p.ask.x11) == display;
         let waiting: Vec<u64> = b.pending.iter().filter(here).map(|p| p.id).collect();
         for id in waiting {
-            b.settle(id, false, "nothing to ask with");
+            b.settle(id, Err(Denial::NoPrompt), "nothing to ask with");
         }
         broker.publish();
     }
     let asked = Instant::now();
+    let within = broker.inner.lock().unwrap().answer_within;
     loop {
         match rx.recv_timeout(STILL_THERE_EVERY) {
-            Ok(allow) => return Ok(allow),
+            Ok(verdict) => return Ok(verdict),
+            // Nobody is left to read this one.
             Err(_) if gone(conn) => {
                 broker.inner.lock().unwrap().withdraw(id, &tx);
                 broker.publish();
-                return Ok(false);
+                return Ok(Err(Denial::Refused));
             }
-            Err(_) if asked.elapsed() >= ANSWER_WITHIN => {
-                broker.inner.lock().unwrap().settle(id, false, "unanswered");
+            Err(_) if asked.elapsed() >= within => {
+                broker.inner.lock().unwrap().settle(id, Err(Denial::Unanswered), "unanswered");
                 broker.publish();
-                return Ok(false);
+                return Ok(Err(Denial::Unanswered));
             }
             Err(_) => {}
         }
@@ -743,7 +805,10 @@ fn feed(broker: &Broker, conn: &Arc<UnixStream>, rx: &Receiver<Arc<str>>) {
 fn answer(broker: &Broker, req: &Value, conn: &Arc<UnixStream>) -> anyhow::Result<Option<Value>> {
     let text = |k: &str| req[k].as_str().unwrap_or_default();
     Ok(Some(match text("op") {
-        "check" => json!({ "allow": check(broker, serde_json::from_value(req.clone())?, conn)? }),
+        "check" => {
+            let verdict = check(broker, serde_json::from_value(req.clone())?, conn)?;
+            json!({ "allow": verdict.is_ok(), "why": verdict.err().map(Denial::code) })
+        }
         // What the user chose in the system's own picker (see files.pick).
         "grant" => {
             let ask = Ask {
@@ -815,19 +880,19 @@ fn answer(broker: &Broker, req: &Value, conn: &Arc<UnixStream>) -> anyhow::Resul
             let mut b = broker.inner.lock().unwrap();
             let ask = b.pending.iter().find(|p| p.id == id).map(|p| p.ask.clone());
             let ask = ask.context("no such request")?;
-            let (allow, how) = match text("decision") {
-                "once" => (true, "allowed once"),
+            let (verdict, how) = match text("decision") {
+                "once" => (Ok(()), "allowed once"),
                 "always" => {
                     b.db()?.save(&ask.app, &ask.provider, &ask.permission, &ask.scope, true)?;
-                    (true, "allowed always")
+                    (Ok(()), "allowed always")
                 }
                 "deny" => {
                     b.db()?.save(&ask.app, &ask.provider, &ask.permission, &ask.scope, false)?;
-                    (false, "denied by the user")
+                    (Err(Denial::Person), "denied by the user")
                 }
                 other => anyhow::bail!("unknown decision '{other}'"),
             };
-            b.settle(id, allow, how);
+            b.settle(id, verdict, how);
             broker.publish();
             json!({ "ok": true })
         }
@@ -1091,19 +1156,23 @@ pub fn watching(req: Value, on_state: impl FnMut(Value) + Send + 'static) -> std
     Ok(())
 }
 
-/// For a provider, before it acts. Blocks while the user decides; any failure
-/// here is a no.
-pub fn allowed(provider: &str, method: &str, permission: &str, title: &str, scope: &str) -> bool {
-    let app = std::env::var("TESSELA_APP").unwrap_or_default();
+/// A `check` from this process: the display is where a prompt has to show up.
+pub fn question(app: &str, provider: &str, method: &str, permission: &str, title: &str, scope: &str) -> Value {
     let env = |var| std::env::var(var).unwrap_or_default();
-    let req = json!({ "op": "check", "app": app, "provider": provider, "method": method,
-                      "permission": permission, "title": title, "scope": scope,
-                      "wayland": env("WAYLAND_DISPLAY"), "x11": env("DISPLAY") });
-    match request(&req) {
-        Ok(v) => v["allow"].as_bool().unwrap_or(false),
+    json!({ "op": "check", "app": app, "provider": provider, "method": method,
+            "permission": permission, "title": title, "scope": scope,
+            "wayland": env("WAYLAND_DISPLAY"), "x11": env("DISPLAY") })
+}
+
+/// For a provider, before it acts. Blocks while the user decides; any failure
+/// here is a no, and one that does not say the user gave it.
+pub fn allowed(provider: &str, method: &str, permission: &str, title: &str, scope: &str) -> Verdict {
+    let app = std::env::var("TESSELA_APP").unwrap_or_default();
+    match request(&question(&app, provider, method, permission, title, scope)) {
+        Ok(reply) => Denial::of_reply(&reply),
         Err(e) => {
             log::warn!("{e}: denying {permission} on {scope}");
-            false
+            Err(Denial::Broker)
         }
     }
 }
@@ -1274,6 +1343,53 @@ mod tests {
 
     fn waiting(b: &Broker) -> usize {
         b.inner.lock().unwrap().pending.iter().map(|p| p.waiters.len()).sum()
+    }
+
+    #[test]
+    fn nobody_answering_is_not_someone_denying_and_it_asks_again() {
+        let b = broker("unanswered");
+        b.inner.lock().unwrap().answer_within = Duration::from_millis(300);
+        let (first, joined) = (open(&b, question()), open(&b, question()));
+        until("both ask", || waiting(&b) == 2);
+        for asker in [&first, &joined] {
+            assert_eq!(reply(asker), json!({ "allow": false, "why": "unanswered" }));
+        }
+        let mut i = b.inner.lock().unwrap();
+        assert!(i.pending.is_empty());
+        assert_eq!(i.db().unwrap().lookup("no-such-app", "files", "files.read", "/x").unwrap(), None, "nothing kept: it asks again");
+        assert_eq!(i.db().unwrap().recent(None).unwrap()[0]["decision"], "unanswered");
+    }
+
+    #[test]
+    fn a_no_says_whose_it_is() {
+        let b = broker("whose");
+        let asker = open(&b, question());
+        until("it asks", || waiting(&b) == 1);
+        let id = b.inner.lock().unwrap().pending[0].id;
+        assert_eq!(reply(&open(&b, json!({ "op": "decide", "id": id, "decision": "deny" })))["ok"], true);
+        assert_eq!(reply(&asker)["why"], "person", "just now");
+        assert_eq!(reply(&open(&b, question()))["why"], "kept", "from then on");
+
+        let mut long = question();
+        long["scope"] = "x".repeat(MAX_SCOPE + 1).into();
+        assert_eq!(reply(&open(&b, long))["why"], "refused");
+        let mut above = question();
+        above["scope"] = "/a/../b".into();
+        assert_eq!(reply(&open(&b, above))["why"], "refused");
+    }
+
+    #[test]
+    fn only_a_plain_yes_passes_and_every_no_reads_as_denied() {
+        assert_eq!(Denial::of_reply(&json!({ "allow": true, "why": null })), Ok(()));
+        for reply in [json!({}), json!({ "allow": "true" }), json!({ "allow": 1 }), json!({ "allow": null }), json!({ "why": "kept", "allow": "yes" }), Value::Null] {
+            assert!(Denial::of_reply(&reply).is_err(), "{reply}");
+        }
+        assert_eq!(Denial::of_reply(&json!({ "allow": false })), Err(Denial::Refused), "a broker from before reasons");
+        assert_eq!(Denial::of_reply(&json!({ "allow": false, "why": "whatever" })), Err(Denial::Refused));
+        for denial in [Denial::Kept, Denial::Person, Denial::Unanswered, Denial::NoPrompt, Denial::Refused, Denial::Broker] {
+            assert_eq!(Denial::of_reply(&json!({ "allow": false, "why": denial.code() })), Err(denial));
+            assert_eq!(denial.error("files.read"), format!("denied/{}: files.read", denial.code()));
+        }
     }
 
     #[test]
@@ -1611,8 +1727,8 @@ mod tests {
             Waiter { ask: ask("open"), asked: now() - 1000, reply: second.0 },
         ];
         inner.pending.push(Pending { id: 1, ask: ask("list"), waiters });
-        assert!(inner.settle(1, true, "allowed once"));
-        assert!(first.1.try_recv().unwrap() && second.1.try_recv().unwrap());
+        assert!(inner.settle(1, Ok(()), "allowed once"));
+        assert_eq!((first.1.try_recv().unwrap(), second.1.try_recv().unwrap()), (Ok(()), Ok(())));
         let t = inner.db().unwrap().recent(None).unwrap();
         assert_eq!(t.len(), 2);
         let row = |m: &str| t.iter().find(|r| r["method"] == m).unwrap();
