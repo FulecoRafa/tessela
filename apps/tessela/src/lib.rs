@@ -365,9 +365,25 @@ fn run_gpui(
 
 /// The whole command line, without the program name: what `tessela` runs,
 /// and what `tessela-framework` runs for an app's executable.
-pub fn main(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
+pub fn main(args: impl Iterator<Item = String>) -> anyhow::Result<()> {
     init_log();
-    match args.next().as_deref() {
+    let args: Vec<String> = args.collect();
+    let (command, rest) = args.split_first().map_or((None, &[][..]), |(c, rest)| (Some(c.as_str()), rest));
+    // Not a mistake, and not a reason to start anything. `run` takes its flags in
+    // any order; elsewhere what follows is data, so only the first word counts,
+    // and devtools has a usage of its own.
+    let help = |a: &String| a == "-h" || a == "--help";
+    let asked = match command {
+        Some("devtools") => false,
+        Some("run") => rest.iter().any(help),
+        _ => rest.first().is_some_and(help),
+    };
+    if asked {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    let mut args = rest.iter().cloned();
+    match command {
         Some("run") => run(run_args(args)?),
         Some("provider") => providers::run(args.next().as_deref().unwrap_or_default()),
         Some("broker") => broker::run(),

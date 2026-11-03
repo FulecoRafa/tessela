@@ -143,3 +143,42 @@ fn chain_with_no_broker_says_so_and_that_is_fine() {
     assert!(o.status.success(), "{}", err(&o));
     assert!(out(&o).contains("no broker running"), "{}", out(&o));
 }
+
+#[test]
+fn asking_for_help_is_not_a_mistake_and_starts_nothing() {
+    let w = World::new();
+    let app = w.app();
+    let app = app.to_str().unwrap();
+    for args in [
+        &["--help"][..],
+        &["-h"],
+        &["run", "--help"],
+        &["run", "-h"],
+        &["run", app, "--headless", "--help"],
+        &["permissions", "--help"],
+        &["settings", "-h"],
+        &["broker", "--help"],
+        &["gate", "--help"],
+        &["provider", "--help"],
+    ] {
+        let o = w.run(args);
+        assert!(o.status.success(), "{args:?}: {}", err(&o));
+        assert!(out(&o).contains("tessela run <project>"), "{args:?}: {}", out(&o));
+        assert!(!out(&o).contains("--for-intent"), "{args:?}: {}", out(&o));
+    }
+    assert!(!w.dir.join("tessela/broker.sock").exists());
+    for flag in ["--help", "-h"] {
+        let o = w.run(&["devtools", flag]);
+        assert!(o.status.success(), "{}", err(&o));
+        assert!(out(&o).contains("tessela devtools [--project NAME]"), "{}", out(&o));
+    }
+}
+
+#[test]
+fn a_real_mistake_still_is_one() {
+    let w = World::new();
+    for args in [&["nonsense"][..], &["run", "--nonsense"], &["run"], &["permissions", "nonsense"]] {
+        let o = w.run(args);
+        assert!(!o.status.success(), "{args:?}: {}", out(&o));
+    }
+}

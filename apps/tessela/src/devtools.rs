@@ -1192,7 +1192,7 @@ pub fn client(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
             rest.push(a);
         }
     }
-    if rest.first().map(String::as_str) == Some("--help") {
+    if matches!(rest.first().map(String::as_str), Some("-h" | "--help")) {
         println!("{USAGE}");
         return Ok(());
     }
