@@ -114,14 +114,58 @@ cada método ou tópico aponta para uma delas. O que não aponta para nenhuma fi
 negado. A permissão pode ter escopo, como `files.read` em uma pasta.
 
 ```toml
-[provider.permissions."files.read"]
-title = "Ler seus arquivos"
+[provider]
+name = "notes"
+
+[provider.permissions."notes.read"]
+title = "Ler suas notas"
 scoped = true
+scope_arg = "notebook"   # de qual argumento vem o escopo; sem isto, `path`
+
+[provider.permissions."notes.index"]
+title = "Ver os nomes dos seus cadernos"
 
 [provider.methods]
-read = "files.read"
-list = "files.read"
+list = "notes.read"
+
+[provider.topics]
+notebooks = "notes.index"
 ```
+
+Um provider oficial faz essa checagem em Rust e fica no binário. O de terceiros
+não pode ser cobrado por isso, então quem aplica a tabela é o **gate**
+(`apps/tessela/src/gate.rs`): um processo nosso que escuta no socket do provider,
+enquanto o provider escuta em `gated/`, um diretório que o guest não sabe nomear.
+Não mudam o provider nem o guest. Foi escolhido em vez de uma checagem no runner
+porque o runner deve acabar dentro do sandbox do app, e a thread de UI nunca
+espera por ele. Regras do gate:
+
+- **Sem mapa, negado.** Método ou tópico fora da tabela volta como erro sem chegar
+  ao provider. `[provider]` sem permissões nega tudo; um projeto sem `[provider]`
+  (o farol) segue com o socket direto, sem gate, e vale só para o nível confiável.
+- **O escopo sai do argumento declarado.** Precisa ser uma string não vazia; se não
+  for, negado. O provider recebe a linha que o gate reescreveu, então uma chave
+  repetida não é lida de um jeito lá e de outro aqui. A cobertura segue por
+  componente de caminho (`a` cobre `a/b`); nomes e links simbólicos são dever do
+  provider, porque só ele sabe o que o escopo significa. Tópicos não têm escopo.
+- **A permissão é do provider.** A concessão fica sob (app, provider, permissão,
+  escopo): `files.read` dado ao provider `files` não vale para outro que declare o
+  mesmo nome. Um provider de terceiro não pode usar o nome de um oficial.
+- **Toda chamada pergunta ao broker.** Nada fica guardado no gate, então revogar
+  vale a partir da próxima chamada; uma assinatura cuja permissão caiu perde a
+  conexão, e o runner, ao se reconectar, pergunta de novo.
+- **A ordem vale por (permissão, escopo).** Um pedido esperando o usuário não
+  segura os demais. Quem precisa ver um `add` num `list` de outra permissão espera
+  a resposta do `add`, como em qualquer chamada assíncrona.
+
+O título vem do manifesto, nunca do guest, e o pedido mostra também o app e o
+provider. Caracteres de controle, invisíveis e de direção são recusados. Um título
+que apenas soa como o sistema ("Atualização de segurança") não dá para detectar:
+quem protege disso é o nome do app ao lado, e, um dia, a origem assinada do pacote.
+
+O provider em si ainda roda fora de sandbox, com o mesmo uid do usuário: enquanto o
+sandbox não existir, o gate protege o provider de um guest, e não o sistema de um
+provider. `examples/notes` é o caminho inteiro, com o provider em Node.
 
 O catálogo inicial vem do que já está duplicado: apps, Hyprland e timers. Depois,
 serviços da adwaita-shell e do farol. Atrás deles fica o que varia por plataforma
@@ -260,8 +304,10 @@ direto de permissão: pedir a home.
    permissão, e todas as tentativas falham.
 
 **Bloqueia aceitar apps de terceiros de verdade:** o SIGSEGV do QuickJS investigado;
-`plugins` do manifesto recusado fora do nível confiável; identidade atribuída pela
-instalação; `context` separado.
+o provider de terceiro rodando em sandbox (um projeto confinado já pode trazer o
+único plugin que é o seu `[provider]`, atrás do gate, mas ele ainda roda solto, com
+o uid do usuário; qualquer outro plugin continua recusado fora do nível confiável);
+identidade atribuída pela instalação; `context` separado.
 
 ## Consequências
 - O tessela ganha um processo residente, ao contrário de "um app, um processo e
