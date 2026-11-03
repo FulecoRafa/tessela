@@ -896,7 +896,7 @@ tessela devtools [--project NAME] <command>
   set <key> <json>              change a shared value, as an extension would
   windows                       open windows and their placement
   shot <surface> [file.png]     capture the surface's window (grim)
-  node <surface> <id>           one node: props, handlers, path, drawn bounds
+  node <surface> <id>           one node: props, handlers, path; bounds if highlighted and drawn
   highlight <surface> <id>|off  outline a node in the running shell
   pick                          next click in the shell selects a node; prints it
   ui                            graphical devtools (a window of its own)";
