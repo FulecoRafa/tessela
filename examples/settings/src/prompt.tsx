@@ -18,7 +18,7 @@ export default function Prompt() {
                 <Box direction="column" gap={2} grow>
                   <Label text={`${r.app} pede permissão`} size={15} color="$textBright" />
                   <Label text={r.title} size={12} color="$textMuted" />
-                  <Label text={`pelo provider ${r.provider}`} size={11} color="$textMuted" />
+                  <Label text={`pelo serviço ${r.provider}`} size={11} color="$textMuted" />
                 </Box>
               </Box>
               {r.scope ? <Label text={r.scope} size={12} color="$text" maxWidth={410} /> : null}
