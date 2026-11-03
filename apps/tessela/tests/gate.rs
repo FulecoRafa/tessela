@@ -2,12 +2,14 @@
 //! processes, a raw socket in the runner's place, a provider that only records
 //! what reaches it, and this test answering in Settings' place.
 
+use std::ffi::CString;
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -570,6 +572,10 @@ fn provider_that_never_unlinks() {
         eprintln!("cannot bind: {e}");
         std::process::exit(3)
     });
+    answers_with_its_pid(&listener);
+}
+
+fn answers_with_its_pid(listener: &UnixListener) {
     for stream in listener.incoming().flatten() {
         std::thread::spawn(move || {
             let mut out = stream.try_clone().unwrap();
@@ -584,10 +590,46 @@ fn provider_that_never_unlinks() {
     }
 }
 
-/// A whole run and not a gate started by hand: what restarts a provider is the runner.
+/// How long a provider takes to go, in a run that ends: less than a stop waits, more
+/// than the next run takes to start.
+const ON_ITS_WAY_OUT: Duration = Duration::from_secs(1);
+
+static ITS_SOCKET: OnceLock<CString> = OnceLock::new();
+
+extern "C" fn goes_slowly(_: libc::c_int) {
+    // SAFETY: both can be called from a handler, as can reading what was set before it.
+    unsafe {
+        libc::usleep(ON_ITS_WAY_OUT.as_micros() as libc::c_uint);
+        libc::unlink(ITS_SOCKET.get().unwrap().as_ptr());
+        libc::_exit(0);
+    }
+}
+
+/// As the Python SDK and Node have it: the socket removed by its path, at the start and
+/// on the way out, whoever's it is by then.
 #[test]
-fn a_provider_that_leaves_its_socket_behind_comes_back() {
-    let manifest = format!(
+#[ignore = "started by a_run_that_ends_leaves_the_next_one_its_socket"]
+fn provider_that_unlinks_on_its_way_out() {
+    let Ok(dir) = std::env::var("TESSELA_SERVICES_DIR") else { return };
+    let path = Path::new(&dir).join("notes.sock");
+    ITS_SOCKET.set(CString::new(path.as_os_str().as_bytes()).unwrap()).unwrap();
+    // SAFETY: the handler is a plain function that does what a handler may.
+    unsafe { libc::signal(libc::SIGTERM, goes_slowly as *const () as libc::sighandler_t) };
+    // Only Linux stops it with the runner, and the test may kill that outright.
+    let runner = std::os::unix::process::parent_id();
+    std::thread::spawn(move || {
+        while std::os::unix::process::parent_id() == runner {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        std::thread::sleep(ON_ITS_WAY_OUT * 3);
+        std::process::exit(0);
+    });
+    let _ = std::fs::remove_file(&path);
+    answers_with_its_pid(&UnixListener::bind(path).unwrap());
+}
+
+fn manifest_for(helper: &str) -> String {
+    format!(
         r#"
 name = "notes"
 trust = "confined"
@@ -595,7 +637,7 @@ trust = "confined"
 [surfaces]
 
 [plugins.notes]
-command = [{:?}, "--exact", "provider_that_never_unlinks", "--ignored", "--nocapture"]
+command = [{:?}, "--exact", {helper:?}, "--ignored", "--nocapture"]
 services = ["notes"]
 
 [provider]
@@ -609,8 +651,13 @@ count = "notes.index"
 die = "notes.index"
 "#,
         std::env::current_exe().unwrap()
-    );
-    let mut w = World::without_a_gate(&manifest);
+    )
+}
+
+/// A whole run and not a gate started by hand: what restarts a provider is the runner.
+#[test]
+fn a_provider_that_leaves_its_socket_behind_comes_back() {
+    let mut w = World::without_a_gate(&manifest_for("provider_that_never_unlinks"));
     let run = tessela(&w.dir)
         .env("HOME", w.dir.join("state"))
         .arg("run")
@@ -652,6 +699,45 @@ die = "notes.index"
     };
     wait_for("devtools to see the second start", || plugin()["starts"] == 2);
     assert_eq!(plugin()["lastExit"], "exited with status 1");
+}
+
+/// Quitting and starting again at once is ordinary, and a provider left with no socket
+/// is not restarted: it is running, and nothing can reach it until the app is closed.
+#[test]
+fn a_run_that_ends_leaves_the_next_one_its_socket() {
+    let mut w = World::without_a_gate(&manifest_for("provider_that_unlinks_on_its_way_out"));
+    let run = |w: &World| {
+        tessela(&w.dir).env("HOME", w.dir.join("state")).arg("run").arg(w.dir.join("apps/notes")).args(["--headless", "--devtools"]).spawn().unwrap()
+    };
+    let runtime = w.dir.join("run/tessela/notes");
+    let gated = runtime.join("gated/notes.sock");
+    let answering = || {
+        let mut conn = UnixStream::connect(&gated).ok()?;
+        writeln!(conn, "{}", json!({ "id": 1, "op": "call", "method": "count" })).ok()?;
+        let mut line = String::new();
+        BufReader::new(conn).read_line(&mut line).ok()?;
+        serde_json::from_str::<Value>(&line).ok()?["result"].as_u64()
+    };
+
+    let mut first = run(&w);
+    wait_for("the provider", || answering().is_some());
+    let was = answering();
+    // Having answered, it is past the point where a signal stops its plugins.
+    wait_for("devtools", || UnixStream::connect(runtime.join("devtools.sock")).is_ok());
+    let mut devtools = UnixStream::connect(runtime.join("devtools.sock")).unwrap();
+    writeln!(devtools, "{}", json!({ "op": "overview" })).unwrap();
+    BufReader::new(devtools).read_line(&mut String::new()).unwrap();
+
+    // SAFETY: a plain system call, to a child not yet reaped.
+    unsafe { libc::kill(first.id() as i32, libc::SIGTERM) };
+    first.wait().unwrap();
+    w.children.push(run(&w));
+
+    wait_for("another provider answering", || answering().is_some_and(|pid| Some(pid) != was));
+    let up = answering();
+    std::thread::sleep(ON_ITS_WAY_OUT + Duration::from_millis(300));
+    assert!(std::fs::symlink_metadata(&gated).is_ok(), "the old provider took the new one's socket");
+    assert_eq!(answering(), up);
 }
 
 #[test]

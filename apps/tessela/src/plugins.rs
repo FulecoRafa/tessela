@@ -7,7 +7,9 @@
 //! restarted, waiting longer each time it dies quickly; all of them are
 //! killed (with their children) when the runner exits. What a run left behind
 //! at its sockets is cleared before each start, if nobody is listening there:
-//! most languages do not remove theirs.
+//! most languages do not remove theirs. Those that do remove it by its path, so
+//! a run ends only once its plugins have, or the next run would lose its sockets
+//! to them.
 //!
 //! A plugin may serve several services (one socket each) from one process;
 //! `services = [...]` names them, so the runner can wait for their sockets
@@ -33,6 +35,8 @@ const HEALTHY: Duration = Duration::from_secs(10);
 /// Of a line a plugin prints, what reaches the log. It may print anything: this
 /// is what is kept in memory for it.
 const MAX_LINE: u64 = 64 * 1024;
+/// How long a stop waits for the plugins to go. One that takes longer is left to it.
+pub const STOPPING: Duration = Duration::from_secs(2);
 
 /// What devtools shows per plugin.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -221,6 +225,10 @@ impl Plugins {
             }
             log::info!("plugin {name}: stopped");
         }
+        let until = Instant::now() + STOPPING;
+        while self.status.lock().unwrap().values().any(|s| s.pid.is_some()) && Instant::now() < until {
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
@@ -341,6 +349,50 @@ mod tests {
         assert!(there("file.sock") && there("link.sock"), "not sockets");
         assert!(there("other.sock"), "not one of this plugin's");
         assert!(!there("absent.sock"));
+    }
+
+    fn sh(script: &str, root: &Path) -> Plugins {
+        let cfg = PluginConfig {
+            command: vec!["sh".into(), "-c".into(), script.into()],
+            env: Default::default(),
+            services: vec![],
+            services_dir: None,
+            sandbox: None,
+        };
+        let plugins = [("it".to_string(), cfg)].into_iter().collect();
+        Plugins::start(&plugins, root, &root.join("run"))
+    }
+
+    fn until_up(root: &Path) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while !root.join("up").exists() {
+            assert!(Instant::now() < until, "it never started");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_stop_is_over_when_the_plugin_is() {
+        let root = temp("stop");
+        let plugins = sh("trap 'sleep 0.3; touch gone; exit 0' TERM; touch up; while :; do sleep 0.05; done", &root);
+        until_up(&root);
+        plugins.stop();
+        assert!(root.join("gone").exists());
+        assert_eq!(plugins.status()["it"].pid, None);
+    }
+
+    #[test]
+    fn a_plugin_that_will_not_go_does_not_hold_up_the_end() {
+        let root = temp("stubborn");
+        let plugins = sh("trap '' TERM; touch up; while :; do sleep 0.05; done", &root);
+        until_up(&root);
+        let pid = plugins.status()["it"].pid.unwrap();
+        let started = Instant::now();
+        plugins.stop();
+        let took = started.elapsed();
+        // SAFETY: a plain system call, to a group this test started and is still there.
+        unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+        assert!(took >= STOPPING && took < STOPPING * 2, "{took:?}");
     }
 
     #[test]

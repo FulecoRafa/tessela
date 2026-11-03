@@ -34,7 +34,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -87,7 +87,10 @@ pub struct Relay {
 
 /// Forks. In the runner this returns; the other side never does. The caller is
 /// on the process's only thread, which fork would otherwise leave half-held locks of.
-pub fn start(project: &Project, offers: &Arc<Intents>, services: &Path, lock: Option<RawFd>, wants: Wants) -> anyhow::Result<Relay> {
+///
+/// Its copy of the run's lock stays open: the plugins of a run have to be gone
+/// before the next run starts its own (`plugins.rs`), and they outlive the runner.
+pub fn start(project: &Project, offers: &Arc<Intents>, services: &Path, wants: Wants) -> anyhow::Result<Relay> {
     let threads = std::fs::read_dir("/proc/self/task").map(Iterator::count).unwrap_or(1);
     anyhow::ensure!(threads == 1, "a sandbox needs to start on one thread, and this process has {threads}");
     let (ours, theirs) = UnixStream::pair().context("a socket pair")?;
@@ -96,13 +99,6 @@ pub fn start(project: &Project, offers: &Arc<Intents>, services: &Path, lock: Op
         -1 => anyhow::bail!("fork: {}", std::io::Error::last_os_error()),
         0 => {
             drop(ours);
-            // The run's lock stays with the run: restarting it after it died
-            // does not wait for this side to finish stopping plugins.
-            if let Some(lock) = lock {
-                // SAFETY: inherited, and nobody here uses it. Closing leaves the
-                // lock with the runner's copy of the descriptor.
-                unsafe { libc::close(lock) };
-            }
             stay_outside(theirs, project, offers, services, wants)
         }
         outside => Ok(Relay {

@@ -308,9 +308,8 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
     // In a sandbox the plugins are what stays out of it (outside.rs). Until going
     // in, this stays one thread.
     let (plugins, relay) = if sandbox.is_some() {
-        let lock = _instance.as_ref().map(std::os::fd::AsRawFd::as_raw_fd);
         let wants = outside::Wants { console: args.devtools, setting: follows_setting };
-        (None, Some(Arc::new(outside::start(&project, &offers, &services, lock, wants)?)))
+        (None, Some(Arc::new(outside::start(&project, &offers, &services, wants)?)))
     } else {
         project.keep_stderr_log_short();
         (Some(Arc::new(Plugins::start(&project.plugins, &project.root, &services))), None)
@@ -501,16 +500,34 @@ fn one_instance(runtime: &std::path::Path) -> anyhow::Result<Result<std::fs::Fil
         .create(true)
         .truncate(false)
         .open(runtime.join("instance.lock"))?;
+    let fd = lock.as_raw_fd();
     // SAFETY: a valid descriptor, kept open for as long as the lock is wanted.
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+    let take = || unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0;
+    let mut taken = take();
+    if !taken {
         let mut pid = String::new();
         lock.read_to_string(&mut pid)?;
-        return Ok(Err(pid.trim().to_string()));
+        let pid = pid.trim().to_string();
+        // With its runner gone, all that holds it is the run's plugins stopping (outside.rs).
+        // Waited for, not refused: that run is over, as whoever is restarting it knows.
+        let until = std::time::Instant::now() + plugins::STOPPING * 2;
+        while !taken && is_gone(&pid) && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+            taken = take();
+        }
+        if !taken {
+            return Ok(Err(pid));
+        }
     }
     lock.set_len(0)?;
     lock.rewind()?;
     write!(lock, "{}", std::process::id())?;
     Ok(Ok(lock))
+}
+
+fn is_gone(pid: &str) -> bool {
+    // SAFETY: signal 0 only asks whether it is there.
+    pid.parse().is_ok_and(|pid: i32| unsafe { libc::kill(pid, 0) } != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH))
 }
 
 /// A second run of a running app: it opens the first one's window if the app
