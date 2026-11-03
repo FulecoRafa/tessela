@@ -745,6 +745,20 @@ fn a_widget_that_throws_is_said_by_whoever_shows_it() {
     wait_for_bar_to_say(&w, "O widget offers/w falhou");
 }
 
+/// A window that failed is an `Error` node, and the short tree is the one people read.
+#[test]
+fn the_short_tree_says_what_an_error_is() {
+    let mut w = World::new();
+    let app = w.dir.join("apps/quebra");
+    std::fs::create_dir_all(app.join("src")).unwrap();
+    std::fs::write(app.join("tessela.toml"), "name = \"quebra\"\n[surfaces.window]\nentry = \"src/w.tsx\"\n").unwrap();
+    std::fs::write(app.join("src/w.tsx"), "export default function W() { return <Surface />; }").unwrap();
+    w.start(&["run", app.to_str().unwrap(), "--headless", "--devtools"]);
+    let tree = || out(&w.run(&["devtools", "--project", "quebra", "tree", "window", "--compact"]));
+    wait_for("the error", || tree().contains("Error"));
+    assert!(tree().contains("Surface needs 'anchor'"), "{}", tree());
+}
+
 /// Removing an app must not take down whoever shows its widget.
 #[test]
 fn a_widget_that_is_not_there_is_said_by_whoever_shows_it() {

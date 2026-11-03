@@ -1058,10 +1058,12 @@ fn print_tree(v: &Value, indent: usize, compact: bool) {
         } else if !compact
             || matches!(
                 k.as_str(),
-                "text" | "src" | "name" | "label" | "value" | "tooltip"
+                "text" | "src" | "name" | "label" | "value" | "tooltip" | "message"
             )
         {
-            parts.push(format!("{k}={}", short(val, 40)));
+            // An `Error` is nothing without what it says, however long.
+            let max = if k == "message" { 400 } else { 40 };
+            parts.push(format!("{k}={}", short(val, max)));
         }
     }
     let key = v["key"]
