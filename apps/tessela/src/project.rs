@@ -604,13 +604,11 @@ impl Project {
         if let Some(name) = self.provider.as_ref().map(|d| d.name.clone()) {
             let gated = self.runtime_dir().join("gated");
             let data = self.data_dir();
-            // Where it was until the app's state and its provider's data had to part.
-            let was = Self::state_base().join(&self.name).join("data");
-            if was.is_dir() && !data.exists() {
-                std::fs::create_dir_all(data.parent().context("data is in a directory")?)?;
-                std::fs::rename(was, &data)?;
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                // Even what it names its files says something.
+                std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&data)?;
             }
-            std::fs::create_dir_all(&data)?;
             let plugin = self.plugins.iter_mut().find(|(n, c)| c.services.contains(&name) || (c.services.is_empty() && **n == name));
             let (_, plugin) = plugin.context("a declared provider has its plugin")?;
             plugin.services = vec![name.clone()];
