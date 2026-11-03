@@ -10,6 +10,7 @@
 //! [`patch`] turns successive trees into small, serializable updates with
 //! stable node ids — what a remote renderer will receive over the wire.
 
+pub mod edit;
 pub mod patch;
 pub mod styled;
 pub mod text;
