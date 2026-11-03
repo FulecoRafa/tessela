@@ -2391,6 +2391,7 @@ impl Renderer for Shell {
         gpui_platform::application()
             .with_quit_mode(gpui::QuitMode::Explicit)
             .run(move |cx: &mut App| {
+                crate::fonts::load(cx);
                 let (slots, theme, font, images, inspector) = init.take().expect("runs once");
                 let n = slots.len();
                 let model = cx.new(|_| Model {

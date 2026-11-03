@@ -6852,6 +6852,7 @@ dependencies = [
  "serde_json",
  "tessela-host",
  "tessela-view",
+ "ttf-parser",
 ]
 
 [[package]]

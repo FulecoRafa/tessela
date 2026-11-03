@@ -7,6 +7,7 @@
 //! sway, river, Hyprland, KWin, Wayfire, ...).
 
 mod drag;
+mod fonts;
 mod inspect;
 #[cfg(not(target_os = "linux"))]
 mod layer;
@@ -419,6 +420,7 @@ impl Renderer for LayerBar {
         #[cfg(not(target_os = "linux"))]
         let _ = namespace;
         gpui_platform::application().run(move |cx: &mut App| {
+            fonts::load(cx);
             #[cfg(target_os = "linux")]
             let options = WindowOptions {
                 titlebar: None,
