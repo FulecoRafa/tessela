@@ -977,7 +977,9 @@ fn chain_line(c: &Value, now: i64) -> String {
         Some(d) => {
             let waited = p["waited"].as_i64().unwrap_or(0);
             let waited = if waited > 0 { format!(", waited {}", duration(waited)) } else { String::new() };
-            format!("{} {}: {d}{waited}", p["permission"].as_str().unwrap_or(""), p["scope"].as_str().unwrap_or(""))
+            // A call refused for what it is has no permission to name: its reason says it all.
+            let what = [&p["permission"], &p["scope"]].map(|v| v.as_str().unwrap_or("")).into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ");
+            if what.is_empty() { format!("{d}{waited}") } else { format!("{what}: {d}{waited}") }
         }
     };
     let result = match (c["done"].is_null(), c["ok"] == true) {
@@ -1521,6 +1523,20 @@ mod tests {
 
     fn chain(d: &Devtools) -> Vec<Value> {
         d.request(&json!({ "op": "chain" })).unwrap()["calls"].as_array().unwrap().clone()
+    }
+
+    #[test]
+    fn a_refused_call_says_what_was_refused_with_no_empty_slot() {
+        let line = |permission: Value| {
+            chain_line(&json!({ "t": 1.0, "surface": "window", "provider": "notes", "method": "wipe", "args": "{}", "done": 2, "ok": false,
+                                "result": "denied", "ms": 0, "permission": permission }), 0)
+        };
+        let refused = line(json!({ "permission": "", "scope": "", "decision": "denied: method 'wipe' is not declared" }));
+        assert!(refused.contains("notes.wipe({}) → denied: method 'wipe' is not declared → ERROR"), "{refused}");
+        let whole = line(json!({ "permission": "notes.index", "scope": "", "decision": "allowed" }));
+        assert!(whole.contains("→ notes.index: allowed →"), "{whole}");
+        let scoped = line(json!({ "permission": "notes.read", "scope": "casa", "decision": "denied", "waited": 1500 }));
+        assert!(scoped.contains("→ notes.read casa: denied, waited 1.5s →"), "{scoped}");
     }
 
     #[test]
