@@ -209,6 +209,35 @@ fn chain_says_what_is_wrong_with_the_broker_and_still_shows_the_calls() {
     assert!(!out(&o).contains("no broker running"), "{}", out(&o));
 }
 
+/// All the way to the words on the window: with a broken store nobody is asked,
+/// so nobody may be told they said no. What went wrong is in the console.
+#[test]
+fn a_window_does_not_blame_someone_nobody_asked() {
+    let mut w = World::new();
+    w.broken_store();
+    let app = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/files");
+    let child = w
+        .tessela()
+        .env("HOME", &w.dir)
+        .args(["run", app, "--headless", "--devtools"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    w.children.push(child);
+    let says = |text: &str| {
+        let o = w.run(&["devtools", "--project", "files", "find", "window", text]);
+        o.status.success() && !out(&o).contains("nothing matches")
+    };
+    wait_for("the window to say what happened", || says("verificar a permissão"));
+    assert!(says("Você não negou nada"));
+    assert!(!says("Se você negou"));
+    assert!(!says("Sem permissão"));
+    assert!(!says("Escolher pasta"), "with no broker, choosing a folder could not be granted");
+    let console = out(&w.run(&["devtools", "--project", "files", "console"]));
+    assert!(console.contains("denied/broker: files.read"), "{console}");
+}
+
 #[test]
 fn chain_with_no_broker_says_so_and_that_is_fine() {
     let mut w = World::new();
