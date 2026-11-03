@@ -83,14 +83,14 @@ fn spawn(name: &str, cfg: &PluginConfig, root: &Path, services: &Path) -> std::i
         .process_group(0);
     // If the runner dies, even by SIGKILL, the kernel stops the plugin too.
     // Elsewhere a plugin on the Rust SDK watches its parent itself.
-    // SAFETY: prctl and restrict are only system calls; nothing else runs before
+    // SAFETY: prctl and enter are only system calls; nothing else runs before
     // exec. `sandbox` stays open until the spawn below is over.
     #[cfg(target_os = "linux")]
     unsafe {
-        let domain = sandbox.as_ref().map(|s| s.raw());
+        let domain = sandbox.as_ref().map(|s| s.for_child());
         cmd.pre_exec(move || {
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-            domain.map_or(Ok(()), crate::confine::restrict)
+            domain.map_or(Ok(()), |d| d.enter())
         });
     }
     #[cfg(not(target_os = "linux"))]

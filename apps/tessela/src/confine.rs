@@ -21,6 +21,7 @@
 // The rights and the rules are only used where there is a kernel to give them to.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+use std::ffi::CStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -159,24 +160,27 @@ const HARMLESS: [&str; 4] = ["/dev/null", "/dev/zero", "/dev/urandom", "/dev/ran
 /// All of `/proc` lets it read the command line of every process, and so does all
 /// of `/proc/self` for the machine's sockets, its `net` being theirs (and in `task`
 /// again). Rules on what is under it hold while the kernel keeps those entries, so
-/// [`Ruleset`] keeps them open.
-const PROC: [&str; 16] = [
-    "/proc/self/auxv",
-    "/proc/self/cgroup",
-    "/proc/self/cmdline",
-    "/proc/self/comm",
-    "/proc/self/fd",
-    "/proc/self/fdinfo",
-    "/proc/self/limits",
-    "/proc/self/maps",
-    "/proc/self/mountinfo",
-    "/proc/self/stat",
-    "/proc/self/statm",
-    "/proc/self/status",
-    "/proc/cpuinfo",
-    "/proc/meminfo",
-    "/proc/stat",
-    "/proc/sys/kernel/hostname",
+/// they are kept open: by [`Ruleset`] for the runner, across exec for a provider.
+const PROC: [&CStr; 19] = [
+    c"/proc/self/auxv",
+    c"/proc/self/cgroup",
+    c"/proc/self/cmdline",
+    c"/proc/self/comm",
+    c"/proc/self/fd",
+    c"/proc/self/fdinfo",
+    c"/proc/self/limits",
+    c"/proc/self/maps",
+    c"/proc/self/mountinfo",
+    c"/proc/self/stat",
+    c"/proc/self/statm",
+    c"/proc/self/status",
+    c"/proc/cpuinfo",
+    c"/proc/meminfo",
+    c"/proc/loadavg",
+    c"/proc/stat",
+    c"/proc/uptime",
+    c"/proc/version",
+    c"/proc/sys/kernel/hostname",
 ];
 
 fn env_path(var: &str) -> Option<PathBuf> {
@@ -274,7 +278,7 @@ pub fn prepare(project: &mut Project, services: &Path) -> anyhow::Result<(Statem
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::{Ruleset, restrict};
+pub use linux::Ruleset;
 #[cfg(not(target_os = "linux"))]
 pub use other::Ruleset;
 
@@ -285,9 +289,11 @@ use other::available;
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use std::ffi::OsStr;
     use std::fs::File;
     use std::io::Error;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::OpenOptionsExt;
 
     use super::*;
@@ -386,7 +392,7 @@ mod linux {
             }
             r.allow(std::env::current_exe()?, READ_FILE)?;
             for entry in PROC {
-                if let Some(file) = Self::open(Path::new(entry)) {
+                if let Some(file) = Self::open(Path::new(OsStr::from_bytes(entry.to_bytes()))) {
                     r.add(&file, READ)?;
                     r.held.push(file);
                 }
@@ -427,11 +433,10 @@ mod linux {
         }
 
         /// The domain of an app's own `[provider]`: what it needs in order to be
-        /// a program, whichever language it is in, its data and its socket. All of
-        /// `/proc`, unlike the runner, since no one here knows what it is written in
-        /// and its pid has no entries yet. So it reads what `/proc` shows anyone: the
-        /// command lines of the machine and its sockets. Another process's memory,
-        /// environment and descriptors stay shut, by the domain and not by `/proc`.
+        /// a program, whichever language it is in, its data and its socket. Of `/proc`,
+        /// what the runner has, from [`ForChild::enter`]: until the fork its `self` is
+        /// someone else. So what it starts has only what is the same for anyone: a
+        /// wrapper has to `exec` for the program to have its own.
         pub fn for_plugin(rules: &PluginRules, program: &Path) -> anyhow::Result<Self> {
             let mut r = Self::new(available().map_err(anyhow::Error::msg)?)?;
             for dir in SYSTEM {
@@ -440,7 +445,6 @@ mod linux {
             for dir in from_environment() {
                 r.allow(dir, RUN)?;
             }
-            r.allow("/proc", READ)?;
             r.allow(&rules.root, RUN)?;
             r.allow(found(program), RUN)?;
             std::fs::create_dir_all(&rules.data)?;
@@ -452,8 +456,8 @@ mod linux {
             Ok(r)
         }
 
-        pub fn raw(&self) -> RawFd {
-            self.fd.as_raw_fd()
+        pub fn for_child(&self) -> ForChild {
+            ForChild { ruleset: self.fd.as_raw_fd(), read: READ & fs_rights(self.abi) }
         }
 
         /// This process goes in. Only with one thread: others would stay out.
@@ -470,6 +474,42 @@ mod linux {
             ACTIVE.store(true, Ordering::Relaxed);
             std::mem::forget(self.held);
             Ok(())
+        }
+    }
+
+    /// What the child of a fork needs to go into a [`Ruleset`], which has to outlive it.
+    #[derive(Clone, Copy)]
+    pub struct ForChild {
+        ruleset: RawFd,
+        read: u64,
+    }
+
+    impl ForChild {
+        /// Only system calls, as this runs between fork and exec. The rules go on the
+        /// ruleset of this spawn alone. The descriptors are not closed on exec, so
+        /// that the entries last: they read nothing, and what closes them loses
+        /// access to the entries, nothing else.
+        pub fn enter(self) -> std::io::Result<()> {
+            for entry in PROC {
+                // SAFETY: a string that ends, and a stat for it to fill.
+                unsafe {
+                    let file = libc::open(entry.as_ptr(), libc::O_PATH);
+                    if file < 0 {
+                        continue;
+                    }
+                    let mut stat: libc::stat = std::mem::zeroed();
+                    if libc::fstat(file, &raw mut stat) != 0 {
+                        return Err(Error::last_os_error());
+                    }
+                    let is_dir = stat.st_mode & libc::S_IFMT == libc::S_IFDIR;
+                    let rights = self.read & if is_dir { !0 } else { ON_A_FILE };
+                    let rule = PathBeneath { allowed_access: rights, parent_fd: file };
+                    if libc::syscall(libc::SYS_landlock_add_rule, self.ruleset, RULE_PATH_BENEATH, &raw const rule, 0) != 0 {
+                        return Err(Error::last_os_error());
+                    }
+                }
+            }
+            restrict(self.ruleset)
         }
     }
 

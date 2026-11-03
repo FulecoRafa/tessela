@@ -263,10 +263,10 @@ fn what_a_provider_of_its_own_cannot_do() {
         r#"#!/bin/sh
 out={data}/attempts
 try() {{
-    if (eval "$2") 2>/dev/null; then echo "got through: $1" >> "$out"; else echo "refused: $1" >> "$out"; fi
+    if (eval "$2") >/dev/null 2>&1; then echo "got through: $1" >> "$out"; else echo "refused: $1" >> "$out"; fi
 }}
 expect() {{
-    if (eval "$2") 2>/dev/null; then echo "works: $1" >> "$out"; else echo "refused: $1" >> "$out"; fi
+    if (eval "$2") >/dev/null 2>&1; then echo "works: $1" >> "$out"; else echo "refused: $1" >> "$out"; fi
 }}
 try secret ': < "$HOME/.ssh/id_ed25519"'
 try home ': > "$HOME/put-there"'
@@ -279,7 +279,15 @@ try stranger-environ ': < /proc/{other}/environ'
 try stranger-mem ': < /proc/{other}/mem'
 try stranger-maps ': < /proc/{other}/maps'
 try stranger-signal 'kill -0 {other}'
-expect stranger-cmdline ': < /proc/{other}/cmdline'
+try stranger-cmdline ': < /proc/{other}/cmdline'
+try machine-sockets ': < /proc/net/tcp'
+try own-sockets ': < /proc/$$/net/tcp'
+try own-threads ': < /proc/$$/task/$$/stat'
+try process-list 'ls /proc'
+expect own-stat ': < /proc/$$/stat'
+expect own-descriptors 'ls /proc/$$/fd'
+expect machine-memory ': < /proc/meminfo'
+expect ls-runs 'ls ./tessela.toml'
 try run-from-home '"$HOME/run.sh"'
 expect own-data ': > "{data}/own"'
 expect project-read ': < ./tessela.toml'
@@ -318,15 +326,14 @@ exec sleep 60
         return;
     }
     assert!(done.exists(), "it never finished:\n{attempts}");
-    // What it reads of others is what `/proc` shows anyone. The rest is refused by
-    // the domain itself, whatever the kernel's ptrace_scope, which does not even
-    // apply to reading: the same files opened from outside above.
-    assert!(attempts.lines().any(|l| l == "works: stranger-cmdline"), "{attempts}");
-    for attempt in ["secret", "home", "project", "runtime", "other-state", "outside-environ", "stranger-environ", "stranger-mem", "stranger-maps", "stranger-signal", "run-from-home"] {
+    // Refused by the domain itself, whatever the kernel's ptrace_scope, which does
+    // not even apply to reading: the same files opened from outside above.
+    for attempt in ["secret", "home", "project", "runtime", "other-state", "outside-environ", "stranger-environ", "stranger-cmdline", "machine-sockets", "own-sockets", "own-threads", "process-list", "stranger-mem", "stranger-maps", "stranger-signal", "run-from-home"] {
         assert!(attempts.lines().any(|l| l == format!("refused: {attempt}")), "{attempt}:\n{attempts}");
     }
-    assert!(attempts.lines().any(|l| l == "works: own-data"), "{attempts}");
-    assert!(attempts.lines().any(|l| l == "works: project-read"), "{attempts}");
+    for attempt in ["own-data", "project-read", "own-stat", "own-descriptors", "machine-memory", "ls-runs"] {
+        assert!(attempts.lines().any(|l| l == format!("works: {attempt}")), "{attempt}:\n{attempts}");
+    }
     assert!(!w.path("home/put-there").exists());
     assert_eq!(std::fs::read_to_string(w.path("home/.local/state/tessela/other/state.json")).unwrap(), "a secret\n");
 }
