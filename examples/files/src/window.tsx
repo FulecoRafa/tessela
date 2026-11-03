@@ -4,6 +4,7 @@
 import { ActionButton } from "@tessela/kit/components/ActionButton";
 import { Icon } from "@tessela/kit/components/Icon";
 import { ListRow } from "@tessela/kit/components/ListRow";
+import type { Failure } from "@tessela/kit/lib/failure";
 import * as files from "./data/files";
 import type { Entry, Listing } from "./data/files";
 
@@ -24,7 +25,11 @@ function go(path: string) {
   });
 }
 
-const failed = (message: string) => listing.set({ state: "error", message });
+const failed = (failure: Failure) => listing.set({ state: "failed", failure });
+
+// The system's chooser asks nobody and grants what is chosen. It needs someone
+// to grant it, and no grant reaches past the system's own permissions.
+const PICKING_HELPS = ["kept", "person", "unanswered", "no-prompt"];
 
 // Started to open a folder, it does not ask for the last one first: that would
 // put a prompt for a folder nobody opened in front of the one that was.
@@ -77,21 +82,22 @@ function Folder() {
     switch (l.state) {
       case "loading":
         return <Message icon="hourglass" text="Carregando" />;
-      case "denied":
+      case "failed": {
+        const f = l.failure;
+        const canPick = PICKING_HELPS.includes(f.cause);
         return (
           <Message
-            icon="lock-key"
-            text="Sem permissão para esta pasta"
-            hint="Escolher a pasta aqui libera só ela. Se você negou, o app não pode perguntar de novo: para isso, use Configurações > Permissões > Esquecer."
+            icon={f.icon}
+            text={f.title}
+            hint={canPick ? `${f.hint} Escolher a pasta aqui libera só ela.` : f.hint}
           >
             <Box gap={8}>
-              <ActionButton label="Tentar de novo" onClick={() => go(current())} />
-              <ActionButton label="Escolher pasta" primary onClick={() => files.pick(go, failed)} />
+              <ActionButton label="Tentar de novo" primary={!canPick} onClick={() => go(current())} />
+              {canPick ? <ActionButton label="Escolher pasta" primary onClick={() => files.pick(go, failed)} /> : null}
             </Box>
           </Message>
         );
-      case "error":
-        return <Message icon="warning" text={l.message} />;
+      }
       case "ready":
         return l.entries.length === 0 ? (
           <Message icon="folder-open" text="Pasta vazia" />

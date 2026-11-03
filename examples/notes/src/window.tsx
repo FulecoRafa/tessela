@@ -5,13 +5,14 @@
 import { ActionButton } from "@tessela/kit/components/ActionButton";
 import { Icon } from "@tessela/kit/components/Icon";
 import { ListRow } from "@tessela/kit/components/ListRow";
+import { failure, sentence, type Failure } from "@tessela/kit/lib/failure";
 
 interface Note {
   id: number;
   text: string;
 }
 
-type Page = { state: "loading" } | { state: "denied" } | { state: "error"; message: string } | { state: "ready"; notes: Note[] };
+type Page = { state: "loading" } | { state: "failed"; failure: Failure } | { state: "ready"; notes: Note[] };
 
 const STARTERS = ["casa", "trabalho"];
 const notes = provider("notes");
@@ -20,12 +21,6 @@ const open = persist("open", "casa");
 const page = signal<Page>({ state: "loading" });
 const draft = signal("");
 const complaint = signal("");
-
-// A denial is kept so that an app cannot nag: asking again changes nothing
-// until the user lets go of it, and only Settings can do that.
-const RELEASE = "Se você negou, o app não pode perguntar de novo. Para liberar, use Configurações > Permissões > Esquecer.";
-
-const isDenied = (error?: string) => (error ?? "").startsWith("denied");
 
 const notebooks = () => {
   const known = notes.subscribe<string[]>("notebooks")() ?? [];
@@ -36,8 +31,7 @@ function load() {
   const notebook = open();
   notes.call<Note[]>("list", { notebook }, (r) => {
     if (open() !== notebook) return;
-    if (r.ok) page.set({ state: "ready", notes: r.value ?? [] });
-    else page.set(isDenied(r.error) ? { state: "denied" } : { state: "error", message: r.error ?? "" });
+    page.set(r.ok ? { state: "ready", notes: r.value ?? [] } : { state: "failed", failure: failure(r.error, "para este caderno") });
   });
 }
 
@@ -49,7 +43,7 @@ function go(notebook: string) {
 }
 
 const after = (r: { ok: boolean; error?: string }) => {
-  complaint.set(r.ok ? "" : isDenied(r.error) ? `Sem permissão para escrever aqui. ${RELEASE}` : (r.error ?? ""));
+  complaint.set(r.ok ? "" : sentence(failure(r.error, "para escrever aqui")));
   if (r.ok) load();
 };
 
@@ -62,8 +56,9 @@ function add() {
 
 const wipe = () =>
   notes.call("wipe", {}, (r) => {
-    if (r.ok) complaint.set("Apagou tudo!");
-    else complaint.set(isDenied(r.error) ? "Nada foi apagado: o sistema não deixa este app fazer isso" : (r.error ?? ""));
+    if (r.ok) return complaint.set("Apagou tudo!");
+    const f = failure(r.error, "para apagar tudo");
+    complaint.set(f.cause === "refused" ? "Nada foi apagado: o sistema não deixa este app fazer isso" : `Nada foi apagado. ${sentence(f)}`);
   });
 
 function Message(p: { icon: string; text: string; hint?: string; children?: Child }) {
@@ -87,14 +82,12 @@ function Notes() {
     switch (p.state) {
       case "loading":
         return <Message icon="hourglass" text="Esperando" />;
-      case "denied":
+      case "failed":
         return (
-          <Message icon="lock-key" text="Sem permissão para este caderno" hint={RELEASE}>
+          <Message icon={p.failure.icon} text={p.failure.title} hint={p.failure.hint}>
             <ActionButton label="Tentar de novo" primary onClick={() => go(open())} />
           </Message>
         );
-      case "error":
-        return <Message icon="warning" text={p.message} />;
       case "ready":
         return p.notes.length === 0 ? (
           <Message icon="note" text="Caderno vazio" />
