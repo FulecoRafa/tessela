@@ -159,11 +159,7 @@ fn theme_tokens(tokens: &HashMap<String, String>) -> HashMap<String, u32> {
 fn run(args: RunArgs) -> anyhow::Result<()> {
     let mut project = Project::load(&args.project)?;
     if let Some(name) = &args.name {
-        anyhow::ensure!(
-            !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
-            "--name must be [a-zA-Z0-9_-]"
-        );
-        project.name = name.clone();
+        project.rename(name)?;
     }
     if let Some(widget) = &args.widget {
         project.only_widget(widget)?;

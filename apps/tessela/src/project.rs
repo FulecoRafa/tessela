@@ -206,6 +206,18 @@ fn reaches(capability: &str, service: &str) -> bool {
     matches!(capability.split_once(':'), Some(("provider" | "service", s)) if s == service || s == "*")
 }
 
+/// Names that mean something to the system, whatever the case: a folder
+/// name is not case sensitive everywhere. `global` is the settings space of
+/// the whole desktop, and `settings` the app that shows the broker's questions.
+fn check_reserved(name: &str, trust: Trust) -> anyhow::Result<()> {
+    anyhow::ensure!(!name.eq_ignore_ascii_case(crate::settings::GLOBAL), "the name '{name}' is reserved: it is the settings of the whole desktop");
+    anyhow::ensure!(
+        !name.eq_ignore_ascii_case("settings") || trust == Trust::System,
+        "the name '{name}' is reserved for the system's Settings app"
+    );
+    Ok(())
+}
+
 fn inside_project(entry: &str) -> bool {
     !entry.starts_with('/') && !entry.split('/').any(|c| c == "..")
 }
@@ -239,6 +251,7 @@ impl Project {
             "project name '{}' must be [a-zA-Z0-9_-]",
             p.name
         );
+        check_reserved(&p.name, p.trust)?;
         for name in p.surfaces.keys().chain(p.plugins.keys()) {
             anyhow::ensure!(valid_name(name), "name '{name}' must be [a-zA-Z0-9_-]");
         }
@@ -350,6 +363,14 @@ impl Project {
         }
         p.root = root;
         Ok(p)
+    }
+
+    /// `--name`: this run under a name of its own (docs/adr/0024).
+    pub fn rename(&mut self, name: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(valid_name(name), "--name must be [a-zA-Z0-9_-]");
+        check_reserved(name, self.trust)?;
+        self.name = name.to_string();
+        Ok(())
     }
 
     /// Over what the surfaces ask and what the widgets ask, which become
@@ -651,6 +672,22 @@ mod tests {
         assert!(with("confined", "/").is_err());
         assert!(with("confined", "..").is_err());
         assert!(with("trusted", "..").is_ok());
+    }
+
+    #[test]
+    fn some_names_are_not_for_everyone() {
+        let with = |name: &str| project(&format!("name = \"{name}\"\n[surfaces]\n"));
+        for name in ["global", "Global", "settings", "SETTINGS"] {
+            assert!(with(name).is_err(), "{name}");
+        }
+        let mut p = with("p").unwrap();
+        for name in ["global", "Settings", "../x", ""] {
+            assert!(p.rename(name).is_err(), "{name}");
+        }
+        p.rename("copy").unwrap();
+        assert_eq!(p.name, "copy");
+        assert!(check_reserved("settings", Trust::System).is_ok());
+        assert!(check_reserved("global", Trust::System).is_err());
     }
 
     #[test]
