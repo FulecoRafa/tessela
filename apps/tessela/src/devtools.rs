@@ -525,9 +525,10 @@ impl Devtools {
                     ),
                     _ => ("on_click", Value::Null),
                 };
+                let prop = handler_prop(prop, |p| node.props.contains_key(p));
                 let handler = node
                     .props
-                    .get(prop)
+                    .get(&prop)
                     .and_then(Handler::from_value)
                     .with_context(|| format!("#{id} ({}) has no {prop}", node.kind))?;
                 st.slots[slot].send(UiEvent::new(handler, payload.clone()));
@@ -862,6 +863,16 @@ impl tessela::gpui::RenderProbe for Devtools {
     }
 }
 
+/// The prop a `click --handler` means: `tree` prints handlers without `on_`,
+/// and what it shows is a name to ask for.
+fn handler_prop(asked: &str, has: impl Fn(&str) -> bool) -> String {
+    if has(asked) || asked.starts_with("on_") {
+        asked.to_string()
+    } else {
+        format!("on_{asked}")
+    }
+}
+
 // ---------------------------------------------------------------- client
 
 pub const USAGE: &str = "\
@@ -870,7 +881,8 @@ tessela devtools [--project NAME] <command>
   perf                          render and draw times per surface
   tree <surface> [--depth N] [--id N] [--compact]
   find <surface> <text>         nodes whose kind or props contain text
-  click <surface> <id> [--right|--middle|--scroll ±1|--handler PROP [--payload JSON]]
+  click <surface> <id> [--right|--middle|--scroll ±1|--handler NAME [--payload JSON]]
+                                NAME as tree prints it (change) or whole (on_change)
   console|calls|events|frames|deliveries|picks [-n N] [-f]
   chain [-n N]                  provider calls and intents, whole: who called,
                                 what the broker decided, how long it waited, result
@@ -1818,6 +1830,18 @@ mod tests {
             d.request(&json!({ "op": "node", "surface": "bar", "id": 9 }))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn click_takes_a_handler_by_the_name_tree_prints() {
+        let has = |p: &str| p == "on_change";
+        assert_eq!(handler_prop("change", has), "on_change");
+        assert_eq!(handler_prop("on_change", has), "on_change");
+        // Neither there: the refusal names the prop as a handler.
+        assert_eq!(handler_prop("submit", has), "on_submit");
+        assert_eq!(handler_prop("on_submit", has), "on_submit");
+        // A prop of that very name wins over the prefix.
+        assert_eq!(handler_prop("change", |p| p == "change"), "change");
     }
 
     #[cfg(feature = "gpui")]
