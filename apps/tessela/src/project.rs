@@ -195,6 +195,11 @@ fn valid_name(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+/// All a confined project may ask for: what touches nothing outside itself,
+/// and the official providers that ask the broker. Anything else would act on
+/// the desktop with no one to ask (`provider:registry` runs any app's intents).
+const CONFINED_MAY_ASK: [&str; 5] = ["context", "state", "timer", "provider:files", "provider:settings"];
+
 /// Whether a capability takes a guest to the service called `service`: by
 /// either of its two names, or by a wildcard (`Grants::allows`).
 fn reaches(capability: &str, service: &str) -> bool {
@@ -297,11 +302,6 @@ impl Project {
                 p.plugins.is_empty(),
                 "a confined project cannot declare plugins: they run unsandboxed"
             );
-            // It would run any app's intents with no permission to check yet.
-            anyhow::ensure!(
-                !p.surfaces.values().any(|s| s.capabilities.iter().any(|c| c == "provider:registry")),
-                "a confined project cannot use provider:registry yet"
-            );
         }
         for (name, dir) in p.imports.iter_mut() {
             anyhow::ensure!(
@@ -312,6 +312,12 @@ impl Project {
             *dir = full
                 .canonicalize()
                 .with_context(|| format!("import '{name}': no directory {}", full.display()))?;
+            let packages = packages_dir().and_then(|d| d.canonicalize().ok());
+            anyhow::ensure!(
+                p.trust != Trust::Confined || dir.starts_with(&root) || packages.is_some_and(|k| dir.starts_with(k)),
+                "a confined project imports from itself or the packages only, and '{name}' is {}",
+                dir.display()
+            );
         }
         // The kit's theme first, then theme files, then the manifest's own
         // tokens on top. `@tessela` is always there, unless declared otherwise.
@@ -355,6 +361,11 @@ impl Project {
             anyhow::ensure!(
                 !reaches(c, "permissions") || self.trust == Trust::System,
                 "only a system app can use {c}: it reaches the permissions provider, which is how decisions get made"
+            );
+            anyhow::ensure!(
+                self.trust != Trust::Confined || CONFINED_MAY_ASK.contains(&c.as_str()),
+                "a confined project cannot use {c}: it may ask for {}",
+                CONFINED_MAY_ASK.join(", ")
             );
         }
         Ok(())
@@ -611,6 +622,35 @@ mod tests {
         .unwrap();
         p.widgets[0].capabilities = vec!["service:permissions".into()];
         assert!(p.only_widget("w").is_err());
+    }
+
+    #[test]
+    fn a_confined_project_asks_only_for_what_is_listed() {
+        let with = |cap: &str| {
+            project(&format!(
+                "name = \"p\"\ntrust = \"confined\"\n[surfaces.a]\nentry = \"a.tsx\"\ncapabilities = [\"{cap}\"]\n"
+            ))
+        };
+        for cap in CONFINED_MAY_ASK {
+            assert!(with(cap).is_ok(), "{cap}");
+        }
+        for cap in [
+            "apps", "apps:launch", "apps:*", "hyprland", "hyprland:dispatch", "system", "tray", "provider:registry",
+            "service:files", "service:audio",
+        ] {
+            assert!(with(cap).is_err(), "{cap}");
+        }
+    }
+
+    #[test]
+    fn a_confined_project_imports_from_itself() {
+        let with = |trust: &str, dir: &str| {
+            project(&format!("name = \"p\"\ntrust = \"{trust}\"\n[surfaces]\n[imports]\nkit = \"{dir}\"\n"))
+        };
+        assert!(with("confined", ".").is_ok());
+        assert!(with("confined", "/").is_err());
+        assert!(with("confined", "..").is_err());
+        assert!(with("trusted", "..").is_ok());
     }
 
     #[test]
