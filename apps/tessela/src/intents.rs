@@ -1,0 +1,178 @@
+//! What other apps ask this one to do (docs/adr/0024): `onIntent(name, fn)`
+//! in a surface, and `<runtime>/intents.sock`, where the registry delivers.
+//!
+//! ```text
+//! → {"name":"open-folder","params":{"path":"~"}}
+//! ← {"ok":true} | {"ok":false,"error":"..."}
+//! ```
+//!
+//! The intent runs in this process, with this app's authority. Parameters are
+//! checked against the manifest here too, since the socket has no broker in
+//! front of it yet: any process of the same user can reach it.
+//!
+//! ```tsx
+//! onIntent("open-folder", ({ path }) => go(path));
+//! ```
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tessela::core::{FN, FnId, Inbound, Lang, Module, ModuleCx, Sink};
+
+use crate::project::IntentConfig;
+
+/// How long a delivery waits for the surface to register, which it does on
+/// its first evaluation when the app has just been started for this intent.
+const REGISTERS_WITHIN: Duration = Duration::from_secs(5);
+const MAX_REQUEST: u64 = 64 << 10;
+
+const LUAU: &str = r#"
+local rt = __rt
+function on_intent(name, fn) rt.invoke("intents", "on", { name = name, cb = fn }) end
+"#;
+
+const JS: &str = r#"
+"use strict";
+(() => {
+  const rt = globalThis.__rt;
+  rt.define("onIntent", (name, fn) => { rt.invoke("intents", "on", { name, cb: fn }); });
+})();
+"#;
+
+struct Handler {
+    key: u64,
+    sink: Sink,
+    f: FnId,
+}
+
+pub struct Intents {
+    declared: Vec<IntentConfig>,
+    handlers: Mutex<HashMap<String, Handler>>,
+    registered: Condvar,
+    next_key: AtomicU64,
+}
+
+impl Intents {
+    pub fn new(declared: Vec<IntentConfig>) -> Arc<Self> {
+        Arc::new(Self {
+            declared,
+            handlers: Mutex::default(),
+            registered: Condvar::new(),
+            next_key: AtomicU64::new(1),
+        })
+    }
+
+    fn deliver(&self, name: &str, params: Value) -> Result<(), String> {
+        let intent = self
+            .declared
+            .iter()
+            .find(|i| i.name == name)
+            .ok_or_else(|| format!("this app offers no intent '{name}'"))?;
+        intent.check(&params)?;
+        let deadline = Instant::now() + REGISTERS_WITHIN;
+        let mut handlers = self.handlers.lock().unwrap();
+        loop {
+            if let Some(h) = handlers.get(name) {
+                h.sink.send(Inbound::Callback { f: h.f, value: params });
+                return Ok(());
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(format!("no surface handles the intent '{name}' (onIntent)"));
+            }
+            handlers = self.registered.wait_timeout(handlers, left).unwrap().0;
+        }
+    }
+
+    fn answer(&self, conn: UnixStream) -> std::io::Result<()> {
+        let mut line = String::new();
+        BufReader::new((&conn).take(MAX_REQUEST)).read_line(&mut line)?;
+        let reply = serde_json::from_str::<Value>(&line)
+            .map_err(|e| e.to_string())
+            .and_then(|req| {
+                let name = req["name"].as_str().ok_or("missing name")?;
+                self.deliver(name, req.get("params").cloned().unwrap_or(json!({})))
+            });
+        let reply = match reply {
+            Ok(()) => json!({ "ok": true }),
+            Err(error) => json!({ "ok": false, "error": error }),
+        };
+        writeln!(&conn, "{reply}")
+    }
+
+    /// Answers on `path` until the process ends.
+    pub fn serve(self: &Arc<Self>, path: PathBuf) -> anyhow::Result<()> {
+        // Left by a run that did not end cleanly.
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path)?;
+        let this = self.clone();
+        std::thread::Builder::new().name("intents".into()).spawn(move || {
+            for conn in listener.incoming().flatten() {
+                let this = this.clone();
+                let _ = std::thread::Builder::new().name("intent".into()).spawn(move || {
+                    if let Err(e) = this.answer(conn) {
+                        log::debug!("intents: {e}");
+                    }
+                });
+            }
+        })?;
+        Ok(())
+    }
+}
+
+/// Connects to a running app and delivers; `None` when nothing listens.
+pub fn send(socket: &Path, name: &str, params: &Value) -> Option<Result<(), String>> {
+    let conn = UnixStream::connect(socket).ok()?;
+    conn.set_read_timeout(Some(REGISTERS_WITHIN * 2)).ok()?;
+    writeln!(&conn, "{}", json!({ "name": name, "params": params })).ok()?;
+    let mut line = String::new();
+    BufReader::new(&conn).read_line(&mut line).ok()?;
+    let reply: Value = serde_json::from_str(&line).ok()?;
+    Some(if reply["ok"] == true {
+        Ok(())
+    } else {
+        Err(reply["error"].as_str().unwrap_or("the app did not answer").to_string())
+    })
+}
+
+impl Module for Intents {
+    fn name(&self) -> &str {
+        "intents"
+    }
+
+    fn prelude(&self, lang: Lang) -> Option<&str> {
+        Some(match lang {
+            Lang::Luau => LUAU,
+            Lang::JavaScript => JS,
+        })
+    }
+
+    fn invoke(&self, cx: &mut ModuleCx<'_>, func: &str, args: Value) -> Result<Value, String> {
+        match func {
+            "on" => {
+                let name = args["name"].as_str().ok_or("expected an intent name")?;
+                if !self.declared.iter().any(|i| i.name == name) {
+                    return Err(format!("intent '{name}' is not declared in tessela.toml"));
+                }
+                let f = args["cb"].get(FN).and_then(Value::as_u64).ok_or("expected a function")?;
+                let key = self.next_key.fetch_add(1, Ordering::Relaxed);
+                cx.own(key)?;
+                let handler = Handler { key, sink: cx.sink(), f };
+                self.handlers.lock().unwrap().insert(name.to_string(), handler);
+                self.registered.notify_all();
+                Ok(Value::Null)
+            }
+            other => Err(format!("intents: unknown function '{other}'")),
+        }
+    }
+
+    fn release(&self, key: u64) {
+        self.handlers.lock().unwrap().retain(|_, h| h.key != key);
+    }
+}

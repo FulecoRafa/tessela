@@ -11,7 +11,7 @@ const current = persist("current", "~");
 const selected = signal("");
 const listing = signal<Listing>({ state: "loading" });
 
-export function go(path: string) {
+function go(path: string) {
   current.set(path);
   selected.set("");
   listing.set({ state: "loading" });
@@ -23,6 +23,8 @@ export function go(path: string) {
     listing.set(l);
   });
 }
+
+onIntent("open-folder", ({ path }: { path: string }) => go(path));
 
 const parent = (path: string) => path.split("/").slice(0, -1).join("/") || "/";
 

@@ -14,7 +14,6 @@ capabilities = ["provider:files"]
 [[intents]]
 name = "open-folder"
 title = "Abrir pasta"
-entry = "src/intents.ts"
 params = { path = "string" }
 
 [[widgets]]

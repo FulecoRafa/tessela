@@ -19,6 +19,7 @@
 mod devtools;
 #[cfg(feature = "gpui")]
 mod devtools_ui;
+mod intents;
 mod nested;
 mod plugins;
 mod project;
@@ -212,13 +213,17 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
         }
     }
 
+    let offers = intents::Intents::new(project.intents.clone());
+    offers.serve(runtime.join("intents.sock"))?;
+
     let desktop = Arc::new(Desktop::new());
     let state = Arc::new(SharedState::with_store(project.state_file()));
     let mut builder = App::builder()
         .engines(tessela::engines())
         .module(UnixServices::new([services.clone()]))
         .module(Timers::new())
-        .shared_module(state.clone());
+        .shared_module(state.clone())
+        .shared_module(offers);
     let devtools = args.devtools.then(|| {
         let d = Devtools::new();
         d.attach(devtools::Sources {

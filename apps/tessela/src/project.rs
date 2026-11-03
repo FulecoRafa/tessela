@@ -25,8 +25,8 @@
 //! [[intents]]                          # what other apps may ask this one to do
 //! name = "open-folder"
 //! title = "Abrir pasta"
-//! entry = "src/intents.ts"
-//! params = { path = "string" }
+//! params = { path = "string" }        # string, number or boolean; a surface
+//!                                      # answers with onIntent("open-folder", fn)
 //!
 //! [[widgets]]                          # what other apps may show
 //! name = "recent"
@@ -89,16 +89,40 @@ pub enum Trust {
     Confined,
 }
 
-// Declared and validated; nothing runs them until the registry exists.
-#[allow(dead_code)]
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IntentConfig {
     pub name: String,
     pub title: String,
-    pub entry: String,
     #[serde(default)]
     pub params: BTreeMap<String, String>,
+}
+
+impl IntentConfig {
+    /// Every declared parameter, of its type, and nothing else.
+    pub fn check(&self, params: &serde_json::Value) -> Result<(), String> {
+        let empty = serde_json::Map::new();
+        let given = match params {
+            serde_json::Value::Null => &empty,
+            serde_json::Value::Object(o) => o,
+            _ => return Err("params must be an object".into()),
+        };
+        if let Some(extra) = given.keys().find(|k| !self.params.contains_key(*k)) {
+            return Err(format!("{}: unknown parameter '{extra}'", self.name));
+        }
+        for (name, kind) in &self.params {
+            let v = given.get(name).ok_or_else(|| format!("{}: missing parameter '{name}'", self.name))?;
+            let fits = match kind.as_str() {
+                "string" => v.is_string(),
+                "number" => v.is_number(),
+                _ => v.is_boolean(),
+            };
+            if !fits {
+                return Err(format!("{}: parameter '{name}' must be a {kind}", self.name));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[allow(dead_code)]
@@ -210,16 +234,22 @@ impl Project {
                 "surface {name}: entry must be a path inside the project"
             );
         }
-        let contributions = p
-            .intents
-            .iter()
-            .map(|i| ("intent", &i.name, &i.entry))
-            .chain(p.widgets.iter().map(|w| ("widget", &w.name, &w.entry)));
-        for (kind, name, entry) in contributions {
-            anyhow::ensure!(valid_name(name), "{kind} name '{name}' must be [a-zA-Z0-9_-]");
+        for intent in &p.intents {
+            anyhow::ensure!(valid_name(&intent.name), "intent name '{}' must be [a-zA-Z0-9_-]", intent.name);
+            for (param, kind) in &intent.params {
+                anyhow::ensure!(
+                    matches!(kind.as_str(), "string" | "number" | "boolean"),
+                    "intent {}: parameter '{param}' has unknown type '{kind}'",
+                    intent.name
+                );
+            }
+        }
+        for w in &p.widgets {
+            anyhow::ensure!(valid_name(&w.name), "widget name '{}' must be [a-zA-Z0-9_-]", w.name);
             anyhow::ensure!(
-                inside_project(entry),
-                "{kind} {name}: entry must be a path inside the project"
+                inside_project(&w.entry),
+                "widget {}: entry must be a path inside the project",
+                w.name
             );
         }
         if let Some(id) = &p.id {
@@ -232,6 +262,11 @@ impl Project {
             anyhow::ensure!(
                 p.plugins.is_empty(),
                 "a confined project cannot declare plugins: they run unsandboxed"
+            );
+            // It would run any app's intents with no permission to check yet.
+            anyhow::ensure!(
+                !p.surfaces.values().any(|s| s.capabilities.iter().any(|c| c == "provider:registry")),
+                "a confined project cannot use provider:registry yet"
             );
         }
         for (name, dir) in p.imports.iter_mut() {
@@ -411,6 +446,24 @@ mod tests {
             "name = \"p\"\n[surfaces]\n[[widgets]]\nname = \"w\"\ntitle = \"W\"\nentry = \"../w.tsx\"\n",
         );
         assert!(bad.unwrap_err().to_string().contains("inside the project"));
+    }
+
+    #[test]
+    fn intent_params_follow_the_manifest() {
+        let p = project(
+            "name = \"p\"\n[surfaces]\n[[intents]]\nname = \"i\"\ntitle = \"I\"\nparams = { path = \"string\", n = \"number\" }\n",
+        )
+        .unwrap();
+        let i = &p.intents[0];
+        assert!(i.check(&serde_json::json!({ "path": "/", "n": 1 })).is_ok());
+        assert!(i.check(&serde_json::json!({ "path": "/" })).unwrap_err().contains("missing"));
+        assert!(i.check(&serde_json::json!({ "path": 1, "n": 1 })).unwrap_err().contains("must be"));
+        assert!(i.check(&serde_json::json!({ "path": "/", "n": 1, "x": 0 })).unwrap_err().contains("unknown"));
+        assert!(i.check(&serde_json::json!([1])).is_err());
+        let bad = project(
+            "name = \"q\"\n[surfaces]\n[[intents]]\nname = \"i\"\ntitle = \"I\"\nparams = { a = \"date\" }\n",
+        );
+        assert!(bad.unwrap_err().to_string().contains("unknown type"));
     }
 
     #[test]
