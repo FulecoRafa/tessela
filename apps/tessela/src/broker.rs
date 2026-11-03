@@ -50,6 +50,8 @@ const MAX_REQUEST: u64 = 64 << 10;
 const ANSWER_WITHIN: Duration = Duration::from_secs(120);
 /// One app cannot bury the user in requests.
 const MAX_PENDING_PER_APP: usize = 8;
+/// A watcher that stops reading is dropped: everyone waits while it is written to.
+const WATCHER_STUCK: Duration = Duration::from_secs(1);
 const TRACE_KEPT: i64 = 2000;
 const TRACE_SHOWN: i64 = 200;
 /// How long the installed apps' settings schemas are taken as read.
@@ -435,6 +437,7 @@ fn answer(broker: &Mutex<Inner>, req: &Value, conn: &UnixStream) -> anyhow::Resu
         "watch" => {
             let mut b = broker.lock().unwrap();
             let mut out = conn.try_clone()?;
+            out.set_write_timeout(Some(WATCHER_STUCK))?;
             writeln!(out, "{}", b.state()?)?;
             b.watchers.push(Watcher { out, for_app: None });
             return Ok(None);
@@ -442,6 +445,7 @@ fn answer(broker: &Mutex<Inner>, req: &Value, conn: &UnixStream) -> anyhow::Resu
         "settings-watch" => {
             let mut b = broker.lock().unwrap();
             let mut out = conn.try_clone()?;
+            out.set_write_timeout(Some(WATCHER_STUCK))?;
             let app = text("app").to_string();
             writeln!(out, "{}", b.settings_of(&app)?)?;
             b.watchers.push(Watcher { out, for_app: Some(app) });
