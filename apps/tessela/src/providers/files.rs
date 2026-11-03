@@ -18,6 +18,7 @@ const READ: &str = "files.read";
 const READ_TITLE: &str = "Ler seus arquivos";
 const LAUNCH: &str = "files.launch";
 const LAUNCH_TITLE: &str = "Abrir programas";
+const NO_CHOOSER: &str = "Este sistema não tem um seletor de pastas: instale xdg-desktop-portal ou zenity";
 const MAX_RECENT: usize = 20;
 const RECENT_POLL: Duration = Duration::from_secs(2);
 /// What the system's opener runs, installs or follows rather than shows.
@@ -184,17 +185,24 @@ fn launches(path: &Path) -> bool {
 }
 
 /// The system's folder chooser, on the desktop of the user.
-fn choose_folder() -> std::io::Result<Option<String>> {
+fn choose_folder() -> Result<Option<String>, String> {
     let mut c = if cfg!(target_os = "macos") {
         let mut c = std::process::Command::new("osascript");
         c.args(["-e", "POSIX path of (choose folder)"]);
         c
     } else {
+        match tessela::desktop::choose_folder("Escolher pasta") {
+            Ok(chosen) => return Ok(chosen.map(|p| p.to_string_lossy().into_owned())),
+            Err(e) => log::info!("files: no folder chooser in the portal ({e}); trying zenity"),
+        }
         let mut c = std::process::Command::new("zenity");
         c.args(["--file-selection", "--directory"]);
         c
     };
-    let out = c.stdin(std::process::Stdio::null()).output()?;
+    let out = c.stdin(std::process::Stdio::null()).output().map_err(|e| {
+        log::warn!("files: no folder chooser: {e}");
+        NO_CHOOSER.to_string()
+    })?;
     let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
     Ok((out.status.success() && !chosen.is_empty()).then_some(chosen))
 }
@@ -270,7 +278,7 @@ pub fn run() -> anyhow::Result<()> {
     });
     svc.method("pick", |_: Value| async move {
         unblock(|| {
-            let chosen = choose_folder().map_err(|e| Error::msg(e.to_string()))?;
+            let chosen = choose_folder().map_err(Error::msg)?;
             let Some(chosen) = chosen else { return Ok(Value::Null) };
             broker::grant("files", READ, &resolved(Path::new(&chosen)).to_string_lossy()).map_err(Error::msg)?;
             Ok(Value::String(chosen))

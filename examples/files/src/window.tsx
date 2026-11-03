@@ -24,6 +24,8 @@ function go(path: string) {
   });
 }
 
+const failed = (message: string) => listing.set({ state: "error", message });
+
 onIntent("open-folder", ({ path }: { path: string }) => go(path));
 
 const parent = (path: string) => path.split("/").slice(0, -1).join("/") || "/";
@@ -39,7 +41,7 @@ function size(bytes: number): string {
 }
 
 function Row({ entry }: { entry: Entry }) {
-  const activate = () => (entry.dir ? go(entry.path) : files.open(entry.path));
+  const activate = () => (entry.dir ? go(entry.path) : files.open(entry.path, failed));
   return (
     <ListRow
       title={entry.name}
@@ -71,7 +73,7 @@ function Folder() {
       case "denied":
         return (
           <Message icon="lock-key" text="Sem permissão para esta pasta">
-            <ActionButton label="Escolher pasta" primary onClick={() => files.pick(go)} />
+            <ActionButton label="Escolher pasta" primary onClick={() => files.pick(go, failed)} />
           </Message>
         );
       case "error":

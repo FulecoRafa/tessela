@@ -20,6 +20,7 @@ mod context;
 mod hypr;
 mod icons;
 mod images;
+mod portal;
 mod system;
 mod topic;
 mod tray;
@@ -32,6 +33,7 @@ pub use context::Context;
 pub use hypr::{Hypr, Hyprland};
 pub use icons::{IconTheme, data_dirs};
 pub use images::{Images, cache_dir};
+pub use portal::choose_folder;
 pub use system::System;
 pub use tray::Tray;
 
