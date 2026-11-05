@@ -88,7 +88,8 @@ pub(crate) type Sink = Rc<dyn Fn(UiEvent)>;
 pub(crate) struct Props {
     pub key: (usize, NodeId),
     pub element_id: ElementId,
-    pub value: String,
+    /// `None`, no `value` at all: the text is the Input's own.
+    pub value: Option<String>,
     pub secret: bool,
     pub size: f32,
     pub color: Hsla,
@@ -132,7 +133,7 @@ pub(crate) fn input(inputs: &Inputs, p: Props, window: &mut Window, cx: &mut App
                 window.defer(cx, move |window, cx| window.focus(&focus, cx));
             }
             Rc::new(RefCell::new(InputState {
-                field: Field::new(&p.value),
+                field: Field::new(p.value.as_deref().unwrap_or_default()),
                 focus,
                 line: None,
                 bounds: None,
@@ -158,7 +159,9 @@ pub(crate) fn input(inputs: &Inputs, p: Props, window: &mut Window, cx: &mut App
                 (p.send)(UiEvent::new(h.clone(), json!({ "value": value })));
             }
         }
-        s.field.reconcile(&p.value, focused);
+        if let Some(value) = &p.value {
+            s.field.reconcile(value, focused);
+        }
     }
     let empty = state.borrow().field.edit.text().is_empty();
     let shown: AnyElement = if empty && !focused {
@@ -704,7 +707,7 @@ mod tests {
 
     struct Bench {
         inputs: Inputs,
-        value: String,
+        value: Option<String>,
         secret: bool,
         sent: Rc<RefCell<Vec<UiEvent>>>,
         parent_pressed: Rc<RefCell<usize>>,
@@ -747,7 +750,11 @@ mod tests {
     }
 
     fn open<'a>(cx: &'a mut TestAppContext, value: &str, secret: bool) -> Open<'a> {
-        let value = value.to_string();
+        let value = Some(value.to_string());
+        open_with(cx, value, secret)
+    }
+
+    fn open_with<'a>(cx: &'a mut TestAppContext, value: Option<String>, secret: bool) -> Open<'a> {
         let (bench, cx) = cx.add_window_view(move |_, _| Bench {
             inputs: Rc::default(),
             value,
@@ -814,7 +821,7 @@ mod tests {
         }
 
         fn guest_sets(&mut self, value: &str) {
-            let value = value.to_string();
+            let value = Some(value.to_string());
             self.bench.update(self.cx, |b, cx| {
                 b.value = value;
                 cx.notify();
@@ -1165,6 +1172,17 @@ mod tests {
         assert_eq!(f.text(), "abc");
         f.guest_sets("cleared by the guest");
         assert_eq!(f.text(), "cleared by the guest");
+    }
+
+    /// A field nobody answers for: a frame for any other reason leaves it alone.
+    #[gpui::test]
+    fn without_a_value_the_text_is_the_fields_own(cx: &mut TestAppContext) {
+        let mut f = open_with(cx, None, false);
+        f.keys("a b");
+        f.bench.update(f.cx, |_, cx| cx.notify());
+        f.cx.run_until_parked();
+        assert_eq!(f.text(), "ab");
+        assert_eq!(f.changes(), ["a", "ab"]);
     }
 
     /// Late answers from a guest, with the text back where the first one left it.

@@ -1283,7 +1283,7 @@ impl Draw<'_> {
         let props = field::Props {
             key: (self.slot, id),
             element_id: eid(self.slot, id),
-            value: p.str("value").unwrap_or_default(),
+            value: p.str("value"),
             secret: p.bool("secret"),
             size: p.f32("size").unwrap_or(13.0),
             color: self
