@@ -7,7 +7,7 @@
 //! sway, river, Hyprland, KWin, Wayfire, ...).
 
 mod drag;
-mod edit;
+mod field;
 mod fonts;
 mod inspect;
 #[cfg(not(target_os = "linux"))]
