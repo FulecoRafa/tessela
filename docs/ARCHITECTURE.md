@@ -277,11 +277,9 @@ mesmo num mundo só dele.
 - **Uma execução à mão deixa o broker rodando.** O broker sobe quando alguém pergunta e
   não sai quando quem perguntou sai. Só termina quando o socket dele some, como ao fim
   da sessão.
-- **O `Input` só acrescenta no fim.** Não há cursor (a seta para a esquerda não faz nada)
-  nem seleção. Ctrl+A vai para o guest como um atalho. Não há método de entrada: uma tecla
-  morta que compõe funciona, mas seguida de uma letra sem composição perde o acento.
-  Um guest que recusa uma tecla deixando o valor como estava só é ouvido quando o foco
-  sai do campo.
+- **O `Input` edita, mas tem lacunas** ([ADR 0025](adr/0025-edicao-no-input.md)). Não há
+  desfazer (Ctrl+Z vai para o guest), seleção primária nem cursor piscando. Um guest que
+  recusa uma tecla deixando o valor como estava só é ouvido quando o foco sai do campo.
 - **Trazer uma janela para a frente depende do compositor.** O Tessela pede com
   xdg-activation. No Hyprland, com `misc:focus_on_activate` no padrão (`false`), a janela
   só fica marcada como urgente: um intent para um app em outro workspace não mostra nada.

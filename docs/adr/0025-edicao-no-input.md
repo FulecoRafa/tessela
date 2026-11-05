@@ -33,9 +33,11 @@ atrás. E o guest é código confinado: nada aqui pode lhe dar acesso novo.
 - **O guest só vê texto confirmado.** O trecho em composição nunca chega a
   `onChange`, `onKey` nem `onSubmit`. Perder o foco, clicar ou enviar confirma o
   que estava sendo composto, e aí o guest é avisado.
-- **Reconciliação**: com foco, um `value` que é só um eco antigo (está na fila
-  do que foi enviado) não desfaz o que foi digitado depois; um `value` novo do
-  guest (limpar após enviar) ganha. Sem foco, o guest manda.
+- **Reconciliação**: com foco, um `value` que está entre o que o guest ouviu e o
+  que lhe foi dito depois é eco e não desfaz nada, nem quando o texto volta a um
+  valor antigo. Qualquer outro é do guest e ganha (limpar após enviar). Uma tecla
+  entregue ao guest encerra a espera, porque a resposta a ela pode ser o valor que
+  ele já tinha. Sem foco, o guest manda. Sem a prop `value`, o texto é do campo.
 
 ### Confinamento
 - **O guest não ganha API de área de transferência.** Quem lê e escreve é o
