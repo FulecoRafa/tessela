@@ -207,7 +207,11 @@ pub(crate) fn input(inputs: &Inputs, p: Props, window: &mut Window, cx: &mut App
             let state = &on_keys;
             let to_guest = |window: &mut Window, cx: &mut App| match &on_key {
                 Some(h) => {
-                    let value = state.borrow().field.edit.committed();
+                    let value = {
+                        let mut s = state.borrow_mut();
+                        s.field.asked();
+                        s.field.edit.committed()
+                    };
                     let payload = json!({ "key": key_name(ks), "value": value });
                     (guest.send)(UiEvent::new(h.clone(), payload));
                 }
@@ -259,7 +263,7 @@ pub(crate) fn input(inputs: &Inputs, p: Props, window: &mut Window, cx: &mut App
                     guest.edited(state, window);
                     if let Some(h) = &on_submit {
                         let mut s = state.borrow_mut();
-                        s.field.submitted();
+                        s.field.asked();
                         let value = s.field.edit.committed();
                         (guest.send)(UiEvent::new(h.clone(), json!({ "value": value })));
                     }
@@ -1161,6 +1165,30 @@ mod tests {
         assert_eq!(f.text(), "abc");
         f.guest_sets("cleared by the guest");
         assert_eq!(f.text(), "cleared by the guest");
+    }
+
+    /// Late answers from a guest, with the text back where the first one left it.
+    #[gpui::test]
+    fn deleting_back_does_not_bring_the_letter_back(cx: &mut TestAppContext) {
+        let mut f = open(cx, "", false);
+        f.keys("a b backspace");
+        for late in ["a", "ab", "a"] {
+            f.guest_sets(late);
+            assert_eq!(f.text(), "a", "after {late:?}");
+        }
+    }
+
+    /// Escape clearing a field whose guest never heard what was typed: its
+    /// `value` goes from "" to "", and this side has to take that as an answer.
+    #[gpui::test]
+    fn a_key_for_the_guest_ends_the_wait_for_its_echo(cx: &mut TestAppContext) {
+        let mut f = open(cx, "", false);
+        f.keys("a b");
+        f.guest_sets("");
+        assert_eq!(f.text(), "ab", "still answering keys");
+        f.keys("escape");
+        f.guest_sets("");
+        assert_eq!(f.text(), "");
     }
 
     #[gpui::test]

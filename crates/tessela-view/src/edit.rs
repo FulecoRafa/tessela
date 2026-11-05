@@ -14,9 +14,9 @@ use std::ops::Range;
 
 use unicode_segmentation::UnicodeSegmentation;
 
-/// Values sent to a guest and not yet seen back, at most. A guest that never
+/// Values told to a guest and not yet seen back, at most. A guest that never
 /// echoes (no `on_change`, or one that ignores it) must not grow this forever.
-const MAX_PENDING: usize = 64;
+const MAX_TOLD: usize = 64;
 
 /// The dot a `secret` field draws per grapheme.
 const MASK: char = '•';
@@ -431,47 +431,45 @@ pub fn first_line(text: &str) -> &str {
 /// the text, because the guest is always behind: its frames answer keys typed
 /// a moment ago. So a `value` that is merely old must not undo what was typed
 /// since, while one the guest set on its own (cleared after submit, say) wins.
+///
+/// Only what the guest was told can be its echo. A guest that refuses a key by
+/// leaving its `value` alone looks like one that is late, so it is heard when
+/// the focus leaves.
 #[derive(Debug, Clone, Default)]
 pub struct Field {
     pub edit: TextEdit,
-    /// The value last known to both sides.
-    reported: String,
-    /// The `value` prop as last seen.
-    seen: String,
-    /// Values sent to the guest and not yet seen back, oldest first.
-    pending: VecDeque<String>,
+    /// The guest's last answer, then what it has been told since. Never empty;
+    /// the last is the committed text as the guest will know it.
+    told: VecDeque<String>,
 }
 
 impl Field {
     pub fn new(value: &str) -> Self {
         let edit = TextEdit::new(value);
-        let reported = edit.committed();
-        Self {
-            edit,
-            seen: reported.clone(),
-            reported,
-            pending: VecDeque::new(),
-        }
+        let told = VecDeque::from([edit.committed()]);
+        Self { edit, told }
     }
 
     /// After an edit: the value to send to the guest, if it changed.
     pub fn take_change(&mut self) -> Option<String> {
         let now = self.edit.committed();
-        if now == self.reported {
+        if self.told.back() == Some(&now) {
             return None;
         }
-        if self.pending.len() == MAX_PENDING {
-            self.pending.pop_front();
+        // What the guest last said stays, or a guest that never answers would
+        // have its old value taken for one it just set.
+        if self.told.len() == MAX_TOLD {
+            self.told.remove(1);
         }
-        self.pending.push_back(now.clone());
-        self.reported.clone_from(&now);
+        self.told.push_back(now.clone());
         Some(now)
     }
 
-    /// The field was submitted. Whatever the guest renders from here on is an
-    /// answer, even a value it never moved from (`on_submit` alone, clearing).
-    pub fn submitted(&mut self) {
-        self.pending.clear();
+    /// The guest was sent a key, and may answer with a text of its own, even
+    /// one it had before: an Enter that clears what was just typed can leave
+    /// its `value` where it was. Whatever it says next is not an echo.
+    pub fn asked(&mut self) {
+        self.told = VecDeque::from([self.edit.committed()]);
     }
 
     /// Takes the guest's `value` prop, as rendered now. Returns whether it
@@ -479,31 +477,20 @@ impl Field {
     pub fn reconcile(&mut self, value: &str, focused: bool) -> bool {
         let value = one_line(value);
         let value = value.as_ref();
-        if value == self.edit.committed() {
-            self.pending.clear();
-            self.seen.clear();
-            self.seen.push_str(value);
+        // An echo can only be heard over the text while focused: without focus,
+        // nothing more is coming and the guest has the last word. The first
+        // match, because a text can come round again.
+        let echo = if focused {
+            self.told.iter().position(|t| t == value)
+        } else {
+            (value == self.edit.committed()).then(|| self.told.len() - 1)
+        };
+        if let Some(n) = echo {
+            self.told.drain(..n);
             return false;
         }
-        let moved = value != self.seen;
-        if moved {
-            self.seen.clear();
-            self.seen.push_str(value);
-        }
-        if focused {
-            // An older value on its way back: what was typed since stands.
-            if let Some(i) = self.pending.iter().position(|p| p == value) {
-                self.pending.drain(..=i);
-                return false;
-            }
-            // Nothing new, and the guest still has keys to answer.
-            if !moved && !self.pending.is_empty() {
-                return false;
-            }
-        }
-        self.pending.clear();
         self.edit.set_text(value);
-        self.reported = self.edit.committed();
+        self.told = VecDeque::from([self.edit.committed()]);
         true
     }
 }
@@ -1100,9 +1087,80 @@ mod tests {
         let mut f = Field::new("");
         typed(&mut f, "abc");
         assert!(!f.reconcile("", true), "still answering keys");
-        f.submitted();
+        f.asked();
         assert!(f.reconcile("", true));
         assert_eq!(f.edit.text(), "");
+    }
+
+    #[test]
+    fn a_guest_that_skips_answers_is_not_lost() {
+        let mut f = Field::new("");
+        typed(&mut f, "a");
+        typed(&mut f, "b");
+        typed(&mut f, "c");
+        assert!(!f.reconcile("ab", true));
+        assert_eq!(f.edit.text(), "abc");
+        // What it skipped is behind it, and is its own if it ever comes back.
+        assert!(f.reconcile("a", true));
+        assert_eq!(f.edit.text(), "a");
+    }
+
+    #[test]
+    fn a_text_that_comes_round_again_is_still_an_echo() {
+        let mut f = Field::new("");
+        typed(&mut f, "a");
+        typed(&mut f, "b");
+        f.edit.delete(Motion::Left);
+        assert_eq!(f.take_change().as_deref(), Some("a"));
+        // The first "a" must not end the wait: "ab" is still on its way.
+        for late in ["a", "ab", "a"] {
+            assert!(!f.reconcile(late, true), "{late}");
+            assert_eq!(f.edit.text(), "a", "after {late:?}");
+        }
+    }
+
+    #[test]
+    fn typing_back_to_where_the_guest_is_is_still_waiting_for_it() {
+        let mut f = Field::new("");
+        typed(&mut f, "a");
+        f.edit.delete(Motion::Left);
+        assert_eq!(f.take_change().as_deref(), Some(""));
+        for late in ["", "a", ""] {
+            assert!(!f.reconcile(late, true), "{late:?}");
+            assert_eq!(f.edit.text(), "", "after {late:?}");
+        }
+    }
+
+    #[test]
+    fn what_was_told_before_the_guest_spoke_is_not_an_echo_any_more() {
+        let mut f = Field::new("");
+        typed(&mut f, "ABC");
+        assert!(f.reconcile("abc", true));
+        assert_eq!(f.edit.text(), "abc");
+        assert!(f.reconcile("ABC", true));
+        assert_eq!(f.edit.text(), "ABC");
+    }
+
+    #[test]
+    fn without_focus_the_guest_has_the_last_word() {
+        let mut f = Field::new("");
+        typed(&mut f, "1");
+        typed(&mut f, "x");
+        // A guest that took digits only never moved past "1".
+        assert!(!f.reconcile("1", true));
+        assert_eq!(f.edit.text(), "1x");
+        assert!(f.reconcile("1", false));
+        assert_eq!(f.edit.text(), "1");
+    }
+
+    #[test]
+    fn what_the_guest_was_told_stays_small() {
+        let mut f = Field::new("");
+        for (key, answer) in [("a", "a"), ("b", "ab"), ("c", "abc")] {
+            typed(&mut f, key);
+            f.reconcile(answer, true);
+        }
+        assert_eq!(f.told.len(), 1);
     }
 
     #[test]
@@ -1120,7 +1178,7 @@ mod tests {
         for _ in 0..1000 {
             typed(&mut f, "a");
         }
-        assert_eq!(f.pending.len(), MAX_PENDING);
+        assert_eq!(f.told.len(), MAX_TOLD);
         assert!(!f.reconcile("", true));
         assert_eq!(f.edit.text().len(), 1000);
     }
