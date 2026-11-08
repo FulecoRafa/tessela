@@ -137,7 +137,13 @@ Permissões saíram da fase 4 e vieram com os providers, como a ADR 0024 pede. A
   O launcher do farol (branch `shared-runner`) os encontra e executa.
 - **Widgets.** `[[widgets]]` e `<Widget app name />`. O código roda em
   `tessela run <app> --widget <nome>`, e quem desenha valida a árvore de novo,
-  com vocabulário restrito.
+  com vocabulário restrito; dos componentes ricos, só o `Markdown` passa
+  ([ADR 0026](adr/0026-componentes-ricos.md)).
+- **Componentes ricos.** `TextArea`, `Markdown` e `Tree`
+  ([ADR 0026](adr/0026-componentes-ricos.md)): o modelo fica em `tessela-view`
+  (`edit.rs`, `markdown.rs`, `tree.rs`), o desenho no `tessela-gpui`, e os
+  outros renderers mostram o fallback em `Text`. `examples/notes` e
+  `examples/files` os usam.
 - **Broker.** `tessela broker`, não `tesselad`: um por usuário, iniciado por quem
   pergunta primeiro. Uma chamada sem decisão fica pendente até o usuário escolher
   entre permitir uma vez, permitir sempre e negar; sem resposta em 120 s, é recusada
@@ -277,9 +283,14 @@ mesmo num mundo só dele.
 - **Uma execução à mão deixa o broker rodando.** O broker sobe quando alguém pergunta e
   não sai quando quem perguntou sai. Só termina quando o socket dele some, como ao fim
   da sessão.
-- **O `Input` edita, mas tem lacunas** ([ADR 0025](adr/0025-edicao-no-input.md)). Não há
-  desfazer (Ctrl+Z vai para o guest), seleção primária nem cursor piscando. Um guest que
-  recusa uma tecla deixando o valor como estava só é ouvido quando o foco sai do campo.
+- **O `Input` e o `TextArea` editam, mas têm lacunas** ([ADR 0025](adr/0025-edicao-no-input.md),
+  [ADR 0026](adr/0026-componentes-ricos.md)). Não há seleção primária nem colar com o botão
+  do meio. Um guest que recusa uma tecla deixando o valor como estava só é ouvido quando o
+  foco sai do campo.
+- **`Markdown` e `Tree` são o começo.** O `Markdown` não seleciona nem copia texto e não
+  mostra imagens; a `Tree` não tem seleção múltipla nem arrastar, e as linhas dela não
+  são nós do devtools. Os três componentes ricos só foram experimentados no Mac: no Linux,
+  composição no Wayland, fontes e rolagem ainda não foram vistas.
 - **Trazer uma janela para a frente depende do compositor.** O Tessela pede com
   xdg-activation. No Hyprland, com `misc:focus_on_activate` no padrão (`false`), a janela
   só fica marcada como urgente: um intent para um app em outro workspace não mostra nada.
