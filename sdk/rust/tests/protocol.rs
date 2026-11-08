@@ -379,11 +379,10 @@ fn a_guarded_topic_answers_only_when_the_guard_says_yes() {
         got,
         vec![json!({"id":7,"event":9}), json!({"id":8,"result":null})]
     );
-    // describe is not guarded: what exists is not a secret.
-    assert_eq!(
-        c.ask(json!({"id":9,"op":"describe"}))["result"]["paths"],
-        json!(["public", "secret"])
-    );
+    // describe is not guarded: what exists is not a secret, nor which needs a yes.
+    let d = c.ask(json!({"id":9,"op":"describe"}));
+    assert_eq!(d["result"]["paths"], json!(["public", "secret"]));
+    assert_eq!(d["result"]["guarded"], json!(["secret"]));
     stop.stop();
     h.join().unwrap().unwrap();
 }

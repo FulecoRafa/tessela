@@ -38,6 +38,9 @@ pub struct Description {
     pub name: String,
     pub paths: Vec<String>,
     pub methods: Vec<String>,
+    /// The paths read only when a guard says yes: what introspection does not `get`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guarded: Vec<String>,
 }
 
 /// Method arguments: absent or `null` reads as `{}`, so structs whose fields
@@ -136,6 +139,7 @@ impl Service {
             name: self.name.clone(),
             paths: self.topics.keys().cloned().collect(),
             methods: self.methods.keys().cloned().collect(),
+            guarded: self.guards.keys().cloned().collect(),
         }
     }
 
