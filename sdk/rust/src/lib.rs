@@ -47,6 +47,9 @@
 //! `$MARATHON_SERVICES_DIR` (both set by `tessela run` for a project's
 //! plugins), else `$XDG_RUNTIME_DIR/marathon/services`. See [`services_dir`].
 //!
+//! **An app of its own.** [`platform`] is for a native app that wants Tessela
+//! when it is there and goes without it otherwise (docs/adr/0027).
+//!
 //! **Shutdown.** SIGTERM or SIGINT, the parent dying (`PR_SET_PDEATHSIG`,
 //! kqueue on macOS) or
 //! [`Shutdown::stop`] end [`Host::run`]: every task is dropped (children
@@ -60,6 +63,7 @@ mod wake;
 
 #[cfg(feature = "dbus")]
 pub mod dbus;
+pub mod platform;
 #[cfg(feature = "process")]
 pub mod process;
 
