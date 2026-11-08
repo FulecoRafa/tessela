@@ -44,6 +44,7 @@ mod project;
 mod providers;
 mod settings;
 mod widgets;
+mod vault;
 
 use std::collections::HashMap;
 use std::path::PathBuf;

@@ -29,3 +29,10 @@ gpui = { workspace = true, optional = true }
 gpui_platform = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
 rusqlite = { version = "0.41.1", features = ["bundled"] }
+
+# provider:secrets keeps secrets in the system's vault (docs/adr/0028).
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+secret-service = { version = "5", features = ["rt-async-io-crypto-rust"] }
