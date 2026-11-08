@@ -6,7 +6,7 @@ mod files;
 mod permissions;
 mod registry;
 mod settings;
-mod system;
+pub(crate) mod system;
 mod media;
 mod network;
 mod power;

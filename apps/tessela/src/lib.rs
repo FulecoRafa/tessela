@@ -7,6 +7,7 @@
 //! tessela run <project> --confine-check   (tries, from inside its sandbox, what it should not manage)
 //! tessela provider <name>   (started by the runner: an official provider)
 //! tessela broker            (started on demand: permissions, see broker.rs)
+//! tessela bridge            (started on demand: the system's buses, see bridge.rs)
 //! tessela gate <project>    (started by the runner: see gate.rs)
 //! tessela permissions list|trace|pending|decide ID once|always|deny|approve DIR|revoke APP PROVIDER PERM [SCOPE]   (no SCOPE: all of them)
 //! tessela settings list|set SPACE KEY JSON|reset SPACE KEY [--system]
@@ -25,6 +26,7 @@
 //! `TESSELA_DEVTOOLS=1` is `--devtools` for this run and for what it starts;
 //! `TESSELA_HEADLESS=1` likewise for `--headless`.
 
+mod bridge;
 mod broker;
 mod confine;
 #[cfg(target_os = "linux")]
@@ -63,6 +65,7 @@ tessela run <project> [--dev | --nested[=WxH@SCALE]] [--devtools] [--name NAME] 
 tessela run <project> --confine-check   (tries, from inside its sandbox, what it should not manage)
 tessela provider <name>   (started by the runner: an official provider)
 tessela broker            (started on demand: permissions)
+tessela bridge            (started on demand: notifications and tray on the system's buses)
 tessela gate <project>    (started by the runner: what stands before a declared provider)
 tessela permissions list|trace|pending|decide ID once|always|deny|approve DIR|revoke APP PROVIDER PERM [SCOPE]   (no SCOPE: all of them)
 tessela settings list|set SPACE KEY JSON|reset SPACE KEY [--system]
@@ -635,6 +638,7 @@ pub fn main(args: impl Iterator<Item = String>) -> anyhow::Result<()> {
         Some("run") => run(run_args(args)?),
         Some("provider") => providers::run(args.next().as_deref().unwrap_or_default()),
         Some("broker") => broker::run(),
+        Some("bridge") => bridge::run(),
         Some("gate") => gate::run(std::path::Path::new(&args.next().unwrap_or_default())),
         Some("permissions") => broker::client(args),
         Some("settings") => broker::settings_client(args),
