@@ -17,6 +17,10 @@
 //! only ever call back into its own process and never names a function of the
 //! host. The vocabulary of the host's guest validates the rest.
 //!
+//! Of the rich components (docs/adr/0026) only Markdown passes: it is read,
+//! and a link it is clicked on only tells the widget. TextArea takes the
+//! keyboard, and Tree takes focus and keys besides items that are objects.
+//!
 //! The process lives as long as the widget is shown. Evaluating it on demand
 //! (docs/adr/0024) is still to come, and with it a `refresh` in the manifest.
 
@@ -29,7 +33,7 @@ use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 use tessela::core::view::text::error_parts;
-use tessela::core::view::{ERROR, Node, Patch, ViewTree, styled};
+use tessela::core::view::{ERROR, Node, Patch, ViewTree, rich, styled};
 use tessela::core::{Inbound, Lang, Module, ModuleCx};
 use tessela::host::{Renderer, Surface, UiEvent};
 
@@ -40,8 +44,8 @@ const MAX_NODES: usize = 500;
 /// A busy widget backs up in its own pipe instead of flooding the host.
 const MIN_FRAME_INTERVAL: Duration = Duration::from_millis(50);
 
-const KINDS: &[&str] = &[styled::BOX, styled::LABEL, styled::IMAGE, styled::RING];
-const HANDLERS: &[&str] = &["on_click", "on_right_click", "on_middle_click", "on_scroll"];
+const KINDS: &[&str] = &[styled::BOX, styled::LABEL, styled::IMAGE, styled::RING, rich::MARKDOWN];
+const HANDLERS: &[&str] = &["on_click", "on_right_click", "on_middle_click", "on_scroll", "on_link"];
 const REFUSED_PROPS: &[&str] = &["drag", "tooltip_window"];
 
 const LUAU: &str = r#"
@@ -266,7 +270,8 @@ pub struct Remote;
 
 impl Renderer for Remote {
     fn supports(&self, kind: &str) -> bool {
-        tessela::core::view::CORE.contains(&kind) || styled::STYLED.contains(&kind)
+        // Markdown goes as itself, not as its fallback: Text and Column do not pass.
+        tessela::core::view::CORE.contains(&kind) || styled::STYLED.contains(&kind) || kind == rich::MARKDOWN
     }
 
     fn run(self, surface: Surface) -> anyhow::Result<()> {
@@ -333,7 +338,7 @@ mod tests {
 
     #[test]
     fn only_a_small_vocabulary_passes() {
-        for kind in ["Surface", "Window", "Popup", "Input", "Slider"] {
+        for kind in ["Surface", "Window", "Popup", "Input", "Slider", "TextArea", "Tree"] {
             assert!(restricted(&node(kind, json!({})), 1, &mut 0).is_none(), "{kind}");
         }
         for src in ["asset:a.png", "file:///etc/x.png"] {
@@ -344,6 +349,18 @@ mod tests {
         wide.children = vec![Node::new("Box"); MAX_NODES + 10];
         let out = restricted(&wide, 1, &mut 0).unwrap();
         assert_eq!(out["children"].as_array().unwrap().len(), MAX_NODES - 1);
+    }
+
+    #[test]
+    fn markdown_is_read_and_its_links_come_back_here() {
+        let n = node("Markdown", json!({ "source": "[a](https://a)", "on_link": { "$fn": 4 } }));
+        let out = restricted(&n, 2, &mut 0).unwrap();
+        assert_eq!(out["source"], "[a](https://a)");
+        let action = &out["on_link"]["$action"];
+        assert_eq!(action["module"], "widgets");
+        assert_eq!(action["args"]["widget"], 2);
+        assert_eq!(action["args"]["handler"]["$fn"], 4);
+        assert!(Remote.supports("Markdown") && !Remote.supports("TextArea") && !Remote.supports("Tree"));
     }
 
     /// Every text of an element, to read what it says.
