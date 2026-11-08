@@ -6,16 +6,23 @@ mod files;
 mod permissions;
 mod registry;
 mod settings;
+mod system;
+mod media;
+mod network;
+mod power;
 
 /// What the permissions of the official providers are called. The others say
 /// so in their manifests.
 pub const TITLES: &[(&str, &[(&str, &str)])] = &[
     ("files", files::TITLES),
     (crate::broker::TESSELA, &[(crate::broker::RUN_UNCONFINED, crate::broker::RUN_TITLE)]),
+    ("media", media::TITLES),
+    ("network", network::TITLES),
+    ("power", power::TITLES),
 ];
 
 pub fn official(name: &str) -> bool {
-    matches!(name, "files" | "permissions" | "registry" | "settings")
+    matches!(name, "files" | "permissions" | "registry" | "settings" | "media" | "network" | "power")
 }
 
 pub fn run(name: &str) -> anyhow::Result<()> {
@@ -24,6 +31,9 @@ pub fn run(name: &str) -> anyhow::Result<()> {
         "permissions" => permissions::run(),
         "settings" => settings::run(),
         "registry" => registry::run_service(),
+        "media" => media::run(),
+        "network" => network::run(),
+        "power" => power::run(),
         other => anyhow::bail!("no official provider named '{other}'"),
     }
 }
