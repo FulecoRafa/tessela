@@ -7657,6 +7657,7 @@ name = "tessela-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "crossbeam-channel",
  "futures",
  "gpui-platform-gpui-unofficial",
@@ -7668,9 +7669,13 @@ dependencies = [
  "security-framework",
  "serde",
  "serde_json",
+ "tempfile",
  "tessela",
+ "tessela-caldav",
  "tessela-service",
+ "tokio",
  "toml 0.9.12+spec-1.1.0",
+ "uuid",
 ]
 
 [[package]]

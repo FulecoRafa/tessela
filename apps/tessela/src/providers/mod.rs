@@ -7,6 +7,7 @@ mod permissions;
 mod registry;
 mod settings;
 pub mod secrets;
+mod calendar;
 
 /// What the permissions of the official providers are called. The others say
 /// so in their manifests.
@@ -14,10 +15,11 @@ pub const TITLES: &[(&str, &[(&str, &str)])] = &[
     ("files", files::TITLES),
     (crate::broker::TESSELA, &[(crate::broker::RUN_UNCONFINED, crate::broker::RUN_TITLE)]),
     ("secrets", secrets::TITLES),
+    ("calendar", calendar::TITLES),
 ];
 
 pub fn official(name: &str) -> bool {
-    matches!(name, "files" | "permissions" | "registry" | "settings" | "secrets")
+    matches!(name, "files" | "permissions" | "registry" | "settings" | "secrets" | "calendar")
 }
 
 pub fn run(name: &str) -> anyhow::Result<()> {
@@ -27,6 +29,7 @@ pub fn run(name: &str) -> anyhow::Result<()> {
         "settings" => settings::run(),
         "registry" => registry::run_service(),
         "secrets" => secrets::run(),
+        "calendar" => calendar::run(),
         other => anyhow::bail!("no official provider named '{other}'"),
     }
 }
