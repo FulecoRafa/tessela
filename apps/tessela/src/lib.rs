@@ -8,6 +8,7 @@
 //! tessela provider <name>   (started by the runner: an official provider)
 //! tessela broker            (started on demand: permissions, see broker.rs)
 //! tessela gate <project>    (started by the runner: see gate.rs)
+//! tessela open <app> [ARGS...]   (an installed app with [native]: its binary, given a connection to the broker)
 //! tessela permissions list|trace|pending|decide ID once|always|deny|approve DIR|revoke APP PROVIDER PERM [SCOPE]   (no SCOPE: all of them)
 //! tessela settings list|set SPACE KEY JSON|reset SPACE KEY [--system]
 //! tessela devtools [--project NAME] <command>     (see devtools.rs)
@@ -35,6 +36,7 @@ mod devtools_ui;
 mod intents;
 mod nested;
 mod gate;
+mod native;
 mod outside;
 mod peer;
 mod plugins;
@@ -65,6 +67,7 @@ tessela run <project> --confine-check   (tries, from inside its sandbox, what it
 tessela provider <name>   (started by the runner: an official provider)
 tessela broker            (started on demand: permissions)
 tessela gate <project>    (started by the runner: what stands before a declared provider)
+tessela open <app> [ARGS...]   (an installed app with [native]: its binary, holding a connection to the broker)
 tessela permissions list|trace|pending|decide ID once|always|deny|approve DIR|revoke APP PROVIDER PERM [SCOPE]   (no SCOPE: all of them)
 tessela settings list|set SPACE KEY JSON|reset SPACE KEY [--system]
 tessela devtools [--project NAME] <command>   (tessela devtools --help)
@@ -636,6 +639,7 @@ pub fn main(args: impl Iterator<Item = String>) -> anyhow::Result<()> {
         Some("run") => run(run_args(args)?),
         Some("provider") => providers::run(args.next().as_deref().unwrap_or_default()),
         Some("broker") => broker::run(),
+        Some("open") => native::open(args),
         Some("gate") => gate::run(std::path::Path::new(&args.next().unwrap_or_default())),
         Some("permissions") => broker::client(args),
         Some("settings") => broker::settings_client(args),
