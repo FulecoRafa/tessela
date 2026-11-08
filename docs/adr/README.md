@@ -32,3 +32,4 @@ Escreva um ADR novo que substitui o antigo; não reescreva o histórico.
 | [0025](0025-edicao-no-input.md) | `Input` edita: cursor, seleção, área de transferência e composição pelo `InputHandler` | aceita |
 | [0027](0027-apps-externos.md) | Apps externos: `[native]` no manifesto, identidade pelas credenciais do par, `tessela open` e `tessela_service::platform` | aceita |
 | [0028](0028-provider-secrets.md) | `provider:secrets`: o cofre do sistema com dono por app, sem texto claro; o índice no Settings; elevação pelo polkit e pelo Authorization Services | aceita |
+| [0029](0029-provider-calendar.md) | `provider:calendar`: CalDAV num cache SQLite, o tópico `events` sobre um intervalo, `create` e `update`; a senha no `provider:secrets`; o crate `tessela-caldav` | aceita |
