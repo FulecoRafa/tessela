@@ -177,7 +177,7 @@ fn clipped(a: &Ask) -> Ask {
 /// What must arrive, whatever piled up. The part least needed goes first, and it
 /// is said that something went.
 fn fit(mut state: Value) -> Value {
-    for part in ["trace", "titles", "left_behind", "grants", "settings"] {
+    for part in ["trace", "titles", "left_behind", "secrets", "grants", "settings"] {
         if state.to_string().len() <= MAX_STATE {
             break;
         }
@@ -258,7 +258,11 @@ impl Db {
              CREATE TABLE IF NOT EXISTS trace (
                 id INTEGER PRIMARY KEY, at INTEGER NOT NULL, app TEXT NOT NULL,
                 provider TEXT NOT NULL, method TEXT NOT NULL, permission TEXT NOT NULL,
-                scope TEXT NOT NULL, decision TEXT NOT NULL, waited INTEGER NOT NULL DEFAULT 0);",
+                scope TEXT NOT NULL, decision TEXT NOT NULL, waited INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS secrets (
+                owner TEXT NOT NULL, name TEXT NOT NULL, created INTEGER NOT NULL,
+                used INTEGER, used_by TEXT,
+                PRIMARY KEY (owner, name));",
         )?;
         // A database from before `waited`: `IF NOT EXISTS` leaves its table alone.
         let waited = c.query_row("SELECT COUNT(*) FROM pragma_table_info('trace') WHERE name = 'waited'", [], |r| r.get::<_, i64>(0))?;
@@ -313,6 +317,38 @@ impl Db {
         if let Err(e) = done.and(trimmed) {
             log::warn!("permissions.db: {e}");
         }
+    }
+
+    /// Saved again keeps when it was first, and when it was last read.
+    fn secret_saved(&self, owner: &str, name: &str) -> rusqlite::Result<()> {
+        self.0.execute("INSERT INTO secrets (owner, name, created) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING", params![owner, name, now()])?;
+        Ok(())
+    }
+
+    /// A secret read that was saved before the index: it joins it now.
+    fn secret_used(&self, owner: &str, name: &str, by: &str) -> rusqlite::Result<()> {
+        self.secret_saved(owner, name)?;
+        self.0.execute("UPDATE secrets SET used = ?3, used_by = ?4 WHERE owner = ?1 AND name = ?2", params![owner, name, now(), by])?;
+        Ok(())
+    }
+
+    /// With it go the grants other apps had on it: one saved anew is asked about anew.
+    fn secret_forgotten(&self, owner: &str, name: &str) -> rusqlite::Result<()> {
+        self.0.execute("DELETE FROM secrets WHERE owner = ?1 AND name = ?2", params![owner, name])?;
+        self.0.execute(
+            "DELETE FROM grants WHERE provider = 'secrets' AND permission = ?1 AND scope = ?2",
+            params![crate::providers::secrets::OTHER, format!("{owner}/{name}")],
+        )?;
+        Ok(())
+    }
+
+    fn secrets(&self) -> rusqlite::Result<Vec<Value>> {
+        let mut q = self.0.prepare_cached("SELECT owner, name, created, used, used_by FROM secrets ORDER BY owner, name")?;
+        let rows = q.query_map([], |r| {
+            Ok(json!({ "owner": r.get::<_, String>(0)?, "name": r.get::<_, String>(1)?, "created": r.get::<_, i64>(2)?,
+                       "used": r.get::<_, Option<i64>>(3)?, "used_by": r.get::<_, Option<String>>(4)? }))
+        })?;
+        rows.collect()
     }
 
     fn grants(&self) -> rusqlite::Result<Vec<Value>> {
@@ -580,14 +616,18 @@ impl Inner {
             .map(|p| json!({ "id": p.id, "app": p.ask.app, "provider": p.ask.provider, "permission": p.ask.permission,
                              "title": p.ask.title, "scope": shown(&p.ask.scope) }))
             .collect();
-        let mut state = json!({ "pending": pending, "grants": [], "trace": [], "titles": catalog.titles, "settings": [], "left_behind": [] });
-        match self.db().and_then(|db| Ok((db.grants()?, db.recent(None)?))) {
-            Ok((mut grants, trace)) => {
+        let mut state = json!({ "pending": pending, "grants": [], "trace": [], "titles": catalog.titles, "settings": [], "left_behind": [], "secrets": [] });
+        match self.db().and_then(|db| Ok((db.grants()?, db.recent(None)?, db.secrets()?))) {
+            Ok((mut grants, trace, mut secrets)) => {
                 for g in &mut grants {
                     g["installed"] = catalog.apps.contains(g["app"].as_str().unwrap_or_default()).into();
                 }
+                for s in &mut secrets {
+                    s["installed"] = catalog.apps.contains(s["owner"].as_str().unwrap_or_default()).into();
+                }
                 state["grants"] = grants.into();
                 state["trace"] = trace.into();
+                state["secrets"] = secrets.into();
             }
             Err(e) => {
                 state["permissions_error"] = format!("{e:#}").into();
@@ -758,6 +798,29 @@ fn asks_to_run(provider: &str, permission: &str) -> bool {
     provider == TESSELA && permission == RUN_UNCONFINED
 }
 
+/// What is asked even of an app that is trusted: running unconfined, another
+/// app's secret, a command as administrator (docs/adr/0028).
+fn always_asked(provider: &str, permission: &str) -> bool {
+    asks_to_run(provider, permission) || reaches_beyond_itself(provider, permission)
+}
+
+/// What a sandboxed app never gets, whoever would say yes: its sandbox is what
+/// keeps it to its own secrets, and to the user's privileges.
+fn reaches_beyond_itself(provider: &str, permission: &str) -> bool {
+    provider == "secrets" && matches!(permission, crate::providers::secrets::OTHER | crate::providers::secrets::ELEVATE)
+}
+
+/// Asked every time: a yes is for this one command, and no answer is kept.
+fn asked_each_time(provider: &str, permission: &str) -> bool {
+    provider == "secrets" && permission == crate::providers::secrets::ELEVATE
+}
+
+/// An app in a sandbox, by its manifest, or one that is not installed. Unlike
+/// [`confined`], a trusted app nobody approved yet is not one: it is asked.
+fn sandboxed(app: &str) -> bool {
+    Project::installed().into_iter().find(|p| p.name == app).is_none_or(|p| p.trust == Trust::Confined)
+}
+
 /// Only a confined app is asked about. The others have no containment to
 /// protect (docs/adr/0024), and what they did is still in the trace. One that says
 /// it is trusted is that only once someone agreed, and until then is asked like
@@ -788,7 +851,10 @@ fn check(broker: &Broker, ask: Ask, conn: &UnixStream) -> anyhow::Result<Verdict
     if !well_formed(&ask.scope) || ask.app.is_empty() || ask.provider.is_empty() || ask.permission.is_empty() {
         return Ok(refused("malformed"));
     }
-    if !asks_to_run(&ask.provider, &ask.permission) && !confined(broker, &ask.app)? {
+    if reaches_beyond_itself(&ask.provider, &ask.permission) && sandboxed(&ask.app) {
+        return Ok(refused("confined: its own only"));
+    }
+    if !always_asked(&ask.provider, &ask.permission) && !confined(broker, &ask.app)? {
         broker.inner.lock().unwrap().trace(&ask, "trusted");
         return Ok(Ok(()));
     }
@@ -796,7 +862,8 @@ fn check(broker: &Broker, ask: Ask, conn: &UnixStream) -> anyhow::Result<Verdict
     let (tx, rx) = bounded(1);
     let (id, start_surface) = {
         let mut b = broker.inner.lock().unwrap();
-        if let Some(allow) = b.db()?.lookup(&ask.app, &ask.provider, &ask.permission, &ask.scope)? {
+        let saved = if asked_each_time(&ask.provider, &ask.permission) { None } else { b.db()?.lookup(&ask.app, &ask.provider, &ask.permission, &ask.scope)? };
+        if let Some(allow) = saved {
             b.trace(&ask, if allow { "allowed" } else { "denied" });
             broker.publish();
             return Ok(if allow { Ok(()) } else { Err(Denial::Kept) });
@@ -962,8 +1029,11 @@ fn answer(broker: &Broker, req: &Value, conn: &Arc<UnixStream>) -> anyhow::Resul
             let mut b = broker.inner.lock().unwrap();
             let ask = b.pending.iter().find(|p| p.id == id).map(|p| p.ask.clone());
             let ask = ask.context("no such request")?;
+            let each_time = asked_each_time(&ask.provider, &ask.permission);
             let (verdict, how) = match text("decision") {
                 "once" => (Ok(()), "allowed once"),
+                "always" if each_time => (Ok(()), "allowed once"),
+                "deny" if each_time => (Err(Denial::Person), "denied by the user"),
                 "always" => {
                     b.db()?.save(&ask.app, &ask.provider, &ask.permission, &ask.scope, true)?;
                     (Ok(()), "allowed always")
@@ -986,7 +1056,9 @@ fn answer(broker: &Broker, req: &Value, conn: &Arc<UnixStream>) -> anyhow::Resul
         }
         // What is saved, without asking: how a gate learns a subscription lost its grant.
         "decided" => {
-            let saved = if asks_to_run(text("provider"), text("permission")) || confined(broker, text("app"))? {
+            let saved = if asked_each_time(text("provider"), text("permission")) {
+                None
+            } else if always_asked(text("provider"), text("permission")) || confined(broker, text("app"))? {
                 broker.inner.lock().unwrap().db()?.lookup(text("app"), text("provider"), text("permission"), text("scope"))?
             } else {
                 None
@@ -994,10 +1066,25 @@ fn answer(broker: &Broker, req: &Value, conn: &Arc<UnixStream>) -> anyhow::Resul
             json!({ "allow": saved })
         }
         // A call a gate turned away before it could ask: only the trace hears of it.
-        "refused" => {
+        // Or what came of one that was allowed (an elevation): the same line.
+        "refused" | "happened" => {
             let ask: Ask = serde_json::from_value(req.clone())?;
             let why: String = text("why").chars().take(200).collect();
             broker.inner.lock().unwrap().trace(&clipped(&ask), &why);
+            broker.publish();
+            json!({ "ok": true })
+        }
+        // The index of provider:secrets (docs/adr/0028): names, never values.
+        op @ ("secret-saved" | "secret-used" | "secret-forgotten") => {
+            let (owner, name) = (text("owner"), text("name"));
+            anyhow::ensure!(!owner.is_empty() && !name.is_empty() && owner.len() <= MAX_FIELD && name.len() <= MAX_FIELD, "a secret is an owner and a name");
+            let mut b = broker.inner.lock().unwrap();
+            let db = b.db()?;
+            match op {
+                "secret-saved" => db.secret_saved(owner, name)?,
+                "secret-used" => db.secret_used(owner, name, text("by"))?,
+                _ => db.secret_forgotten(owner, name)?,
+            }
             broker.publish();
             json!({ "ok": true })
         }
@@ -1686,6 +1773,80 @@ mod tests {
         let mut decided = ask();
         decided["op"] = "decided".into();
         assert_eq!(reply(&open(&b, decided))["allow"], false, "said before asking");
+    }
+
+    fn secret(permission: &str, scope: &str) -> Value {
+        json!({ "op": "check", "app": "no-such-app", "provider": "secrets", "method": "get",
+                "permission": permission, "title": "Secret", "scope": scope })
+    }
+
+    #[test]
+    fn a_sandboxed_app_is_never_asked_about_secrets_beyond_its_own() {
+        let b = broker("secrets-sandboxed");
+        for permission in [crate::providers::secrets::OTHER, crate::providers::secrets::ELEVATE] {
+            assert_eq!(reply(&open(&b, secret(permission, "mail/token"))), json!({ "allow": false, "why": "refused" }), "{permission}");
+        }
+        assert_eq!(waiting(&b), 0, "nobody was asked");
+        let mut i = b.inner.lock().unwrap();
+        assert_eq!(i.db().unwrap().recent(None).unwrap()[0]["decision"], "confined: its own only");
+        // Even a grant someone saved for it does not reach past its sandbox.
+        i.db().unwrap().save("no-such-app", "secrets", crate::providers::secrets::OTHER, "mail/token", true).unwrap();
+        drop(i);
+        assert_eq!(reply(&open(&b, secret(crate::providers::secrets::OTHER, "mail/token")))["why"], "refused");
+        assert!(always_asked("secrets", crate::providers::secrets::OTHER) && !always_asked("files", "files.read"));
+    }
+
+    #[test]
+    fn an_elevation_is_asked_every_time_whatever_was_answered() {
+        let b = broker("secrets-elevate");
+        let elevate = |id: u64| {
+            let (tx, rx) = bounded(1);
+            let mut ask: Ask = serde_json::from_value(secret(crate::providers::secrets::ELEVATE, "/usr/bin/true")).unwrap();
+            ask.app = "fuchico".into();
+            let waiter = Waiter { ask: ask.clone(), asked: now(), reply: tx };
+            b.inner.lock().unwrap().pending.push(Pending { id, ask, waiters: vec![waiter] });
+            rx
+        };
+        let rx = elevate(1);
+        reply(&open(&b, json!({ "op": "decide", "id": 1, "decision": "always" })));
+        assert_eq!(rx.recv().unwrap(), Ok(()));
+        let rx = elevate(2);
+        reply(&open(&b, json!({ "op": "decide", "id": 2, "decision": "deny" })));
+        assert_eq!(rx.recv().unwrap(), Err(Denial::Person));
+        let mut i = b.inner.lock().unwrap();
+        assert_eq!(i.db().unwrap().lookup("fuchico", "secrets", crate::providers::secrets::ELEVATE, "/usr/bin/true").unwrap(), None, "nothing kept");
+        assert_eq!(i.db().unwrap().recent(None).unwrap()[1]["decision"], "allowed once", "an always is a once here");
+        drop(i);
+        let mut decided = secret(crate::providers::secrets::ELEVATE, "/usr/bin/true");
+        decided["op"] = "decided".into();
+        assert_eq!(reply(&open(&b, decided))["allow"], Value::Null);
+    }
+
+    #[test]
+    fn the_secrets_index_has_names_and_use_and_never_a_value() {
+        let b = broker("secrets-index");
+        for op in [
+            json!({ "op": "secret-saved", "owner": "mail", "name": "imap" }),
+            json!({ "op": "secret-saved", "owner": "mail", "name": "smtp" }),
+            json!({ "op": "secret-used", "owner": "mail", "name": "imap", "by": "chat" }),
+        ] {
+            assert_eq!(reply(&open(&b, op)), json!({ "ok": true }));
+        }
+        b.inner.lock().unwrap().db().unwrap().save("chat", "secrets", crate::providers::secrets::OTHER, "mail/imap", true).unwrap();
+        let state = reply(&open(&b, json!({ "op": "state" })));
+        let secrets = state["secrets"].as_array().unwrap();
+        assert_eq!(secrets.len(), 2);
+        assert_eq!((secrets[0]["name"].as_str(), secrets[0]["used_by"].as_str()), (Some("imap"), Some("chat")));
+        assert_eq!(secrets[1]["used"], Value::Null, "never read");
+        assert_eq!(secrets[0]["installed"], false);
+
+        reply(&open(&b, json!({ "op": "secret-forgotten", "owner": "mail", "name": "imap" })));
+        let mut i = b.inner.lock().unwrap();
+        assert_eq!(i.db().unwrap().secrets().unwrap().len(), 1);
+        assert_eq!(i.db().unwrap().lookup("chat", "secrets", crate::providers::secrets::OTHER, "mail/imap").unwrap(), None, "saved anew, asked anew");
+        drop(i);
+        let r = reply(&open(&b, json!({ "op": "secret-saved", "owner": "", "name": "x" })));
+        assert!(r["error"].is_string(), "{r}");
     }
 
     #[test]
