@@ -88,7 +88,7 @@ const TREE_PROPS: &[PropSpec] = &[
     opt("selected", PropType::String),
     opt("size", PropType::Number),
     // The font of the items' icons, e.g. "Phosphor-Fill".
-    opt("icon_font", PropType::String),
+    opt("iconFont", PropType::String),
     opt("autofocus", PropType::Bool),
     // A branch opened or closed, by the user: { id, open }.
     opt(

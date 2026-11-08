@@ -1365,7 +1365,7 @@ impl Draw<'_> {
             items: r.props.get("items").cloned().unwrap_or(Value::Null),
             selected: p.str("selected"),
             size: p.f32("size").unwrap_or(13.0),
-            icon_font: p.str("icon_font").map(SharedString::from),
+            icon_font: p.str("iconFont").map(SharedString::from),
             autofocus: p.bool("autofocus"),
             palette: tree_el::Palette {
                 text: m.token_or("text", 0xbfbdb6),

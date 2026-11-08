@@ -23,7 +23,7 @@ pub const TYPE_AHEAD_RESET: Duration = Duration::from_millis(700);
 pub struct Item {
     pub id: String,
     pub label: String,
-    /// A glyph drawn before the label (in the tree's `icon_font`).
+    /// A glyph drawn before the label (in the tree's `iconFont`).
     pub icon: Option<String>,
     /// Dim text after the label.
     pub detail: Option<String>,

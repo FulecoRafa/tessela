@@ -1,11 +1,13 @@
-// The window: places on the left, the current folder on the right. A click
-// selects, a second one opens; the arrow goes up. Mouse only for now.
+// The window: places on the left, the current folder on the right as a tree.
+// A folder opens in place and is listed when it does; a file opens with a
+// second click or Enter. The keys are the tree's: arrows, Enter, typing a name.
 
 import { ActionButton } from "@tessela/kit/components/ActionButton";
 import { Icon } from "@tessela/kit/components/Icon";
 import { ListRow } from "@tessela/kit/components/ListRow";
 import type { Failure } from "@tessela/kit/lib/failure";
 import { shown } from "@tessela/kit/lib/format";
+import { glyphs } from "@tessela/kit/lib/glyphs";
 import * as files from "./data/files";
 import type { Entry, Listing } from "./data/files";
 
@@ -14,10 +16,13 @@ const last = shared("folder", "~", { store: true });
 const current = signal(last.peek());
 const selected = signal("");
 const listing = signal<Listing>({ state: "loading" });
+// The folders opened in the tree, as they were listed.
+const inside = signal<Record<string, Listing>>({});
 
 function go(path: string) {
   current.set(path);
   selected.set("");
+  inside.set({});
   listing.set({ state: "loading" });
   files.list(path, (l) => {
     // A newer folder may have been asked for meanwhile.
@@ -60,17 +65,61 @@ function size(bytes: number): string {
   return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
 }
 
-function Row({ entry }: { entry: Entry }) {
-  const activate = () => (entry.dir ? go(entry.path) : files.open(entry.path, failed));
+// Listed once, the first time it opens; closing and opening again shows the
+// same listing. Going to another folder forgets them.
+function opened({ id, open }: { id: string; open: boolean }) {
+  if (!open || inside.peek()[id]) return;
+  const at = current.peek();
+  inside.set({ ...inside.peek(), [id]: { state: "loading" } });
+  files.list(id, (l) => {
+    if (current() !== at) return;
+    inside.set({ ...inside.peek(), [id]: l });
+  });
+}
+
+interface Item {
+  id: string;
+  label: string;
+  icon?: string;
+  detail?: string;
+  branch?: boolean;
+  children?: Item[];
+}
+
+// A folder's rows say what became of its listing while it is not ready.
+function items(entries: Entry[], sizes: boolean): Item[] {
+  const all = inside();
+  return entries.map((e) => {
+    if (!e.dir) {
+      return { id: e.path, label: shown(e.name), icon: glyphs.file, detail: sizes ? size(e.size) : undefined };
+    }
+    const l = all[e.path];
+    const children =
+      l?.state === "ready"
+        ? items(l.entries, sizes)
+        : l?.state === "failed"
+          ? [{ id: `${e.path}\0failed`, label: l.failure.title }]
+          : l
+            ? [{ id: `${e.path}\0loading`, label: "Carregando…" }]
+            : undefined;
+    return { id: e.path, label: shown(e.name), icon: glyphs.folder, branch: true, children };
+  });
+}
+
+function Rows({ path, entries }: { path: string; entries: Entry[] }) {
   return (
-    <ListRow
-      title={shown(entry.name)}
-      icon={entry.dir ? "folder" : "file"}
-      trailing={() => (entry.dir || !showSizes() ? "" : size(entry.size))}
-      height={36}
-      selected={() => selected() === entry.path}
-      onClick={() => (selected() === entry.path ? activate() : selected.set(entry.path))}
-    />
+    <Box grow direction="column" padding={8}>
+      <Tree
+        key={path}
+        items={() => items(entries, showSizes())}
+        selected={selected}
+        iconFont="Phosphor-Fill"
+        autofocus
+        onSelect={({ id }: { id: string }) => selected.set(id)}
+        onToggle={opened}
+        onOpen={({ id }: { id: string }) => !id.includes("\0") && files.open(id, failed)}
+      />
+    </Box>
   );
 }
 
@@ -115,11 +164,7 @@ function Folder() {
         return l.entries.length === 0 ? (
           <Message icon="folder-open" text="Pasta vazia" />
         ) : (
-          <Box grow scroll direction="column" gap={2} padding={8}>
-            {l.entries.map((entry) => (
-              <Row key={entry.path} entry={entry} />
-            ))}
-          </Box>
+          <Rows path={l.path} entries={l.entries} />
         );
     }
   };
