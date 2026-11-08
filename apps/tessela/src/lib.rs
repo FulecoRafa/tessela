@@ -36,6 +36,7 @@ mod intents;
 mod nested;
 mod gate;
 mod outside;
+mod peer;
 mod plugins;
 mod project;
 mod providers;

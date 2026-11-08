@@ -82,6 +82,9 @@ pub struct Project {
     pub plugins: BTreeMap<String, PluginConfig>,
     #[serde(default)]
     pub provider: Option<ProviderConfig>,
+    /// An app with a binary of its own, outside the runner (docs/adr/0027).
+    #[serde(default)]
+    pub native: Option<NativeConfig>,
     #[serde(default)]
     pub imports: BTreeMap<String, PathBuf>,
     #[serde(default)]
@@ -194,6 +197,19 @@ pub struct PluginConfig {
     /// Its own sandbox, when it is the `[provider]` of a confined app.
     #[serde(skip)]
     pub sandbox: Option<crate::confine::PluginRules>,
+}
+
+/// `[native]`: the executable that is this app when it runs by itself
+/// (docs/adr/0027). The broker knows it by this file when it connects, and
+/// `tessela open` starts it with a connection of its own.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeConfig {
+    /// Absolute, or relative to the project. Resolved when the manifest loads.
+    pub binary: PathBuf,
+    /// What `tessela open` passes it, before the arguments it was given.
+    #[serde(default)]
+    pub args: Vec<String>,
 }
 
 /// What a plugin's guest may ask of it, and which permission each thing needs
@@ -468,6 +484,15 @@ impl Project {
         if let Some(provider) = &p.provider {
             provider.check(&p.plugins)?;
         }
+        if let Some(native) = &mut p.native {
+            // Its code runs as the user's, wherever it was started from: nothing to confine.
+            anyhow::ensure!(
+                p.trust != Trust::Confined,
+                "[native]: an app with a binary of its own runs outside any sandbox, so it says trust = \"trusted\""
+            );
+            anyhow::ensure!(!native.binary.as_os_str().is_empty(), "[native]: binary is empty");
+            native.binary = root.join(&native.binary);
+        }
         if p.trust == Trust::Confined {
             // Only one that answers to the broker: the others have no gate.
             let gated = |(name, c): (&String, &PluginConfig)| {
@@ -662,6 +687,13 @@ impl Project {
             .chain(bundled)
             .filter_map(|d| d.canonicalize().ok())
             .collect()
+    }
+
+    /// The file the kernel names for this app's process, when it has `[native]`:
+    /// what a binary that connects to the broker is compared with. Links are
+    /// followed, as the kernel does; one not there yet is nobody's.
+    pub fn native_binary(&self) -> Option<PathBuf> {
+        self.native.as_ref()?.binary.canonicalize().ok()
     }
 
     /// Replaces the surfaces with this one widget, for `--widget`.
@@ -962,6 +994,18 @@ mod tests {
             "name = \"p\"\ntrust = \"trusted\"\n[surfaces]\n[plugins.a]\ncommand = [\"a\"]\nservices = [\"../x\"]\n",
         );
         assert!(bad.is_err());
+    }
+
+    #[test]
+    fn a_native_app_runs_outside_any_sandbox() {
+        let ok = project("name = \"n\"\ntrust = \"trusted\"\n[surfaces]\n[native]\nbinary = \"bin/n\"\nargs = [\"--x\"]\n").unwrap();
+        let native = ok.native.as_ref().unwrap();
+        assert!(native.binary.is_absolute() && native.binary.ends_with("bin/n"));
+        assert_eq!(native.args, ["--x"]);
+        assert_eq!(ok.native_binary(), None, "no such file yet");
+        let confined = project("name = \"n\"\ntrust = \"confined\"\n[surfaces]\n[native]\nbinary = \"bin/n\"\n");
+        assert!(confined.unwrap_err().to_string().contains("outside any sandbox"));
+        assert!(project("name = \"n\"\ntrust = \"trusted\"\n[surfaces]\n[native]\nbinary = \"\"\n").is_err());
     }
 
     #[test]

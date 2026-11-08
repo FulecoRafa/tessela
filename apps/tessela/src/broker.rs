@@ -1001,8 +1001,200 @@ fn answer(broker: &Broker, req: &Value, conn: &Arc<UnixStream>) -> anyhow::Resul
             broker.publish();
             json!({ "ok": true })
         }
+        // A native app that connected by itself (docs/adr/0027): it is the
+        // installed app whose binary the kernel says it runs, or none.
+        "hello" => {
+            let binary = crate::peer::binary(conn).context("cannot tell which binary connected")?;
+            let app = native_app(Project::installed(), &binary)?;
+            session(broker, conn, app, "peer")?;
+            return Ok(None);
+        }
+        // `tessela open`, handing this connection to the app it is about to exec.
+        "adopt" => {
+            let ours = std::env::current_exe().ok().and_then(|e| e.canonicalize().ok());
+            anyhow::ensure!(
+                ours.is_some() && crate::peer::binary(conn) == ours,
+                "only tessela itself hands a connection to an app it starts"
+            );
+            let installed = Project::installed();
+            let app = installed.into_iter().find(|p| p.name == text("app") && p.native.is_some());
+            let app = app.with_context(|| format!("no installed app '{}' has [native]", text("app")))?;
+            session(broker, conn, app, "launched")?;
+            return Ok(None);
+        }
         other => anyhow::bail!("unknown op '{other}'"),
     }))
+}
+
+/// The installed app that is `binary`. Two that claim one file are refused:
+/// the broker cannot tell which of them is calling.
+fn native_app(installed: Vec<Project>, binary: &Path) -> anyhow::Result<Project> {
+    let mut found: Vec<Project> = installed.into_iter().filter(|p| p.native_binary().as_deref() == Some(binary)).collect();
+    match found.len() {
+        0 => anyhow::bail!("no installed app has [native] binary = \"{}\"", binary.display()),
+        1 => Ok(found.remove(0)),
+        _ => anyhow::bail!("{} and {} both say they are {}", found[0].name, found[1].name, binary.display()),
+    }
+}
+
+/// Official providers a native app may have started for it: the ones a
+/// surface of its trust could ask for.
+fn may_attach(app: &Project, provider: &str) -> bool {
+    crate::providers::official(provider) && (provider != "permissions" || app.trust == Trust::System)
+}
+
+/// Where the providers started for a native app put their sockets: beside the
+/// runner's, not among them, so that both can run.
+pub fn native_services(app: &Project) -> PathBuf {
+    app.runtime_dir().join("native")
+}
+
+/// What a session answers first, and to `who`.
+fn greeting(broker: &Broker, app: &Project, how: &str) -> anyhow::Result<Value> {
+    let trust = match app.trust {
+        Trust::System => "system",
+        Trust::Trusted => "trusted",
+        Trust::Confined => "confined",
+    };
+    Ok(json!({ "app": app.name, "id": app.id, "trust": trust, "approved": !confined(broker, &app.name)?, "how": how,
+               "services": native_services(app) }))
+}
+
+/// Providers started for one session, stopped when it ends.
+#[derive(Default)]
+struct Started(Vec<(String, Child)>);
+
+impl Drop for Started {
+    fn drop(&mut self) {
+        for (_, child) in &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// How long a provider started for a session has to bind its socket.
+const PROVIDER_UP_WITHIN: Duration = Duration::from_secs(5);
+
+fn attach(app: &Project, started: &mut Started, provider: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(valid_provider(provider) && may_attach(app, provider), "{} cannot have provider:{provider}", app.name);
+    let dir = native_services(app);
+    let sock = dir.join(format!("{provider}.sock"));
+    let live = |s: &mut Started| s.0.iter_mut().any(|(n, c)| n == provider && matches!(c.try_wait(), Ok(None)));
+    // Served already: by this session, or by another of the same app.
+    if live(started) || UnixStream::connect(&sock).is_ok() {
+        return Ok(());
+    }
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+    }
+    let mut c = Command::new(std::env::current_exe()?);
+    c.args(["provider", provider])
+        .env("TESSELA_APP", &app.name)
+        .env("TESSELA_SERVICES_DIR", &dir)
+        .env("MARATHON_SERVICES_DIR", &dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(log_file());
+    let mut child = c.spawn().with_context(|| format!("starting provider:{provider}"))?;
+    let deadline = Instant::now() + PROVIDER_UP_WITHIN;
+    while UnixStream::connect(&sock).is_err() {
+        if let Ok(Some(status)) = child.try_wait() {
+            anyhow::bail!("provider:{provider} ended: {status}");
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("provider:{provider} did not listen within {}s", PROVIDER_UP_WITHIN.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    started.0.retain(|(n, _)| n != provider);
+    started.0.push((provider.to_string(), child));
+    Ok(())
+}
+
+fn valid_provider(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// A connection that is one native app: every request on it is that app's,
+/// whatever its fields say. Line JSON, one answer per request, until it closes:
+/// `{"op":"who"}`, `{"op":"check", ...}` (the app is the session's),
+/// `{"op":"attach","providers":[...]}` (started under its name, in
+/// `services`, and stopped with the session), `{"op":"trace"}`.
+fn session(broker: &Broker, conn: &Arc<UnixStream>, app: Project, how: &str) -> anyhow::Result<()> {
+    let first = greeting(broker, &app, how)?;
+    log::info!("broker: {} connected ({how})", app.name);
+    (&**conn).write_all(format!("{first}\n").as_bytes())?;
+    let _ = conn.set_read_timeout(None);
+    let mut started = Started::default();
+    let mut reader = BufReader::new(&**conn);
+    loop {
+        let mut line = String::new();
+        match (&mut reader).take(MAX_REQUEST).read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) if !line.ends_with('\n') => break,
+            Ok(_) => {}
+        }
+        let reply = serde_json::from_str::<Value>(&line).map_err(anyhow::Error::from).and_then(|req| {
+            let text = |k: &str| req[k].as_str().unwrap_or_default();
+            Ok(match text("op") {
+                "who" => greeting(broker, &app, how)?,
+                "check" => {
+                    let mut ask: Ask = serde_json::from_value(req.clone())?;
+                    ask.app = app.name.clone();
+                    let verdict = check(broker, ask, conn)?;
+                    json!({ "allow": verdict.is_ok(), "why": verdict.err().map(Denial::code) })
+                }
+                "attach" => {
+                    let asked = req["providers"].as_array().context("attach takes providers: [names]")?;
+                    for p in asked {
+                        attach(&app, &mut started, p.as_str().unwrap_or_default())?;
+                    }
+                    json!({ "services": native_services(&app) })
+                }
+                "trace" => {
+                    let mut b = broker.inner.lock().unwrap();
+                    json!({ "trace": b.db()?.recent(Some(&app.name))? })
+                }
+                other => anyhow::bail!("unknown op '{other}' for a native app"),
+            })
+        });
+        let reply = reply.unwrap_or_else(|e| json!({ "error": format!("{e:#}") }));
+        if writeln!(&**conn, "{reply}").is_err() {
+            break;
+        }
+    }
+    log::info!("broker: {} left", app.name);
+    Ok(())
+}
+
+/// For `tessela open`: a session for `app`, to be inherited by its binary.
+/// The greeting is read here; the app asks `who` to learn it again.
+pub fn adopt(app: &str) -> Result<(UnixStream, Value), String> {
+    let conn = connect().map_err(|e| format!("broker: {e}"))?;
+    let _ = conn.set_read_timeout(Some(REPLY_WITHIN));
+    let signed = with_token(&json!({ "op": "adopt", "app": app })).map_err(|e| format!("broker: its token: {e}"))?;
+    writeln!(&conn, "{signed}").map_err(|e| format!("broker: {e}"))?;
+    // One byte at a time: what comes after the greeting is the app's to read.
+    let mut line = Vec::new();
+    let mut byte = [0u8];
+    while line.len() < MAX_REPLY as usize {
+        match (&conn).read(&mut byte) {
+            Ok(1) if byte[0] == b'\n' => break,
+            Ok(1) => line.push(byte[0]),
+            Ok(_) => return Err("broker: it closed the connection without answering".into()),
+            Err(e) => return Err(format!("broker: {e}")),
+        }
+    }
+    let v: Value = serde_json::from_slice(&line).map_err(|e| format!("broker: {e}"))?;
+    if let Some(e) = v["error"].as_str() {
+        return Err(e.to_string());
+    }
+    let _ = conn.set_read_timeout(None);
+    Ok((conn, v))
 }
 
 fn serve_conn(broker: Arc<Broker>, conn: UnixStream) {
@@ -1907,5 +2099,87 @@ mod tests {
         assert!(row("list")["waited"].as_i64().unwrap() >= 5000);
         let open = row("open")["waited"].as_i64().unwrap();
         assert!((1000..5000).contains(&open));
+    }
+
+    /// An installed app whose `[native] binary` is this test binary.
+    fn native(dir: &Path, name: &str) -> Project {
+        let root = dir.join(name);
+        std::fs::create_dir_all(&root).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        std::fs::write(
+            root.join("tessela.toml"),
+            format!("name = \"{name}\"\ntrust = \"trusted\"\n[surfaces]\n[native]\nbinary = {:?}\n", exe.display().to_string()),
+        )
+        .unwrap();
+        Project::load(&root).unwrap()
+    }
+
+    /// A session for `app`, served as `hello` or `adopt` would, and its greeting.
+    fn session_for(b: &Arc<Broker>, app: Project) -> (UnixStream, BufReader<UnixStream>, Value) {
+        let (mine, theirs) = UnixStream::pair().unwrap();
+        let b = b.clone();
+        std::thread::spawn(move || session(&b, &Arc::new(theirs), app, "peer"));
+        let mut lines = BufReader::new(mine.try_clone().unwrap());
+        let greeting = next(&mut lines);
+        (mine, lines, greeting)
+    }
+
+    fn next(lines: &mut BufReader<UnixStream>) -> Value {
+        let mut line = String::new();
+        lines.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    #[test]
+    fn a_native_app_is_the_one_whose_binary_connected() {
+        let dir = self::dir("native-which");
+        let exe = std::env::current_exe().unwrap().canonicalize().unwrap();
+        assert_eq!(native_app(vec![native(&dir, "a")], &exe).unwrap().name, "a");
+        let both = native_app(vec![native(&dir, "a"), native(&dir, "b")], &exe).unwrap_err().to_string();
+        assert!(both.contains("both say they are"), "{both}");
+        let none = native_app(vec![], &exe).unwrap_err().to_string();
+        assert!(none.contains("no installed app"), "{none}");
+    }
+
+    #[test]
+    fn a_session_is_one_app_whatever_its_requests_say() {
+        let b = broker("native-session");
+        b.inner.lock().unwrap().answer_within = Duration::from_millis(200);
+        let app = native(&self::dir("native-session-apps"), "fuchico");
+        let (conn, mut lines, greeting) = session_for(&b, app);
+        assert_eq!(greeting["app"], "fuchico");
+        assert_eq!(greeting["trust"], "trusted");
+        assert_eq!(greeting["approved"], false, "nobody let it run yet");
+        assert_eq!(greeting["how"], "peer");
+
+        writeln!(&conn, "{}", json!({ "op": "who" })).unwrap();
+        assert_eq!(next(&mut lines), greeting);
+
+        // It asks as itself: the app it names is not the one asked about.
+        let mut q = question();
+        q["app"] = json!("someone-else");
+        writeln!(&conn, "{q}").unwrap();
+        assert_eq!(next(&mut lines), json!({ "allow": false, "why": "unanswered" }));
+        writeln!(&conn, "{}", json!({ "op": "trace" })).unwrap();
+        let trace = next(&mut lines)["trace"].as_array().unwrap().clone();
+        assert!(!trace.is_empty() && trace.iter().all(|row| row["app"] == "fuchico"), "{trace:?}");
+
+        for (provider, why) in [("notes", "not official"), ("permissions", "system only"), ("../x", "not a name")] {
+            writeln!(&conn, "{}", json!({ "op": "attach", "providers": [provider] })).unwrap();
+            let r = next(&mut lines);
+            assert!(r["error"].as_str().unwrap().contains("cannot have"), "{provider} ({why}): {r}");
+        }
+        writeln!(&conn, "{}", json!({ "op": "grant", "app": "fuchico" })).unwrap();
+        assert!(next(&mut lines)["error"].as_str().unwrap().contains("unknown op"));
+    }
+
+    #[test]
+    fn only_tessela_hands_a_connection_on() {
+        // The test binary is the broker here, so what connects is tessela itself:
+        // the app it names must still be installed, with [native].
+        let b = broker("adopt");
+        let conn = open(&b, json!({ "op": "adopt", "app": "no-such-app-anywhere" }));
+        let r = reply(&conn);
+        assert!(r["error"].as_str().unwrap().contains("has [native]"), "{r}");
     }
 }
