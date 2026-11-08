@@ -1,6 +1,8 @@
-//! `Input`, drawn: the editing model of [`tessela_view::edit`] with pixels,
-//! the platform's text input and the host's clipboard around it
-//! (docs/adr/0025).
+//! `Input` and `TextArea`, drawn: the editing model of [`tessela_view::edit`]
+//! with pixels, the platform's text input and the host's clipboard around it
+//! (docs/adr/0025, docs/adr/0026). The two share everything but the element
+//! that draws the text: a line that scrolls sideways, or rows that wrap and
+//! scroll down ([`crate::area`]).
 //!
 //! Typed text does not come from key events. A key that produces text is left
 //! alone, and the platform hands it to the [`InputHandler`] registered while
@@ -14,21 +16,32 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
+use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, Bounds, ClipboardItem, ContentMask, DispatchPhase, Element, ElementId,
-    FocusHandle, GlobalElementId, Hsla, InputHandler, InspectorElementId, InteractiveElement,
-    IntoElement, KeyDownEvent, Keystroke, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Point, ShapedLine, SharedString, Size, Style, Styled,
-    TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, div, fill, point, px, size,
+    AnyElement, App, AvailableSpace, Bounds, ClipboardItem, ContentMask, DispatchPhase, Element,
+    ElementId, FocusHandle, GlobalElementId, Hsla, InputHandler, InspectorElementId,
+    InteractiveElement, IntoElement, KeyDownEvent, Keystroke, LayoutId, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, ScrollWheelEvent,
+    ShapedLine, SharedString, Size, Style, Styled, Task, TextAlign, TextRun, UTF16Selection,
+    UnderlineStyle, Window, div, fill, point, px, size,
 };
 use serde_json::json;
 use tessela_host::UiEvent;
-use tessela_view::edit::{self, Command, Field, Mods};
+use tessela_view::edit::{self, Command, Field, Mods, Motion, Unit};
 use tessela_view::{Handler, NodeId};
 
+use crate::area::AreaLayout;
+
 const CARET_WIDTH: f32 = 1.5;
+
+/// How long the caret stays on, then off. It is on again after every key.
+pub(crate) const BLINK: Duration = Duration::from_millis(500);
+
+/// The line height of a text area, in ems: rows have to be counted before
+/// anything is laid out.
+const AREA_LINE: f32 = 1.4;
 
 /// Everything being edited, by node. Lives in the model, so it survives
 /// re-renders; dropped with the node.
@@ -39,15 +52,39 @@ pub(crate) struct InputState {
     focus: FocusHandle,
     /// The line last painted and where, to turn pixels into offsets.
     line: Option<ShapedLine>,
+    /// The rows last painted, in a text area.
+    area: Option<Rc<AreaLayout>>,
     bounds: Option<Bounds<Pixels>>,
     /// How far the line is scrolled left, to keep the caret in view.
     scroll: Pixels,
-    /// The left button went down here and is extending the selection.
-    selecting: bool,
+    /// How far a text area is scrolled down.
+    scroll_y: Pixels,
+    /// Scroll a text area to the caret when it is next drawn: after the user
+    /// typed, moved or clicked, not after the wheel or the guest.
+    follow: bool,
+    /// The left button went down here, selecting by this unit from this
+    /// range, and is extending the selection.
+    selecting: Option<(Unit, Range<usize>)>,
+    /// Where up and down started, across the rows of a text area.
+    goal_x: Option<Pixels>,
+    /// The caret is on for [`BLINK`] from here, then off as long, and so on.
+    blink_from: Instant,
+    /// What redraws the caret while it blinks; it stops when focus goes.
+    blink: Option<Task<()>>,
+    blinking: bool,
     secret: bool,
 }
 
 impl InputState {
+    /// Whether the caret is drawn now.
+    fn caret_on(&self, now: Instant) -> bool {
+        let n = now.saturating_duration_since(self.blink_from).as_millis() / BLINK.as_millis();
+        n % 2 == 0
+    }
+
+    fn lines(&self) -> bool {
+        self.field.edit.lines()
+    }
     /// Where an offset of the text is in the line as drawn.
     fn drawn(&self, at: usize) -> usize {
         if self.secret {
@@ -61,14 +98,80 @@ impl InputState {
     fn display(&self) -> String {
         if self.secret {
             self.field.edit.masked()
+        } else if self.lines() {
+            // A tab is drawn as a space: the same length, so offsets hold.
+            self.field.edit.text().replace('\t', " ")
         } else {
             self.field.edit.text().to_string()
+        }
+    }
+
+    /// The runs that draw [`Self::display`]: what is being composed is
+    /// underlined, as everywhere.
+    fn runs(&self, text_len: usize, run: TextRun) -> Vec<TextRun> {
+        let color = run.color;
+        let runs = match self.field.edit.marked() {
+            Some(m) => {
+                let (start, end) = (self.drawn(m.start), self.drawn(m.end));
+                vec![
+                    TextRun {
+                        len: start,
+                        ..run.clone()
+                    },
+                    TextRun {
+                        len: end - start,
+                        underline: Some(UnderlineStyle {
+                            color: Some(color),
+                            thickness: px(1.0),
+                            wavy: false,
+                        }),
+                        ..run.clone()
+                    },
+                    TextRun {
+                        len: text_len - end,
+                        ..run
+                    },
+                ]
+            }
+            None => vec![TextRun {
+                len: text_len,
+                ..run
+            }],
+        };
+        runs.into_iter().filter(|r| r.len > 0).collect()
+    }
+
+    /// The rows of a text area as `delta` moved the caret: the row above or
+    /// below, at the x up and down started from.
+    fn row_by(&mut self, delta: Pixels) -> Option<usize> {
+        let area = self.area.clone()?;
+        let caret = area.position(self.field.edit.caret());
+        let x = *self.goal_x.get_or_insert(caret.x);
+        let y = caret.y + area.line_height() / 2. + delta;
+        Some(if y < px(0.) {
+            0
+        } else if y >= area.height() {
+            self.field.edit.text().len()
+        } else {
+            area.index_at(point(x, y))
+        })
+    }
+
+    /// The most a text area scrolls: its last row at the bottom.
+    fn max_scroll_y(&self) -> Pixels {
+        match (&self.area, self.bounds) {
+            (Some(area), Some(bounds)) => (area.height() - bounds.size.height).max(px(0.)),
+            _ => px(0.),
         }
     }
 
     /// The offset of the text under a window position. Off either end of the
     /// field is the end of the text on that side.
     fn offset_at(&self, position: Point<Pixels>) -> usize {
+        if let (Some(area), Some(bounds)) = (&self.area, self.bounds) {
+            let local = position - bounds.origin + point(px(0.), self.scroll_y);
+            return area.index_at(local);
+        }
         let (Some(line), Some(bounds)) = (&self.line, self.bounds) else {
             return self.field.edit.text().len();
         };
@@ -97,6 +200,9 @@ pub(crate) struct Props {
     pub placeholder_color: Hsla,
     pub caret: Hsla,
     pub autofocus: bool,
+    /// A `TextArea`: lines of text, at least `rows` of them tall.
+    pub lines: bool,
+    pub rows: usize,
     pub on_change: Option<Handler>,
     pub on_submit: Option<Handler>,
     pub on_key: Option<Handler>,
@@ -111,9 +217,15 @@ struct Guest {
 }
 
 impl Guest {
-    /// Tells the guest if the value changed, and redraws.
-    fn edited(&self, state: &Rc<RefCell<InputState>>, window: &mut Window) {
-        let change = state.borrow_mut().field.take_change();
+    /// Tells the guest if the value changed, and redraws, with the caret on
+    /// and in view.
+    fn edited(&self, state: &Rc<RefCell<InputState>>, window: &mut Window, cx: &App) {
+        let change = {
+            let mut s = state.borrow_mut();
+            s.blink_from = cx.background_executor().now();
+            s.follow = true;
+            s.field.take_change()
+        };
         if let (Some(value), Some(h)) = (change, &self.on_change) {
             (self.send)(UiEvent::new(h.clone(), json!({ "value": value })));
         }
@@ -132,14 +244,26 @@ pub(crate) fn input(inputs: &Inputs, p: Props, window: &mut Window, cx: &mut App
                 let focus = focus.clone();
                 window.defer(cx, move |window, cx| window.focus(&focus, cx));
             }
+            let value = p.value.as_deref().unwrap_or_default();
             Rc::new(RefCell::new(InputState {
-                field: Field::new(p.value.as_deref().unwrap_or_default()),
+                field: if p.lines {
+                    Field::multiline(value)
+                } else {
+                    Field::new(value)
+                },
                 focus,
                 line: None,
+                area: None,
                 bounds: None,
                 scroll: px(0.),
-                selecting: false,
-                secret: p.secret,
+                scroll_y: px(0.),
+                follow: false,
+                selecting: None,
+                goal_x: None,
+                blink_from: cx.background_executor().now(),
+                blink: None,
+                blinking: false,
+                secret: p.secret && !p.lines,
             }))
         })
         .clone();
@@ -151,7 +275,7 @@ pub(crate) fn input(inputs: &Inputs, p: Props, window: &mut Window, cx: &mut App
     let focused = focus.is_focused(window);
     {
         let mut s = state.borrow_mut();
-        s.secret = p.secret;
+        s.secret = p.secret && !s.lines();
         // Focus went while composing: what was composed is what was typed.
         if !focused && s.field.edit.marked().is_some() {
             s.field.edit.unmark();
@@ -159,8 +283,15 @@ pub(crate) fn input(inputs: &Inputs, p: Props, window: &mut Window, cx: &mut App
                 (p.send)(UiEvent::new(h.clone(), json!({ "value": value })));
             }
         }
-        if let Some(value) = &p.value {
-            s.field.reconcile(value, focused);
+        if let Some(value) = &p.value
+            && s.field.reconcile(value, focused)
+        {
+            // Another text: from its top, unless the user is in it.
+            if focused {
+                s.follow = true;
+            } else {
+                s.scroll_y = px(0.);
+            }
         }
     }
     let empty = state.borrow().field.edit.text().is_empty();
@@ -169,6 +300,14 @@ pub(crate) fn input(inputs: &Inputs, p: Props, window: &mut Window, cx: &mut App
             .text_color(p.placeholder_color)
             .child(p.placeholder.clone())
             .into_any_element()
+    } else if p.lines {
+        AreaText {
+            state: state.clone(),
+            guest: guest.clone(),
+            color: p.color,
+            caret: p.caret,
+        }
+        .into_any_element()
     } else {
         FieldText {
             state: state.clone(),
@@ -178,20 +317,43 @@ pub(crate) fn input(inputs: &Inputs, p: Props, window: &mut Window, cx: &mut App
         }
         .into_any_element()
     };
-    let (on_press, on_keys) = (state.clone(), state);
+    let (on_press, on_keys, on_wheel) = (state.clone(), state.clone(), state);
     let press_guest = guest.clone();
     let on_submit = p.on_submit;
     let on_key = p.on_key;
     let keys_guest = guest.clone();
-    div()
+    let lines = p.lines;
+    let el = div()
         .id(p.element_id)
         .track_focus(&focus)
         .flex_grow(1.0)
         .min_w(px(20.0))
         .text_size(px(p.size))
-        .whitespace_nowrap()
         .overflow_hidden()
-        .cursor_text()
+        .cursor_text();
+    let el = if lines {
+        let line = p.size * AREA_LINE;
+        el.w_full()
+            .flex()
+            .flex_col()
+            .line_height(px(line))
+            .min_h(px(line * p.rows.max(1) as f32))
+            .on_scroll_wheel(move |e: &ScrollWheelEvent, window, cx| {
+                let mut s = on_wheel.borrow_mut();
+                let dy = e.delta.pixel_delta(window.line_height()).y;
+                let to = (s.scroll_y - dy).clamp(px(0.), s.max_scroll_y());
+                // At the end, the wheel goes on to whatever scrolls around.
+                if to != s.scroll_y {
+                    s.scroll_y = to;
+                    s.follow = false;
+                    window.refresh();
+                    cx.stop_propagation();
+                }
+            })
+    } else {
+        el.whitespace_nowrap()
+    };
+    el
         // A press in a field is the field's: it does not start the drag of a
         // `Box` around it, nor click one.
         .on_mouse_down(MouseButton::Left, move |e, window, cx| {
@@ -200,7 +362,7 @@ pub(crate) fn input(inputs: &Inputs, p: Props, window: &mut Window, cx: &mut App
         })
         .on_key_down(move |e: &KeyDownEvent, window, cx| {
             let ks = &e.keystroke;
-            let command = edit::command(&ks.key, mods(ks));
+            let command = edit::command(&ks.key, mods(ks), lines);
             // Text takes the platform's path to the handler: leave the key be.
             if command == Command::Type {
                 return;
@@ -208,6 +370,10 @@ pub(crate) fn input(inputs: &Inputs, p: Props, window: &mut Window, cx: &mut App
             cx.stop_propagation();
             let guest = &keys_guest;
             let state = &on_keys;
+            let vertical = matches!(command, Command::Move { motion, .. } if motion.vertical());
+            if !vertical {
+                state.borrow_mut().goal_x = None;
+            }
             let to_guest = |window: &mut Window, cx: &mut App| match &on_key {
                 Some(h) => {
                     let value = {
@@ -225,16 +391,56 @@ pub(crate) fn input(inputs: &Inputs, p: Props, window: &mut Window, cx: &mut App
                 Command::Type => {}
                 Command::Guest => to_guest(window, cx),
                 Command::Move { motion, extend } => {
-                    state.borrow_mut().field.edit.go(motion, extend);
-                    guest.edited(state, window);
+                    let mut s = state.borrow_mut();
+                    // Up and down in a text area go by the rows drawn, which
+                    // the model does not know of.
+                    let page = s.bounds.map_or(px(0.), |b| b.size.height);
+                    let lh = window.line_height();
+                    let delta = match motion {
+                        Motion::Up => Some(-lh),
+                        Motion::Down => Some(lh),
+                        Motion::PageUp => Some(-(page - lh).max(lh)),
+                        Motion::PageDown => Some((page - lh).max(lh)),
+                        _ => None,
+                    };
+                    match delta.and_then(|d| Some((d, s.row_by(d)?))) {
+                        Some((d, at)) => {
+                            s.field.edit.unmark();
+                            s.field.edit.place(at, extend);
+                            if matches!(motion, Motion::PageUp | Motion::PageDown) {
+                                s.scroll_y = (s.scroll_y + d).clamp(px(0.), s.max_scroll_y());
+                            }
+                        }
+                        None => s.field.edit.go(motion, extend),
+                    }
+                    drop(s);
+                    guest.edited(state, window, cx);
                 }
                 Command::Delete(motion) => {
                     state.borrow_mut().field.edit.delete(motion);
-                    guest.edited(state, window);
+                    guest.edited(state, window, cx);
                 }
                 Command::SelectAll => {
                     state.borrow_mut().field.edit.select_all();
-                    guest.edited(state, window);
+                    guest.edited(state, window, cx);
+                }
+                Command::Undo | Command::Redo => {
+                    let done = {
+                        let edit = &mut state.borrow_mut().field.edit;
+                        if command == Command::Undo {
+                            edit.undo()
+                        } else {
+                            edit.redo()
+                        }
+                    };
+                    if !done {
+                        return to_guest(window, cx);
+                    }
+                    guest.edited(state, window, cx);
+                }
+                Command::Newline => {
+                    state.borrow_mut().field.edit.insert("\n");
+                    guest.edited(state, window, cx);
                 }
                 Command::Copy | Command::Cut => {
                     let copied = {
@@ -246,24 +452,21 @@ pub(crate) fn input(inputs: &Inputs, p: Props, window: &mut Window, cx: &mut App
                     };
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                     if command == Command::Cut {
-                        state.borrow_mut().field.edit.insert("");
-                        guest.edited(state, window);
+                        state.borrow_mut().field.edit.paste("");
+                        guest.edited(state, window, cx);
                     }
                 }
                 Command::Paste => {
                     let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else {
                         return to_guest(window, cx);
                     };
-                    state
-                        .borrow_mut()
-                        .field
-                        .edit
-                        .insert(edit::first_line(&text));
-                    guest.edited(state, window);
+                    let text = if lines { &text } else { edit::first_line(&text) };
+                    state.borrow_mut().field.edit.paste(text);
+                    guest.edited(state, window, cx);
                 }
                 Command::Submit => {
                     state.borrow_mut().field.edit.unmark();
-                    guest.edited(state, window);
+                    guest.edited(state, window, cx);
                     if let Some(h) = &on_submit {
                         let mut s = state.borrow_mut();
                         s.field.asked();
@@ -277,9 +480,10 @@ pub(crate) fn input(inputs: &Inputs, p: Props, window: &mut Window, cx: &mut App
         .into_any_element()
 }
 
-/// A click places the caret, Shift extends to it, a second selects the word
-/// and a third everything. Only the first can go on to drag. Whatever was
-/// being composed stays, and the guest hears of it.
+/// A click places the caret, Shift extends to it, a second selects the word,
+/// a third the line and a fourth everything. A drag after any of them goes on
+/// selecting by the same unit. Whatever was being composed stays, and the
+/// guest hears of it.
 fn press(
     state: &Rc<RefCell<InputState>>,
     guest: &Guest,
@@ -292,23 +496,101 @@ fn press(
     {
         let mut s = state.borrow_mut();
         let at = s.offset_at(e.position);
-        s.field.edit.unmark();
-        s.selecting = match e.click_count {
-            1 => {
-                s.field.edit.place(at, e.modifiers.shift);
-                true
+        let edit = &mut s.field.edit;
+        edit.unmark();
+        let unit = match e.click_count {
+            0 | 1 => Some(Unit::Grapheme),
+            2 => Some(Unit::Word),
+            3 => Some(Unit::Line),
+            _ => None,
+        };
+        s.selecting = match unit {
+            Some(Unit::Grapheme) => {
+                let edit = &mut s.field.edit;
+                edit.place(at, e.modifiers.shift);
+                Some((Unit::Grapheme, edit.selection()))
             }
-            2 => {
-                s.field.edit.select_word_at(at);
-                false
+            Some(unit) => {
+                let edit = &mut s.field.edit;
+                let range = edit.unit_at(at, unit);
+                edit.select_units(range.clone(), at, unit);
+                Some((unit, range))
             }
-            _ => {
+            None => {
                 s.field.edit.select_all();
-                false
+                None
             }
         };
+        s.goal_x = None;
     }
-    guest.edited(state, window);
+    guest.edited(state, window, cx);
+}
+
+/// Window-wide: a selection goes on being dragged outside the field, and the
+/// release anywhere ends it.
+fn drag_listeners(state: &Rc<RefCell<InputState>>, window: &mut Window) {
+    let moved = state.clone();
+    window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, _| {
+        if phase != DispatchPhase::Bubble {
+            return;
+        }
+        let mut s = moved.borrow_mut();
+        let Some((unit, origin)) = s.selecting.clone() else {
+            return;
+        };
+        if e.pressed_button != Some(MouseButton::Left) {
+            s.selecting = None;
+            return;
+        }
+        let at = s.offset_at(e.position);
+        let before = s.field.edit.selection();
+        match unit {
+            Unit::Grapheme => s.field.edit.place(at, true),
+            unit => s.field.edit.select_units(origin, at, unit),
+        }
+        if s.field.edit.selection() != before {
+            s.follow = true;
+            window.refresh();
+        }
+    });
+    let released = state.clone();
+    window.on_mouse_event(move |_: &MouseUpEvent, phase, _, _| {
+        if phase == DispatchPhase::Bubble {
+            released.borrow_mut().selecting = None;
+        }
+    });
+}
+
+/// While focused, the caret blinks: a redraw every [`BLINK`], which stops
+/// once the field is not focused any more.
+fn blink(state: &Rc<RefCell<InputState>>, window: &mut Window, cx: &mut App) {
+    let mut s = state.borrow_mut();
+    if s.blinking || !s.focus.is_focused(window) {
+        return;
+    }
+    s.blinking = true;
+    let weak: Weak<RefCell<InputState>> = Rc::downgrade(state);
+    s.blink = Some(window.spawn(cx, async move |cx| {
+        loop {
+            cx.background_executor().timer(BLINK).await;
+            let Some(state) = weak.upgrade() else {
+                return;
+            };
+            let on = cx
+                .update(|window, _| {
+                    let on = state.borrow().focus.is_focused(window);
+                    if on {
+                        window.refresh();
+                    }
+                    on
+                })
+                .unwrap_or(false);
+            if !on {
+                state.borrow_mut().blinking = false;
+                return;
+            }
+        }
+    }));
 }
 
 fn mods(ks: &Keystroke) -> Mods {
@@ -387,41 +669,7 @@ impl Element for FieldText {
         let style = window.text_style();
         let s = self.state.borrow();
         let text = s.display();
-        let run = TextRun {
-            len: text.len(),
-            font: style.font(),
-            color: self.color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        // What is being composed is underlined, as everywhere.
-        let runs: Vec<TextRun> = match s.field.edit.marked() {
-            Some(m) => {
-                let (start, end) = (s.drawn(m.start), s.drawn(m.end));
-                vec![
-                    TextRun {
-                        len: start,
-                        ..run.clone()
-                    },
-                    TextRun {
-                        len: end - start,
-                        underline: Some(UnderlineStyle {
-                            color: Some(self.color),
-                            thickness: px(1.0),
-                            wavy: false,
-                        }),
-                        ..run.clone()
-                    },
-                    TextRun {
-                        len: text.len() - end,
-                        ..run
-                    },
-                ]
-            }
-            None => vec![run],
-        };
-        let runs: Vec<TextRun> = runs.into_iter().filter(|r| r.len > 0).collect();
+        let runs = s.runs(text.len(), plain_run(style.font(), self.color));
         let font_size = style.font_size.to_pixels(window.rem_size());
         let line =
             window
@@ -446,12 +694,13 @@ impl Element for FieldText {
         bounds: Bounds<Pixels>,
         line: &mut ShapedLine,
         window: &mut Window,
-        _: &mut App,
+        cx: &mut App,
     ) -> Prepainted {
         let mut s = self.state.borrow_mut();
         let focused = s.focus.is_focused(window);
         let selection = s.field.edit.selection();
         let caret_x = line.x_for_index(s.drawn(s.field.edit.caret()));
+        let caret_on = s.caret_on(window_now(cx));
         // Blurred, a field shows its start. The caret needs its width in view.
         s.scroll = if focused {
             px(edit::scroll_to_show(
@@ -473,7 +722,7 @@ impl Element for FieldText {
                     point(x(selection.end), bounds.bottom()),
                 )
             }),
-            caret: (focused && !selected).then(|| {
+            caret: (focused && !selected && caret_on).then(|| {
                 Bounds::new(
                     point(left + caret_x, bounds.top()),
                     size(px(CARET_WIDTH), bounds.size.height),
@@ -526,31 +775,203 @@ impl Element for FieldText {
         {
             let mut s = self.state.borrow_mut();
             s.line = Some(line.clone());
+            s.area = None;
             s.bounds = Some(bounds);
         }
-        // Window-wide: a selection goes on being dragged outside the field.
-        let state = self.state.clone();
-        window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, _| {
-            if phase != DispatchPhase::Bubble || !state.borrow().selecting {
-                return;
+        drag_listeners(&self.state, window);
+        blink(&self.state, window, cx);
+    }
+}
+
+fn plain_run(font: gpui::Font, color: Hsla) -> TextRun {
+    TextRun {
+        len: 0,
+        font,
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    }
+}
+
+/// The clock the caret blinks by: the executor's, which tests can move.
+fn window_now(cx: &App) -> Instant {
+    cx.background_executor().now()
+}
+
+// ------------------------------------------------------------ the text area
+
+/// The rows of a text area: wrapped text, selection, caret, the handler and
+/// the scroll that keeps the caret in view.
+struct AreaText {
+    state: Rc<RefCell<InputState>>,
+    guest: Guest,
+    color: Hsla,
+    caret: Hsla,
+}
+
+struct AreaPrepainted {
+    area: Rc<AreaLayout>,
+    selection: Vec<Bounds<Pixels>>,
+    caret: Option<Bounds<Pixels>>,
+}
+
+impl IntoElement for AreaText {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl AreaText {
+    fn shape(&self, width: Pixels, window: &mut Window) -> AreaLayout {
+        let style = window.text_style();
+        let s = self.state.borrow();
+        let text = s.display();
+        let runs = s.runs(text.len(), plain_run(style.font(), self.color));
+        let font_size = style.font_size.to_pixels(window.rem_size());
+        let lh = window.line_height();
+        AreaLayout::shape(&text, &runs, font_size, width, lh, window)
+    }
+}
+
+impl Element for AreaText {
+    type RequestLayoutState = ();
+    type PrepaintState = AreaPrepainted;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        _: &mut App,
+    ) -> (LayoutId, ()) {
+        let style = window.text_style();
+        let (text, runs) = {
+            let s = self.state.borrow();
+            let text = s.display();
+            let runs = s.runs(text.len(), plain_run(style.font(), self.color));
+            (text, runs)
+        };
+        let font_size = style.font_size.to_pixels(window.rem_size());
+        let lh = window.line_height();
+        // As tall as the text at the width it gets, and no less than the
+        // field around it: that field shrinks, and then this scrolls.
+        let mut layout_style = Style::default();
+        layout_style.flex_grow = 1.0;
+        layout_style.min_size.height = px(0.).into();
+        let layout = window.request_measured_layout(
+            layout_style,
+            move |known: Size<Option<Pixels>>, available: Size<AvailableSpace>, window, _| {
+                let width = known.width.unwrap_or(match available.width {
+                    AvailableSpace::Definite(w) => w,
+                    _ => px(200.),
+                });
+                let height = known.height.unwrap_or_else(|| {
+                    AreaLayout::shape(&text, &runs, font_size, width, lh, window).height()
+                });
+                size(width, height)
+            },
+        );
+        (layout, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AreaPrepainted {
+        let area = Rc::new(self.shape(bounds.size.width - px(CARET_WIDTH), window));
+        let mut s = self.state.borrow_mut();
+        s.area = Some(area.clone());
+        s.line = None;
+        s.bounds = Some(bounds);
+        let focused = s.focus.is_focused(window);
+        let edit = &s.field.edit;
+        let (selection, caret) = (edit.selection(), edit.caret());
+        let lh = area.line_height();
+        if s.follow && focused {
+            let y = area.position(caret).y;
+            s.scroll_y = px(edit::scroll_to_show(
+                f32::from(y),
+                f32::from(s.scroll_y),
+                f32::from((bounds.size.height - lh).max(px(0.))),
+                f32::from((area.height() - lh).max(px(0.))),
+            ));
+        }
+        s.follow = false;
+        s.scroll_y = s.scroll_y.clamp(px(0.), s.max_scroll_y());
+        let origin = bounds.origin - point(px(0.), s.scroll_y);
+        let selected = focused && !selection.is_empty();
+        let on = s.caret_on(window_now(cx));
+        AreaPrepainted {
+            selection: if selected {
+                area.rects(selection)
+                    .into_iter()
+                    .map(|r| Bounds::new(r.origin + origin, r.size))
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            caret: (focused && !selected && on).then(|| {
+                let r = area.caret(caret, px(CARET_WIDTH));
+                Bounds::new(r.origin + origin, r.size)
+            }),
+            area,
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        prepainted: &mut AreaPrepainted,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let (focus, scroll_y) = {
+            let s = self.state.borrow();
+            (s.focus.clone(), s.scroll_y)
+        };
+        window.handle_input(
+            &focus,
+            FieldHandler {
+                state: self.state.clone(),
+                guest: self.guest.clone(),
+            },
+            cx,
+        );
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            let shade = Hsla {
+                a: 0.3,
+                ..self.caret
+            };
+            for r in &prepainted.selection {
+                window.paint_quad(fill(*r, shade));
             }
-            if e.pressed_button != Some(MouseButton::Left) {
-                state.borrow_mut().selecting = false;
-                return;
-            }
-            let mut s = state.borrow_mut();
-            let at = s.offset_at(e.position);
-            if at != s.field.edit.caret() {
-                s.field.edit.place(at, true);
-                window.refresh();
+            let origin = bounds.origin - point(px(0.), scroll_y);
+            prepainted.area.paint(origin, bounds, window, cx);
+            if let Some(caret) = prepainted.caret {
+                window.paint_quad(fill(caret, self.caret));
             }
         });
-        let state = self.state.clone();
-        window.on_mouse_event(move |_: &MouseUpEvent, phase, _, _| {
-            if phase == DispatchPhase::Bubble {
-                state.borrow_mut().selecting = false;
-            }
-        });
+        drag_listeners(&self.state, window);
+        blink(&self.state, window, cx);
     }
 }
 
@@ -607,14 +1028,13 @@ impl InputHandler for FieldHandler {
         range: Option<Range<usize>>,
         text: &str,
         window: &mut Window,
-        _: &mut App,
+        cx: &mut App,
     ) {
-        self.state
-            .borrow_mut()
-            .field
-            .edit
-            .replace_utf16(range, text);
-        self.guest.edited(&self.state, window);
+        let mut s = self.state.borrow_mut();
+        s.field.edit.replace_utf16(range, text);
+        s.goal_x = None;
+        drop(s);
+        self.guest.edited(&self.state, window, cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -623,19 +1043,18 @@ impl InputHandler for FieldHandler {
         text: &str,
         selected: Option<Range<usize>>,
         window: &mut Window,
-        _: &mut App,
+        cx: &mut App,
     ) {
-        self.state
-            .borrow_mut()
-            .field
-            .edit
-            .mark_utf16(range, text, selected);
-        self.guest.edited(&self.state, window);
+        let mut s = self.state.borrow_mut();
+        s.field.edit.mark_utf16(range, text, selected);
+        s.goal_x = None;
+        drop(s);
+        self.guest.edited(&self.state, window, cx);
     }
 
-    fn unmark_text(&mut self, window: &mut Window, _: &mut App) {
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut App) {
         self.state.borrow_mut().field.edit.unmark();
-        self.guest.edited(&self.state, window);
+        self.guest.edited(&self.state, window, cx);
     }
 
     fn bounds_for_range(
@@ -645,7 +1064,21 @@ impl InputHandler for FieldHandler {
         _: &mut App,
     ) -> Option<Bounds<Pixels>> {
         let s = self.state.borrow();
-        let (line, bounds) = (s.line.as_ref()?, s.bounds?);
+        let bounds = s.bounds?;
+        if let Some(area) = &s.area {
+            // Where the range starts, a row high: the candidate window goes
+            // under it.
+            let edit = &s.field.edit;
+            let (start, end) = (edit.byte_of_utf16(range.start), edit.byte_of_utf16(range.end));
+            let origin = bounds.origin - point(px(0.), s.scroll_y);
+            let (a, b) = (area.position(start), area.position(end));
+            let width = if a.y == b.y { b.x - a.x } else { px(CARET_WIDTH) };
+            return Some(Bounds::new(
+                origin + a,
+                size(width.max(px(CARET_WIDTH)), area.line_height()),
+            ));
+        }
+        let line = s.line.as_ref()?;
         let x = |units: usize| {
             let at = s.drawn(s.field.edit.byte_of_utf16(units));
             bounds.left() - s.scroll + line.x_for_index(at)
@@ -667,9 +1100,12 @@ impl InputHandler for FieldHandler {
         Some(s.field.edit.utf16_of_byte(s.offset_at(position)))
     }
 
-    fn set_selected_text_range(&mut self, range: Range<usize>, window: &mut Window, _: &mut App) {
-        self.state.borrow_mut().field.edit.select_utf16(range);
-        self.guest.edited(&self.state, window);
+    fn set_selected_text_range(&mut self, range: Range<usize>, window: &mut Window, cx: &mut App) {
+        let mut s = self.state.borrow_mut();
+        s.field.edit.select_utf16(range);
+        s.goal_x = None;
+        drop(s);
+        self.guest.edited(&self.state, window, cx);
     }
 
     fn text_length_utf16(&mut self, _: &mut Window, _: &mut App) -> Option<usize> {
@@ -709,6 +1145,7 @@ mod tests {
         inputs: Inputs,
         value: Option<String>,
         secret: bool,
+        lines: bool,
         sent: Rc<RefCell<Vec<UiEvent>>>,
         parent_pressed: Rc<RefCell<usize>>,
     }
@@ -727,6 +1164,8 @@ mod tests {
                 placeholder_color: gpui::white(),
                 caret: gpui::white(),
                 autofocus: true,
+                lines: self.lines,
+                rows: 3,
                 on_change: Some(on_change()),
                 on_submit: Some(on_submit()),
                 on_key: Some(on_key()),
@@ -755,10 +1194,25 @@ mod tests {
     }
 
     fn open_with<'a>(cx: &'a mut TestAppContext, value: Option<String>, secret: bool) -> Open<'a> {
+        open_as(cx, value, secret, false)
+    }
+
+    /// A `TextArea`.
+    fn area<'a>(cx: &'a mut TestAppContext, value: &str) -> Open<'a> {
+        open_as(cx, Some(value.to_string()), false, true)
+    }
+
+    fn open_as<'a>(
+        cx: &'a mut TestAppContext,
+        value: Option<String>,
+        secret: bool,
+        lines: bool,
+    ) -> Open<'a> {
         let (bench, cx) = cx.add_window_view(move |_, _| Bench {
             inputs: Rc::default(),
             value,
             secret,
+            lines,
             sent: Rc::default(),
             parent_pressed: Rc::default(),
         });
@@ -834,6 +1288,11 @@ mod tests {
             let state = self.state();
             let s = state.borrow();
             let bounds = s.bounds.expect("painted");
+            if let Some(area) = &s.area {
+                let p = area.position(offset);
+                let y = p.y + area.line_height() / 2. - s.scroll_y;
+                return bounds.origin + point(p.x, y);
+            }
             let x = s.line.as_ref().expect("painted").x_for_index(offset);
             point(bounds.left() + x - s.scroll, bounds.center().y)
         }
@@ -1219,5 +1678,119 @@ mod tests {
         );
         f.keys("home");
         assert_eq!(state.borrow().scroll, px(0.));
+    }
+
+    #[gpui::test]
+    fn undo_takes_back_a_word_and_redo_brings_it_again(cx: &mut TestAppContext) {
+        let mut f = open(cx, "", false);
+        f.keys("a b space c d");
+        assert_eq!(f.text(), "ab cd");
+        f.keys("ctrl-z");
+        assert_eq!(f.text(), "ab");
+        f.keys("ctrl-z");
+        assert_eq!(f.text(), "");
+        f.keys("ctrl-shift-z ctrl-y");
+        assert_eq!(f.text(), "ab cd");
+        assert_eq!(f.changes().last().map(String::as_str), Some("ab cd"));
+        // With nothing to take back, the key is the guest's, as before.
+        f.keys("ctrl-y");
+        assert_eq!(f.keys_seen(), ["ctrl+y"]);
+    }
+
+    #[gpui::test]
+    fn the_caret_blinks_while_focused_and_stops_after(cx: &mut TestAppContext) {
+        let mut f = open(cx, "abc", false);
+        let state = f.state();
+        let now = |f: &mut Open| f.cx.executor().now();
+        assert!(state.borrow().blinking);
+        assert!(state.borrow().caret_on(now(&mut f)));
+        f.cx.executor().advance_clock(BLINK);
+        f.cx.run_until_parked();
+        assert!(!state.borrow().caret_on(now(&mut f)), "off after a blink");
+        f.keys("left");
+        assert!(state.borrow().caret_on(now(&mut f)), "on again after a key");
+        f.cx.update(|window, cx| window.blur(cx));
+        f.cx.executor().advance_clock(BLINK);
+        f.cx.run_until_parked();
+        assert!(!state.borrow().blinking, "no redraws without focus");
+    }
+
+    #[gpui::test]
+    fn enter_breaks_the_line_in_a_text_area(cx: &mut TestAppContext) {
+        let mut f = area(cx, "");
+        f.keys("a enter b shift-enter c");
+        assert_eq!(f.text(), "a\nb\nc");
+        assert!(f.sent(on_submit()).is_empty());
+        f.keys("ctrl-enter");
+        assert_eq!(f.sent(on_submit()), [json!({"value": "a\nb\nc"})]);
+        assert_eq!(f.keys_seen(), Vec::<String>::new());
+    }
+
+    #[gpui::test]
+    fn up_and_down_move_between_lines(cx: &mut TestAppContext) {
+        let mut f = area(cx, "abc\nde\nfghi");
+        // The caret starts at the end, after "fghi".
+        f.keys("up");
+        assert_eq!(f.state().borrow().field.edit.caret(), 6, "end of the shorter line");
+        f.keys("up x");
+        assert_eq!(f.text(), "abcx\nde\nfghi", "back at the column up started");
+        f.keys("ctrl-home y ctrl-end z");
+        assert_eq!(f.text(), "yabcx\nde\nfghiz");
+        assert_eq!(f.keys_seen(), Vec::<String>::new(), "up and down are the area's");
+    }
+
+    #[gpui::test]
+    fn a_paste_keeps_its_lines_in_a_text_area(cx: &mut TestAppContext) {
+        let mut f = area(cx, "");
+        f.cx.write_to_clipboard(ClipboardItem::new_string("one\r\ntwo".into()));
+        f.keys("ctrl-v");
+        assert_eq!(f.text(), "one\ntwo");
+        f.keys("ctrl-z");
+        assert_eq!(f.text(), "");
+    }
+
+    #[gpui::test]
+    fn a_triple_click_selects_a_line_and_a_drag_more_of_them(cx: &mut TestAppContext) {
+        let mut f = area(cx, "one\ntwo\nthree");
+        let two = f.at(5);
+        f.press(two, Modifiers::none(), 3);
+        assert_eq!(f.selected(), "two\n");
+        let three = f.at(10);
+        f.cx.simulate_mouse_move(three, MouseButton::Left, Modifiers::none());
+        f.cx.run_until_parked();
+        f.release(three);
+        assert_eq!(f.selected(), "two\nthree");
+    }
+
+    #[gpui::test]
+    fn a_long_line_wraps_into_rows(cx: &mut TestAppContext) {
+        let mut f = area(cx, &"word ".repeat(2000));
+        let state = f.state();
+        let s = state.borrow();
+        let area = s.area.as_ref().expect("painted");
+        assert!(area.height() > area.line_height() * 3., "wrapped into rows");
+        let width = s.bounds.unwrap().size.width;
+        let end = area.position(s.field.edit.text().len());
+        assert!(end.x <= width, "no row wider than the area");
+    }
+
+    #[gpui::test]
+    fn the_wheel_scrolls_a_text_area_and_typing_scrolls_back(cx: &mut TestAppContext) {
+        let mut f = area(cx, &"line\n".repeat(400));
+        let state = f.state();
+        assert_eq!(state.borrow().scroll_y, px(0.));
+        let inside = f.at(0);
+        f.cx.simulate_event(ScrollWheelEvent {
+            position: inside,
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-120.))),
+            modifiers: Modifiers::none(),
+            touch_phase: gpui::TouchPhase::Moved,
+        });
+        f.cx.run_until_parked();
+        assert_eq!(state.borrow().scroll_y, px(120.));
+        f.keys("x");
+        let s = state.borrow();
+        assert!(s.scroll_y > px(120.), "back to the caret, at the end");
+        assert_eq!(s.scroll_y, s.max_scroll_y());
     }
 }

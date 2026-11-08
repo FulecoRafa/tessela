@@ -38,6 +38,7 @@ use gpui::{
 use serde_json::{Value, json};
 use tessela_host::{Frame, Renderer, Slot, Surface, Trees, UiEvent};
 use tessela_view::patch::Retained;
+use tessela_view::rich::{self, RICH};
 use tessela_view::styled::{self, Length, STYLED};
 use tessela_view::text::{icon, readable_error};
 use tessela_view::{CORE, ERROR, Handler, NodeId, Tone, ViewTree};
@@ -477,7 +478,7 @@ impl Model {
                 out.push((WindowKey::Surface(slot), Placement::window(root)));
                 for popup in open_popups(tree, id) {
                     let mut p = Placement::popup(self.dev);
-                    p.keyboard = has_kind(tree, popup, styled::INPUT);
+                    p.keyboard = takes_text(tree, popup);
                     out.push((WindowKey::Popup(slot, popup), p));
                 }
                 continue;
@@ -485,13 +486,13 @@ impl Model {
             let mut placement = Placement::of(root, self.dev);
             // A panel (it dismisses) may grow an `Input` while open, like a
             // password field; changing interactivity would reopen its window.
-            placement.keyboard = placement.overlay || has_kind(tree, id, styled::INPUT);
+            placement.keyboard = placement.overlay || takes_text(tree, id);
             placement.grab = root.props.get("keyboard").and_then(Value::as_str) == Some("exclusive");
             placement.keyboard |= placement.grab;
             out.push((WindowKey::Surface(slot), placement));
             for popup in open_popups(tree, id) {
                 let mut p = Placement::popup(self.dev);
-                p.keyboard = has_kind(tree, popup, styled::INPUT);
+                p.keyboard = takes_text(tree, popup);
                 out.push((WindowKey::Popup(slot, popup), p));
             }
         }
@@ -530,6 +531,11 @@ impl Model {
         }
         out
     }
+}
+
+/// Whether the user types in something under `id`: it needs the keyboard.
+fn takes_text(tree: &ViewTree, id: NodeId) -> bool {
+    has_kind(tree, id, styled::INPUT) || has_kind(tree, id, rich::TEXTAREA)
 }
 
 fn has_kind(tree: &ViewTree, id: NodeId, kind: &str) -> bool {
@@ -658,7 +664,8 @@ impl Draw<'_> {
             styled::IMAGE => self.image(r, window),
             styled::RING => self.ring(id, r, window, cx),
             styled::SLIDER => self.slider(id, r, window, cx),
-            styled::INPUT => self.input(id, r, window, cx),
+            styled::INPUT => self.input(id, r, window, cx, false),
+            rich::TEXTAREA => self.input(id, r, window, cx, true),
             // Drawn in its own window; here it only marks the anchor.
             styled::POPUP => self.anchor_probe(id),
             _ => self.core(id, r, window, cx),
@@ -1278,7 +1285,15 @@ impl Draw<'_> {
         el.child(bar).child(measure).child(probe).into_any_element()
     }
 
-    fn input(&self, id: NodeId, r: &Retained, window: &mut Window, cx: &mut App) -> AnyElement {
+    /// An `Input`, or with `lines` a `TextArea`: the same field.
+    fn input(
+        &self,
+        id: NodeId,
+        r: &Retained,
+        window: &mut Window,
+        cx: &mut App,
+        lines: bool,
+    ) -> AnyElement {
         let p = P(r);
         let props = field::Props {
             key: (self.slot, id),
@@ -1293,6 +1308,8 @@ impl Draw<'_> {
             placeholder_color: self.m.token_or("textFaint", 0x707a8c),
             caret: self.m.token_or("yellow", 0xffcc66),
             autofocus: p.bool("autofocus"),
+            lines,
+            rows: p.f32("rows").map_or(3, |r| r.clamp(1.0, 200.0) as usize),
             on_change: p.handler("on_change"),
             on_submit: p.handler("on_submit"),
             on_key: p.handler("on_key"),
@@ -2205,7 +2222,7 @@ impl Windows {
 
 impl Renderer for Shell {
     fn supports(&self, kind: &str) -> bool {
-        CORE.contains(&kind) || STYLED.contains(&kind)
+        CORE.contains(&kind) || STYLED.contains(&kind) || RICH.contains(&kind)
     }
 
     fn run(self, surface: Surface) -> anyhow::Result<()> {

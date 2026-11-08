@@ -1,12 +1,15 @@
-//! The editing model of a one-line text field: text, caret, selection and
-//! the range being composed, with what a key means to the field. Graphical
-//! renderers draw it and feed it; it knows nothing about pixels, windows or
-//! the clipboard, and nothing here reaches a guest except the committed text
-//! (docs/adr/0025).
+//! The editing model of a text field, of one line (`Input`) or of many
+//! (`TextArea`): text, caret, selection, the range being composed and what
+//! can be undone, with what a key means to the field. Graphical renderers draw
+//! it and feed it; it knows nothing about pixels, windows or the clipboard,
+//! and nothing here reaches a guest except the committed text (docs/adr/0025,
+//! docs/adr/0026).
 //!
 //! Offsets are bytes into the text, always on a `char` boundary. Motion and
 //! deletion go by grapheme, so `é` written as `e` + U+0301 and a flag are one
 //! step. Platform text input speaks UTF-16; the `*_utf16` methods convert.
+//! Up and down here go by line of text; a renderer that wraps lines moves by
+//! the rows it drew and only [`TextEdit::place`]s the result.
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -25,6 +28,14 @@ const MASK: char = '•';
 /// component.
 const SEPARATORS: &str = "/.-_:";
 
+/// Steps that can be undone, at most, and the text they may hold in all. A
+/// step keeps the whole text: simple, and a note is small next to this.
+const MAX_UNDO: usize = 200;
+const MAX_UNDO_BYTES: usize = 8 << 20;
+
+/// Lines Page Up and Page Down move by when nobody knows the view.
+const PAGE_LINES: usize = 10;
+
 /// Where a key moves the caret, or how far it deletes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Motion {
@@ -32,8 +43,39 @@ pub enum Motion {
     Right,
     WordLeft,
     WordRight,
+    /// The start and end of the text.
     Home,
     End,
+    /// The start and end of the line of text the caret is on. In one line,
+    /// the same as `Home` and `End`.
+    LineStart,
+    LineEnd,
+    /// A line up or down, keeping the column; past the first or last line,
+    /// the start or end of the text.
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+}
+
+impl Motion {
+    /// Up and down keep the column they started from.
+    pub fn vertical(self) -> bool {
+        matches!(
+            self,
+            Motion::Up | Motion::Down | Motion::PageUp | Motion::PageDown
+        )
+    }
+}
+
+/// What a click selects and a drag after it extends by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unit {
+    Grapheme,
+    /// A double click: the word, the run of spaces or the separator.
+    Word,
+    /// A triple click: the line of text with its break; in one line, all.
+    Line,
 }
 
 /// The text of a field and where the caret is in it.
@@ -46,19 +88,71 @@ pub struct TextEdit {
     head: usize,
     /// What the input method is still composing. Not yet part of the value.
     marked: Option<Range<usize>>,
+    /// Line breaks and tabs are text (`TextArea`), not spaces (`Input`).
+    lines: bool,
+    /// The column, in graphemes, that up and down started from.
+    goal: Option<usize>,
+    history: History,
+}
+
+/// Snapshots of the text before each step, newest last, and those undone.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct History {
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
+    /// The kind of step still going on: typing joins it.
+    group: Option<Group>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Snapshot {
+    text: String,
+    anchor: usize,
+    head: usize,
+}
+
+/// Keys that make one step together, until the caret moves or the kind
+/// changes. A word typed is a step with the spaces before it; a run of
+/// Backspace another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Group {
+    Word,
+    Space,
+    Back,
+    Forward,
 }
 
 impl TextEdit {
-    /// `text` with the caret at its end.
+    /// `text` on one line, with the caret at its end.
     pub fn new(text: &str) -> Self {
-        let text = one_line(text).into_owned();
+        Self::with(text, false)
+    }
+
+    /// `text` of many lines, with the caret at its end.
+    pub fn multiline(text: &str) -> Self {
+        Self::with(text, true)
+    }
+
+    fn with(text: &str, lines: bool) -> Self {
+        let text = clean(text, lines).into_owned();
         let end = text.len();
         Self {
             text,
             anchor: end,
             head: end,
-            marked: None,
+            lines,
+            ..Self::default()
         }
+    }
+
+    /// Whether this is a text of lines.
+    pub fn lines(&self) -> bool {
+        self.lines
+    }
+
+    /// What a text from outside becomes in this field.
+    pub fn clean<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        clean(text, self.lines)
     }
 
     /// Everything on screen, including what is being composed.
@@ -103,13 +197,19 @@ impl TextEdit {
     pub fn go(&mut self, motion: Motion, extend: bool) {
         self.marked = None;
         let selection = self.selection();
+        let goal = motion.vertical().then(|| self.goal.unwrap_or_else(|| self.column()));
         let target = match motion {
             // A plain arrow collapses a selection to the side it points at.
             Motion::Left if !extend && !selection.is_empty() => selection.start,
             Motion::Right if !extend && !selection.is_empty() => selection.end,
+            Motion::Up => self.line_by(-1, goal.unwrap_or(0)),
+            Motion::Down => self.line_by(1, goal.unwrap_or(0)),
+            Motion::PageUp => self.line_by(-(PAGE_LINES as isize), goal.unwrap_or(0)),
+            Motion::PageDown => self.line_by(PAGE_LINES as isize, goal.unwrap_or(0)),
             _ => self.target(motion),
         };
         self.place(target, extend);
+        self.goal = goal;
     }
 
     /// Puts the caret at `at`, as a click does, on a grapheme boundary.
@@ -118,15 +218,15 @@ impl TextEdit {
         if !extend {
             self.anchor = self.head;
         }
+        self.moved();
     }
 
     pub fn select_all(&mut self) {
         self.anchor = 0;
         self.head = self.text.len();
+        self.moved();
     }
 
-    /// Selects what a double click at `at` means: the word, the run of spaces
-    /// or the one separator there.
     /// What Copy and Cut may take: the selection, unless the field holds a
     /// secret, which never leaves for the clipboard.
     pub fn copyable(&self, secret: bool) -> Option<&str> {
@@ -134,15 +234,67 @@ impl TextEdit {
         (!secret && !text.is_empty()).then_some(text)
     }
 
+    /// Selects what a double click at `at` means: the word, the run of spaces
+    /// or the one separator there.
     pub fn select_word_at(&mut self, at: usize) {
+        self.select(self.unit_at(at, Unit::Word));
+    }
+
+    /// Selects what a triple click at `at` means: its line of text, with the
+    /// break after it, so that typing over it replaces the line. In one line,
+    /// everything.
+    pub fn select_line_at(&mut self, at: usize) {
+        self.select(self.unit_at(at, Unit::Line));
+    }
+
+    /// The `unit` at `at`: empty at `at` for a grapheme.
+    pub fn unit_at(&self, at: usize, unit: Unit) -> Range<usize> {
+        let at = self.floor_grapheme(at);
+        match unit {
+            Unit::Grapheme => at..at,
+            Unit::Word => self.word_at(at),
+            Unit::Line => {
+                let end = self.text[at..].find('\n').map_or(self.text.len(), |i| at + i + 1);
+                self.line_start(at)..end
+            }
+        }
+    }
+
+    /// A drag after a click that selected `origin` by `unit`, now at `at`:
+    /// from `origin` to the whole `unit` there, never less than `origin`.
+    pub fn select_units(&mut self, origin: Range<usize>, at: usize, unit: Unit) {
+        let there = self.unit_at(at, unit);
+        if there.start < origin.start {
+            self.anchor = origin.end;
+            self.head = there.start;
+        } else {
+            self.anchor = origin.start;
+            self.head = there.end.max(origin.end);
+        }
+        self.moved();
+    }
+
+    fn select(&mut self, range: Range<usize>) {
+        self.anchor = range.start;
+        self.head = range.end;
+        self.moved();
+    }
+
+    /// The caret moved by itself: typing after it is a step of its own, and
+    /// up and down start from where it is now.
+    fn moved(&mut self) {
+        self.history.group = None;
+        self.goal = None;
+    }
+
+    fn word_at(&self, at: usize) -> Range<usize> {
         let g = self.graphemes();
-        let at = at.min(self.text.len());
         // Past the last grapheme is the last grapheme.
         let Some(i) = g
             .iter()
             .rposition(|(start, _)| *start <= at && *start < self.text.len())
         else {
-            return;
+            return at..at;
         };
         let kind = Kind::of(g[i].1);
         let same = |g: &(usize, &str)| Kind::of(g.1) == kind;
@@ -157,9 +309,7 @@ impl TextEdit {
                     .map_or(g.len(), |j| i + j),
             )
         };
-        let (start, end) = (g[first].0, g.get(last).map_or(self.text.len(), |g| g.0));
-        self.anchor = start;
-        self.head = end;
+        g[first].0..g.get(last).map_or(self.text.len(), |g| g.0)
     }
 
     /// Where `motion` leads from the caret.
@@ -167,18 +317,90 @@ impl TextEdit {
         match motion {
             Motion::Home => 0,
             Motion::End => self.text.len(),
+            Motion::LineStart => self.line_start(self.head),
+            Motion::LineEnd => self.line_end(self.head),
             Motion::Left => self.before(self.head),
             Motion::Right => self.after(self.head),
             Motion::WordLeft => self.word_before(self.head),
             Motion::WordRight => self.word_after(self.head),
+            Motion::Up => self.line_by(-1, self.column()),
+            Motion::Down => self.line_by(1, self.column()),
+            Motion::PageUp => self.line_by(-(PAGE_LINES as isize), self.column()),
+            Motion::PageDown => self.line_by(PAGE_LINES as isize, self.column()),
         }
+    }
+
+    // ------------------------------------------------------------- lines
+
+    /// The start of the line of text `at` is on.
+    pub fn line_start(&self, at: usize) -> usize {
+        self.text[..at].rfind('\n').map_or(0, |i| i + 1)
+    }
+
+    /// The end of the line of text `at` is on, before its break.
+    pub fn line_end(&self, at: usize) -> usize {
+        self.text[at..].find('\n').map_or(self.text.len(), |i| at + i)
+    }
+
+    /// The caret's column, in graphemes from the start of its line.
+    fn column(&self) -> usize {
+        self.text[self.line_start(self.head)..self.head]
+            .graphemes(true)
+            .count()
+    }
+
+    /// `by` lines from the caret's, at `column` or the end of a shorter line.
+    /// Past the first line is the start of the text; past the last, its end.
+    fn line_by(&self, by: isize, column: usize) -> usize {
+        let mut start = self.line_start(self.head);
+        for _ in 0..by.unsigned_abs() {
+            if by < 0 {
+                if start == 0 {
+                    return 0;
+                }
+                start = self.line_start(start - 1);
+            } else {
+                let end = self.line_end(start);
+                if end == self.text.len() {
+                    return end;
+                }
+                start = end + 1;
+            }
+        }
+        let line = &self.text[start..self.line_end(start)];
+        start
+            + line
+                .grapheme_indices(true)
+                .nth(column)
+                .map_or(line.len(), |(i, _)| i)
     }
 
     // ----------------------------------------------------------- editing
 
     /// Types `text` over what is being composed, or the selection.
     pub fn insert(&mut self, text: &str) {
+        let range = self.marked.clone().unwrap_or_else(|| self.selection());
+        self.type_over(range, text);
+    }
+
+    /// Typing: a composition was a step when it started, and its end is not
+    /// another; letters join the word being typed.
+    fn type_over(&mut self, range: Range<usize>, text: &str) {
+        if self.marked.take().is_none() {
+            let group = match text.chars().next() {
+                None => None,
+                Some(c) if c.is_whitespace() => Some(Group::Space),
+                Some(_) => Some(Group::Word),
+            };
+            self.step(&range, text, group);
+        }
+        self.splice(range, text);
+    }
+
+    /// Puts `text` over the selection as one step of its own, as a paste.
+    pub fn paste(&mut self, text: &str) {
         let range = self.marked.take().unwrap_or_else(|| self.selection());
+        self.step(&range, text, None);
         self.splice(range, text);
     }
 
@@ -186,12 +408,18 @@ impl TextEdit {
     pub fn delete(&mut self, motion: Motion) {
         self.marked = None;
         let selection = self.selection();
-        let range = if !selection.is_empty() {
-            selection
+        let (range, group) = if !selection.is_empty() {
+            (selection, None)
         } else {
             let target = self.target(motion);
-            self.head.min(target)..self.head.max(target)
+            let group = match motion {
+                Motion::Left => Some(Group::Back),
+                Motion::Right => Some(Group::Forward),
+                _ => None,
+            };
+            (self.head.min(target)..self.head.max(target), group)
         };
+        self.step(&range, "", group);
         self.splice(range, "");
     }
 
@@ -203,19 +431,102 @@ impl TextEdit {
     /// Takes a value set from outside. The caret keeps its distance from the
     /// end: at the end it stays there, and a guest that normalizes the text
     /// while the user types in the middle does not throw the caret away.
+    ///
+    /// What could be undone goes: a value the guest set is a new text (another
+    /// note opened, a message sent), and undoing into the old one would hand
+    /// the guest back what it just replaced.
     pub fn set_text(&mut self, text: &str) {
         let from_end = self.text.len() - self.head;
-        self.text = one_line(text).into_owned();
+        self.text = self.clean(text).into_owned();
         self.marked = None;
         self.head = self.floor_grapheme(self.text.len().saturating_sub(from_end));
         self.anchor = self.head;
+        self.goal = None;
+        self.history = History::default();
     }
 
     fn splice(&mut self, range: Range<usize>, with: &str) {
-        let with = one_line(with);
+        let with = clean(with, self.lines);
         self.text.replace_range(range.clone(), &with);
         self.head = range.start + with.len();
         self.anchor = self.head;
+        self.goal = None;
+    }
+
+    // -------------------------------------------------------------- undo
+
+    /// Before replacing `range` with `with`: keeps the text as it is, unless
+    /// this edit goes on the step already being made.
+    fn step(&mut self, range: &Range<usize>, with: &str, group: Option<Group>) {
+        if range.is_empty() && with.is_empty() {
+            return;
+        }
+        let h = &mut self.history;
+        // Typing over a selection starts a step; a word joins the spaces
+        // before it.
+        let joins = self.anchor == self.head
+            && match (h.group, group) {
+                (Some(a), Some(b)) => a == b || (a == Group::Space && b == Group::Word),
+                _ => false,
+            };
+        h.redo.clear();
+        h.group = group;
+        if joins {
+            return;
+        }
+        h.undo.push(Snapshot {
+            text: self.text.clone(),
+            anchor: self.anchor,
+            head: self.head,
+        });
+        let mut bytes: usize = h.undo.iter().map(|s| s.text.len()).sum();
+        while h.undo.len() > MAX_UNDO || (bytes > MAX_UNDO_BYTES && h.undo.len() > 1) {
+            bytes -= h.undo.remove(0).text.len();
+        }
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.history.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.history.redo.is_empty()
+    }
+
+    /// Takes the last step back, with the selection it had. What was being
+    /// composed is committed first. Whether there was a step.
+    pub fn undo(&mut self) -> bool {
+        self.marked = None;
+        let Some(before) = self.history.undo.pop() else {
+            return false;
+        };
+        let now = self.restore(before);
+        self.history.redo.push(now);
+        true
+    }
+
+    /// Takes again the step last undone.
+    pub fn redo(&mut self) -> bool {
+        self.marked = None;
+        let Some(after) = self.history.redo.pop() else {
+            return false;
+        };
+        let now = self.restore(after);
+        self.history.undo.push(now);
+        true
+    }
+
+    fn restore(&mut self, to: Snapshot) -> Snapshot {
+        let now = Snapshot {
+            text: std::mem::replace(&mut self.text, to.text),
+            anchor: self.anchor,
+            head: self.head,
+        };
+        self.anchor = to.anchor;
+        self.head = to.head;
+        self.history.group = None;
+        self.goal = None;
+        now
     }
 
     // ------------------------------------------- platform text input (UTF-16)
@@ -224,8 +535,7 @@ impl TextEdit {
     /// and ends any composition.
     pub fn replace_utf16(&mut self, range: Option<Range<usize>>, text: &str) {
         let range = self.range_from_utf16(range);
-        self.marked = None;
-        self.splice(range, text);
+        self.type_over(range, text);
     }
 
     /// Replaces `range` the same way, marking the new text as being composed.
@@ -238,7 +548,10 @@ impl TextEdit {
     ) {
         let range = self.range_from_utf16(range);
         let start = range.start;
-        self.marked = None;
+        // A composition is one step, from when it starts.
+        if self.marked.take().is_none() {
+            self.step(&range, text, None);
+        }
         self.splice(range, text);
         let end = self.head;
         if end > start {
@@ -254,6 +567,7 @@ impl TextEdit {
     pub fn select_utf16(&mut self, range: Range<usize>) {
         self.anchor = self.byte_of_utf16(range.start);
         self.head = self.byte_of_utf16(range.end);
+        self.moved();
     }
 
     /// The text in `range`, with the range it really covers.
@@ -420,6 +734,33 @@ pub fn one_line(text: &str) -> Cow<'_, str> {
         .collect()
 }
 
+/// A text of lines keeps its breaks and tabs, every break as `\n`, and drops
+/// other control characters.
+pub fn multi_line(text: &str) -> Cow<'_, str> {
+    let plain = |c: char| (!c.is_control() || c == '\n' || c == '\t') && c != '\u{2028}' && c != '\u{2029}';
+    if text.chars().all(plain) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                chars.next_if_eq(&'\n');
+                out.push('\n');
+            }
+            '\u{2028}' | '\u{2029}' => out.push('\n'),
+            c if plain(c) => out.push(c),
+            _ => {}
+        }
+    }
+    Cow::Owned(out)
+}
+
+fn clean(text: &str, lines: bool) -> Cow<'_, str> {
+    if lines { multi_line(text) } else { one_line(text) }
+}
+
 /// What a paste brings into a one-line field: the first line of the clipboard.
 pub fn first_line(text: &str) -> &str {
     text.lines().next().unwrap_or_default()
@@ -445,7 +786,15 @@ pub struct Field {
 
 impl Field {
     pub fn new(value: &str) -> Self {
-        let edit = TextEdit::new(value);
+        Self::of(TextEdit::new(value))
+    }
+
+    /// A field of many lines.
+    pub fn multiline(value: &str) -> Self {
+        Self::of(TextEdit::multiline(value))
+    }
+
+    fn of(edit: TextEdit) -> Self {
         let told = VecDeque::from([edit.committed()]);
         Self { edit, told }
     }
@@ -475,7 +824,7 @@ impl Field {
     /// Takes the guest's `value` prop, as rendered now. Returns whether it
     /// replaced the text.
     pub fn reconcile(&mut self, value: &str, focused: bool) -> bool {
-        let value = one_line(value);
+        let value = self.edit.clean(value);
         let value = value.as_ref();
         // An echo can only be heard over the text while focused: without focus,
         // nothing more is coming and the guest has the last word. The first
@@ -521,6 +870,12 @@ pub enum Command {
     Copy,
     Cut,
     Paste,
+    /// Take back the last step, or take again the one undone. With nothing to
+    /// take, the key goes to the guest.
+    Undo,
+    Redo,
+    /// A line break, in a field of lines.
+    Newline,
     Submit,
     /// Not the field's: `on_key`.
     Guest,
@@ -529,37 +884,48 @@ pub enum Command {
     Type,
 }
 
-/// What `key` (lower case, `"left"`, `"a"`) does in a field.
-pub fn command(key: &str, m: Mods) -> Command {
+/// What `key` (lower case, `"left"`, `"a"`) does in a field, of one line or
+/// of `lines`. In a field of lines, Enter breaks the line and Ctrl+Enter
+/// (Command+Enter) submits; up, down and the page keys move; Home and End go
+/// by line, with Ctrl to the ends of the text.
+pub fn command(key: &str, m: Mods, lines: bool) -> Command {
     // Ctrl on Linux, Command on macOS.
     let primary = (m.ctrl || m.platform) && !m.alt;
     let chord = m.ctrl || m.alt || m.platform;
     let extend = m.shift;
+    let go = |motion: Motion| Command::Move { motion, extend };
+    // In one line, the line is the text.
+    let (line_start, line_end) = if lines {
+        (Motion::LineStart, Motion::LineEnd)
+    } else {
+        (Motion::Home, Motion::End)
+    };
     let horizontal = |left: Motion, word_left: Motion, far: Motion| {
-        let motion = if m.platform {
+        go(if m.platform {
             far
         } else if m.ctrl || m.alt {
             word_left
         } else {
             left
-        };
-        Command::Move { motion, extend }
+        })
     };
     match key {
-        "left" => horizontal(Motion::Left, Motion::WordLeft, Motion::Home),
-        "right" => horizontal(Motion::Right, Motion::WordRight, Motion::End),
-        "home" => Command::Move {
-            motion: Motion::Home,
-            extend,
-        },
-        "end" => Command::Move {
-            motion: Motion::End,
-            extend,
-        },
-        "backspace" if m.platform => Command::Delete(Motion::Home),
+        "left" => horizontal(Motion::Left, Motion::WordLeft, line_start),
+        "right" => horizontal(Motion::Right, Motion::WordRight, line_end),
+        "home" if m.ctrl || m.platform => go(Motion::Home),
+        "end" if m.ctrl || m.platform => go(Motion::End),
+        "home" => go(line_start),
+        "end" => go(line_end),
+        "up" if lines && m.platform => go(Motion::Home),
+        "down" if lines && m.platform => go(Motion::End),
+        "up" if lines && !m.ctrl && !m.alt => go(Motion::Up),
+        "down" if lines && !m.ctrl && !m.alt => go(Motion::Down),
+        "pageup" if lines && !chord => go(Motion::PageUp),
+        "pagedown" if lines && !chord => go(Motion::PageDown),
+        "backspace" if m.platform => Command::Delete(line_start),
         "backspace" if chord => Command::Delete(Motion::WordLeft),
         "backspace" => Command::Delete(Motion::Left),
-        "delete" if m.platform => Command::Delete(Motion::End),
+        "delete" if m.platform => Command::Delete(line_end),
         "delete" if chord => Command::Delete(Motion::WordRight),
         "delete" => Command::Delete(Motion::Right),
         "w" if m.ctrl && !m.alt && !m.shift => Command::Delete(Motion::WordLeft),
@@ -567,7 +933,12 @@ pub fn command(key: &str, m: Mods) -> Command {
         "c" if primary && !m.shift => Command::Copy,
         "x" if primary && !m.shift => Command::Cut,
         "v" if primary => Command::Paste,
-        "enter" if !chord && !m.shift => Command::Submit,
+        "z" if primary && m.shift => Command::Redo,
+        "z" if primary => Command::Undo,
+        "y" if m.ctrl && !m.alt && !m.shift && !m.platform => Command::Redo,
+        "enter" if lines && primary && !m.shift => Command::Submit,
+        "enter" if lines && !chord => Command::Newline,
+        "enter" if !lines && !chord && !m.shift => Command::Submit,
         "enter" | "escape" | "up" | "down" | "tab" | "pageup" | "pagedown" => Command::Guest,
         _ if chord => Command::Guest,
         _ => Command::Type,
@@ -1223,9 +1594,15 @@ mod tests {
             ("v", "c", Command::Paste),
             ("v", "cs", Command::Paste),
             ("v", "p", Command::Paste),
+            ("z", "c", Command::Undo),
+            ("z", "p", Command::Undo),
+            ("z", "cs", Command::Redo),
+            ("z", "ps", Command::Redo),
+            ("y", "c", Command::Redo),
+            ("home", "c", moved(Home, false)),
             ("enter", "", Command::Submit),
         ] {
-            assert_eq!(command(key, mods(m)), want, "{m}+{key}");
+            assert_eq!(command(key, mods(m), false), want, "{m}+{key}");
         }
     }
 
@@ -1253,10 +1630,10 @@ mod tests {
             ("a", "a"),
             ("a", "cs"),
             ("c", "cs"),
-            ("z", "c"),
+            ("z", "a"),
             ("w", "a"),
         ] {
-            assert_eq!(command(key, mods(m)), Command::Guest, "{m}+{key}");
+            assert_eq!(command(key, mods(m), false), Command::Guest, "{m}+{key}");
         }
     }
 
@@ -1269,7 +1646,7 @@ mod tests {
             ("dead_acute", ""),
             ("aacute", ""),
         ] {
-            assert_eq!(command(key, mods(m)), Command::Type, "{m}+{key}");
+            assert_eq!(command(key, mods(m), false), Command::Type, "{m}+{key}");
         }
     }
 
@@ -1286,5 +1663,250 @@ mod tests {
         // The line got shorter: no empty space on the right.
         assert_eq!(scroll_to_show(60.0, 200.0, 100.0, 120.0), 20.0);
         assert_eq!(scroll_to_show(0.0, 200.0, 100.0, 0.0), 0.0);
+    }
+    #[test]
+    fn keys_of_a_field_of_lines() {
+        use Motion::*;
+        let moved = |motion, extend| Command::Move { motion, extend };
+        for (key, m, want) in [
+            ("home", "", moved(LineStart, false)),
+            ("end", "s", moved(LineEnd, true)),
+            ("home", "c", moved(Home, false)),
+            ("end", "cs", moved(End, true)),
+            ("left", "p", moved(LineStart, false)),
+            ("right", "ps", moved(LineEnd, true)),
+            ("up", "", moved(Up, false)),
+            ("down", "s", moved(Down, true)),
+            ("up", "p", moved(Home, false)),
+            ("down", "ps", moved(End, true)),
+            ("pageup", "", moved(PageUp, false)),
+            ("pagedown", "s", moved(PageDown, true)),
+            ("backspace", "p", Command::Delete(LineStart)),
+            ("delete", "p", Command::Delete(LineEnd)),
+            ("enter", "", Command::Newline),
+            ("enter", "s", Command::Newline),
+            ("enter", "c", Command::Submit),
+            ("enter", "p", Command::Submit),
+            ("z", "c", Command::Undo),
+        ] {
+            assert_eq!(command(key, mods(m), true), want, "{m}+{key}");
+        }
+        for (key, m) in [("tab", ""), ("tab", "s"), ("escape", ""), ("up", "c"), ("enter", "a")] {
+            assert_eq!(command(key, mods(m), true), Command::Guest, "{m}+{key}");
+        }
+    }
+
+    // ------------------------------------------------------------ lines
+
+    #[test]
+    fn a_text_of_lines_keeps_its_breaks_and_tabs() {
+        let e = TextEdit::multiline("a\r\nb\rc\u{2028}d\te\u{7}");
+        assert_eq!(e.text(), "a\nb\nc\nd\te");
+        assert!(matches!(multi_line("a\nb\tc"), Cow::Borrowed(_)));
+        let mut e = TextEdit::multiline("");
+        e.paste("one\r\ntwo");
+        assert_eq!(e.text(), "one\ntwo");
+        // One line still flattens.
+        let mut e = TextEdit::new("");
+        e.paste("one\ntwo");
+        assert_eq!(e.text(), "one two");
+    }
+
+    #[test]
+    fn up_and_down_keep_the_column() {
+        let mut e = TextEdit::multiline("long line\nab\nanother line");
+        e.place(7, false);
+        e.go(Motion::Down, false);
+        // "ab" is short: its end.
+        assert_eq!(e.caret(), 12);
+        e.go(Motion::Down, false);
+        // Back at column 7.
+        assert_eq!(e.caret(), 13 + 7);
+        e.go(Motion::Up, false);
+        e.go(Motion::Up, false);
+        assert_eq!(e.caret(), 7);
+        // Past the first line: the start; past the last: the end.
+        e.go(Motion::Up, false);
+        assert_eq!(e.caret(), 0);
+        e.go(Motion::PageDown, true);
+        assert_eq!(e.caret(), e.text().len());
+        assert_eq!(e.selection(), 0..e.text().len());
+        // A horizontal move forgets the column.
+        e.place(1, false);
+        e.go(Motion::Right, false);
+        e.go(Motion::Down, false);
+        assert_eq!(e.caret(), 12);
+    }
+
+    #[test]
+    fn line_motions_stop_at_the_break() {
+        let mut e = TextEdit::multiline("ab\ncd\nef");
+        e.place(4, false);
+        e.go(Motion::LineStart, false);
+        assert_eq!(e.caret(), 3);
+        e.go(Motion::LineEnd, true);
+        assert_eq!(e.selection(), 3..5);
+        e.place(4, false);
+        e.delete(Motion::LineStart);
+        assert_eq!(e.text(), "ab\nd\nef");
+    }
+
+    #[test]
+    fn a_triple_click_selects_the_line_with_its_break() {
+        let mut e = TextEdit::multiline("ab\ncd\nef");
+        e.select_line_at(4);
+        assert_eq!(e.selection(), 3..6);
+        e.select_line_at(8);
+        assert_eq!(e.selection(), 6..8);
+        let mut one = TextEdit::new("one line");
+        one.select_line_at(3);
+        assert_eq!(one.selection(), 0..8);
+    }
+
+    #[test]
+    fn dragging_after_a_double_click_selects_whole_words() {
+        let mut e = TextEdit::new("one two three");
+        let origin = e.unit_at(5, Unit::Word);
+        assert_eq!(origin, 4..7);
+        e.select_units(origin.clone(), 10, Unit::Word);
+        assert_eq!((e.selection(), e.reversed()), (4..13, false));
+        e.select_units(origin.clone(), 1, Unit::Word);
+        assert_eq!((e.selection(), e.reversed()), (0..7, true));
+        // Back inside the first word: the word.
+        e.select_units(origin.clone(), 5, Unit::Word);
+        assert_eq!(e.selection(), 4..7);
+    }
+
+    // ------------------------------------------------------------- undo
+
+    fn typing(e: &mut TextEdit, text: &str) {
+        for c in text.chars() {
+            e.replace_utf16(None, &c.to_string());
+        }
+    }
+
+    #[test]
+    fn undo_takes_back_a_word_at_a_time() {
+        let mut e = TextEdit::new("");
+        typing(&mut e, "hello world");
+        assert!(e.undo());
+        assert_eq!(e.text(), "hello");
+        assert!(e.undo());
+        assert_eq!(e.text(), "");
+        assert!(!e.undo());
+        assert!(e.redo());
+        assert!(e.redo());
+        assert_eq!((e.text(), e.caret()), ("hello world", 11));
+        assert!(!e.redo());
+    }
+
+    #[test]
+    fn moving_the_caret_ends_a_step() {
+        let mut e = TextEdit::new("");
+        typing(&mut e, "ab");
+        e.go(Motion::Left, false);
+        typing(&mut e, "x");
+        assert_eq!(e.text(), "axb");
+        e.undo();
+        assert_eq!((e.text(), e.caret()), ("ab", 1));
+        e.undo();
+        assert_eq!(e.text(), "");
+    }
+
+    #[test]
+    fn a_run_of_backspace_is_one_step_and_typing_another() {
+        let mut e = TextEdit::new("");
+        typing(&mut e, "abc");
+        e.delete(Motion::Left);
+        e.delete(Motion::Left);
+        typing(&mut e, "z");
+        assert_eq!(e.text(), "az");
+        e.undo();
+        assert_eq!(e.text(), "a");
+        e.undo();
+        assert_eq!(e.text(), "abc");
+    }
+
+    #[test]
+    fn undo_brings_back_the_selection_typed_over() {
+        let mut e = TextEdit::new("one two");
+        e.select_word_at(5);
+        typing(&mut e, "2");
+        e.undo();
+        assert_eq!((e.text(), e.selection()), ("one two", 4..7));
+        e.undo();
+        assert_eq!(e.text(), "one two");
+        assert!(!e.can_undo());
+    }
+
+    #[test]
+    fn a_paste_is_a_step_of_its_own() {
+        let mut e = TextEdit::new("");
+        typing(&mut e, "ab");
+        e.paste("cd");
+        typing(&mut e, "ef");
+        e.undo();
+        assert_eq!(e.text(), "abcd");
+        e.undo();
+        assert_eq!(e.text(), "ab");
+    }
+
+    #[test]
+    fn an_edit_after_undo_forgets_the_redo() {
+        let mut e = TextEdit::new("");
+        typing(&mut e, "ab");
+        e.undo();
+        typing(&mut e, "c");
+        assert!(!e.redo());
+        assert_eq!(e.text(), "c");
+    }
+
+    #[test]
+    fn a_composition_is_one_step() {
+        let mut e = TextEdit::new("a ");
+        e.mark_utf16(None, "\u{b4}", None);
+        e.mark_utf16(None, "\u{e9}", None);
+        e.replace_utf16(None, "\u{e9}");
+        assert_eq!(e.text(), "a \u{e9}");
+        e.undo();
+        assert_eq!(e.text(), "a ");
+        assert!(!e.can_undo());
+        // Undo while composing commits it first.
+        e.mark_utf16(None, "x", None);
+        assert!(e.undo());
+        assert_eq!((e.text(), e.marked()), ("a ", None));
+    }
+
+    #[test]
+    fn a_value_from_the_guest_cannot_be_undone() {
+        let mut f = Field::new("");
+        f.edit.insert("draft");
+        assert!(f.edit.can_undo());
+        f.reconcile("", false);
+        assert!(!f.edit.can_undo());
+    }
+
+    #[test]
+    fn what_can_be_undone_is_bounded() {
+        let mut e = TextEdit::new("");
+        for i in 0..(MAX_UNDO + 20) {
+            e.paste(&i.to_string());
+        }
+        let mut n = 0;
+        while e.undo() {
+            n += 1;
+        }
+        assert_eq!(n, MAX_UNDO);
+    }
+
+    #[test]
+    fn a_field_of_lines_reconciles_without_flattening() {
+        let mut f = Field::multiline("a\nb");
+        f.edit.insert("\nc");
+        assert_eq!(f.take_change().as_deref(), Some("a\nb\nc"));
+        // Its echo, with Windows breaks, is still an echo.
+        assert!(!f.reconcile("a\r\nb\r\nc", true));
+        assert!(f.reconcile("other\nnote", true));
+        assert_eq!(f.edit.text(), "other\nnote");
     }
 }

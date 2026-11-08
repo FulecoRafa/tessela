@@ -7,6 +7,7 @@
 //! sway, river, Hyprland, KWin, Wayfire, ...).
 
 mod drag;
+mod area;
 mod field;
 mod fonts;
 mod inspect;

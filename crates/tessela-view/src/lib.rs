@@ -12,6 +12,7 @@
 
 pub mod edit;
 pub mod patch;
+pub mod rich;
 pub mod styled;
 pub mod text;
 
@@ -334,10 +335,12 @@ pub struct Vocabulary {
 }
 
 impl Default for Vocabulary {
-    /// The core components plus the styled primitives (docs/adr/0015).
+    /// The core components plus the styled primitives (docs/adr/0015) and
+    /// the rich components (docs/adr/0026).
     fn default() -> Self {
         let mut specs = core_specs();
         specs.extend(styled::specs());
+        specs.extend(rich::specs());
         Self { specs }
     }
 }
