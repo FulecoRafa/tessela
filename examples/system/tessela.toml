@@ -1,0 +1,40 @@
+# system: what the computer is doing, as widgets for a sidebar (docs/adr/0029).
+# Each one reads an official provider; the backend under it is the system's
+# (MPRIS, UPower, NetworkManager, the notifications and tray of the bridge on
+# Linux; scutil, pmset and UserNotifications on macOS). It knows none of them.
+
+name = "system"
+id = "io.github.fuleco.System"
+trust = "confined"
+
+[surfaces]
+
+[[widgets]]
+name = "media"
+title = "Tocando agora"
+entry = "src/widgets/media.tsx"
+capabilities = ["provider:media"]
+
+[[widgets]]
+name = "battery"
+title = "Bateria"
+entry = "src/widgets/battery.tsx"
+capabilities = ["provider:power"]
+
+[[widgets]]
+name = "network"
+title = "Rede"
+entry = "src/widgets/network.tsx"
+capabilities = ["provider:network"]
+
+[[widgets]]
+name = "notifications"
+title = "Notificações"
+entry = "src/widgets/notifications.tsx"
+capabilities = ["provider:notifications"]
+
+[[widgets]]
+name = "tray"
+title = "Bandeja"
+entry = "src/widgets/tray.tsx"
+capabilities = ["provider:tray"]
