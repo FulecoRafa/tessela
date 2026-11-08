@@ -2,8 +2,16 @@
 
 > Nome provisório ([ADR 0008](docs/adr/0008-nome-provisorio.md)). Licença MIT OR Apache-2.0.
 
-Framework para apps cuja interface e cujas extensões são escritas em **Luau ou
-TSX**, rodam **em sandbox de verdade**, alcançam o mundo só por **módulos**
+**Tessela é uma plataforma de apps para a sessão do desktop.** Um broker liga
+apps e providers por intenções, pedindo permissão ao usuário. Um framework de UI
+deixa qualquer app oferecer janelas e widgets, e qualquer linguagem escrever
+providers.
+
+Ele está para os seus apps como o D-Bus, o xdg-desktop-portal e o banco de
+permissões estão para o Flatpak: fica em cima do sistema, não no lugar dele. No
+Linux, os providers oficiais falam D-Bus por baixo.
+
+A interface e as extensões dos apps são escritas em **Luau ou TSX**, rodam **em sandbox de verdade**, alcançam o mundo só por **módulos**
 declarados no manifesto e são desenhadas por **renderers trocáveis**: GPUI,
 terminal ou headless hoje; remoto, HTML e outros no roteiro.
 
