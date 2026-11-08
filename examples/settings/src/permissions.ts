@@ -12,6 +12,12 @@ export const pending = () => broker.subscribe<Request[]>("pending")() ?? [];
 export const grants = () => broker.subscribe<Grant[]>("grants")() ?? [];
 export const leftBehind = () => broker.subscribe<LeftBehind[]>("leftBehind")() ?? [];
 export const trace = () => broker.subscribe<TraceEntry[]>("trace")() ?? [];
+/** What provider:secrets keeps, by name: the values stay in the system's vault. */
+export interface Secret { owner: string; name: string; created: number; used: number | null; used_by: string | null; installed: boolean }
+export const secrets = () => broker.subscribe<Secret[]>("secrets")() ?? [];
+export const forgetSecret = (s: Secret) => broker.call("forgetSecret", { owner: s.owner, name: s.name });
+/** Asked every time, with no answer kept (broker.rs, asked_each_time). */
+export const eachTime = (r: { provider: string; permission: string }) => r.provider === "secrets" && r.permission === "secrets.elevate";
 /** What the broker could not read or send: without it, an empty list looks like an answer. */
 export interface Problems {
   /** The system's words, for the log. */
@@ -48,6 +54,8 @@ const DECISIONS: Record<string, string> = {
   "malformed": "pedido malformado",
   "too many requests": "pedidos demais",
   "nothing to ask with": "não foi possível perguntar",
+  "confined: its own only": "recusado: um app confinado só alcança os próprios segredos",
+  "elevated": "executado como administrador",
 };
 
 // What the gate refused on its own, with its reason (gate.rs).
@@ -58,7 +66,14 @@ function refusal(decision: string): string | undefined {
   return undefined;
 }
 
-export const decisionText = (decision: string) => DECISIONS[decision] ?? refusal(decision) ?? decision;
+// How an elevation ended, after the system's own prompt (secrets.rs).
+function elevation(decision: string): string | undefined {
+  if (decision.startsWith("elevated, exit ")) return `executado como administrador, terminou com ${decision.slice(15)}`;
+  if (decision.startsWith("not elevated: ")) return `não executado: ${decision.slice(14)}`;
+  return undefined;
+}
+
+export const decisionText = (decision: string) => DECISIONS[decision] ?? refusal(decision) ?? elevation(decision) ?? decision;
 export const decide = (id: number, decision: "once" | "always" | "deny") => broker.call("decide", { id, decision });
 export const revoke = (g: Grant) => broker.call("revoke", { app: g.app, provider: g.provider, permission: g.permission, scope: g.scope });
 
