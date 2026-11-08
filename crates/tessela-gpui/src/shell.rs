@@ -48,6 +48,7 @@ use crate::field;
 use crate::inspect::{InspectCommand, InspectControl, Inspector, WindowInfo};
 #[cfg(not(target_os = "linux"))]
 use crate::layer::{self, Layer};
+use crate::markdown;
 use crate::motion::{self, Motion, Params};
 use crate::svg;
 
@@ -354,6 +355,8 @@ pub(crate) struct Model {
     /// Popup anchors: bounds in their window, written while painting.
     anchors: Rc<RefCell<HashMap<(usize, NodeId), Bounds<Pixels>>>>,
     inputs: field::Inputs,
+    /// Parsed `Markdown` sources, by node.
+    docs: markdown::Docs,
     drag: Rc<RefCell<Option<Drag>>>,
     /// Time-driven `Slider`s (docs/adr/0021), by node.
     motion: Rc<RefCell<HashMap<(usize, NodeId), Motion>>>,
@@ -666,6 +669,7 @@ impl Draw<'_> {
             styled::SLIDER => self.slider(id, r, window, cx),
             styled::INPUT => self.input(id, r, window, cx, false),
             rich::TEXTAREA => self.input(id, r, window, cx, true),
+            rich::MARKDOWN => self.markdown(id, r, window, cx),
             // Drawn in its own window; here it only marks the anchor.
             styled::POPUP => self.anchor_probe(id),
             _ => self.core(id, r, window, cx),
@@ -1319,6 +1323,32 @@ impl Draw<'_> {
             },
         };
         field::input(&self.m.inputs, props, window, cx)
+    }
+
+    /// A `Markdown`, to read.
+    fn markdown(&self, id: NodeId, r: &Retained, window: &mut Window, cx: &mut App) -> AnyElement {
+        let p = P(r);
+        let m = &self.m;
+        let props = markdown::Props {
+            key: (self.slot, id),
+            element_id: eid(self.slot, id),
+            source: p.str("source").unwrap_or_default(),
+            size: p.f32("size").unwrap_or(14.0),
+            palette: markdown::Palette {
+                text: m.color(&p.str("color").unwrap_or_else(|| "$text".into())),
+                muted: m.token_or("textMuted", 0x565b66),
+                heading: m.token_or("yellow", 0xe6b450),
+                link: m.token_or("cyan", 0x39bae6),
+                code_bg: m.token_or("raised", 0x272d38),
+                border: m.token_or("surfaceBorder", 0x2e3542),
+            },
+            on_link: p.handler("on_link"),
+            send: {
+                let ui = self.ui().clone();
+                Rc::new(move |e| ui.send(e))
+            },
+        };
+        markdown::markdown(&m.docs, props, window, cx)
     }
 
     /// Core components, themed.
@@ -2289,6 +2319,7 @@ impl Renderer for Shell {
                     dev: dev_placement,
                     anchors: Rc::default(),
                     inputs: Rc::default(),
+                    docs: Rc::default(),
                     drag: Rc::default(),
                     motion: Rc::default(),
                     regions: Rc::default(),
@@ -2329,6 +2360,9 @@ impl Renderer for Shell {
                                 trees.tree(*slot).is_some_and(|t| t.get(*node).is_some())
                             });
                             m.inputs.borrow_mut().retain(|(slot, node), _| {
+                                trees.tree(*slot).is_some_and(|t| t.get(*node).is_some())
+                            });
+                            m.docs.borrow_mut().retain(|(slot, node), _| {
                                 trees.tree(*slot).is_some_and(|t| t.get(*node).is_some())
                             });
                             cx.notify();

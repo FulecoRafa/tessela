@@ -11,6 +11,7 @@
 //! stable node ids — what a remote renderer will receive over the wire.
 
 pub mod edit;
+pub mod markdown;
 pub mod patch;
 pub mod rich;
 pub mod styled;

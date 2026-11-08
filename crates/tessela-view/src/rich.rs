@@ -17,9 +17,11 @@ use crate::{ComponentSpec, Node, PropSpec, PropType};
 /// Lines of text the user edits: the editing of `Input` with line breaks,
 /// rows that wrap and a scroll.
 pub const TEXTAREA: &str = "TextArea";
+/// A Markdown source, drawn to be read (crate::markdown).
+pub const MARKDOWN: &str = "Markdown";
 
 /// Names of the rich components.
-pub const RICH: &[&str] = &[TEXTAREA];
+pub const RICH: &[&str] = &[TEXTAREA, MARKDOWN];
 
 const fn opt(name: &'static str, ty: PropType) -> PropSpec {
     PropSpec {
@@ -59,6 +61,19 @@ const TEXTAREA_PROPS: &[PropSpec] = &[
     opt("on_key", KEY_EVENT),
 ];
 
+const LINK_EVENT: PropType = PropType::Handler {
+    payload: "{ href: string }",
+};
+
+const MARKDOWN_PROPS: &[PropSpec] = &[
+    req("source", PropType::String),
+    // The size of body text (14); headings are larger.
+    opt("size", PropType::Number),
+    opt("color", PropType::Color),
+    // A link was clicked. Nothing is opened unless the guest does it.
+    opt("on_link", LINK_EVENT),
+];
+
 pub(crate) fn specs() -> Vec<ComponentSpec> {
     let spec = |name, shorthand, props, children, f: fn(&Node) -> Node| ComponentSpec {
         name,
@@ -67,9 +82,40 @@ pub(crate) fn specs() -> Vec<ComponentSpec> {
         children,
         fallback: Some(Arc::new(f)),
     };
-    vec![spec(TEXTAREA, Some("value"), TEXTAREA_PROPS, false, |n| {
-        textarea_fallback(n)
-    })]
+    vec![
+        spec(
+            TEXTAREA,
+            Some("value"),
+            TEXTAREA_PROPS,
+            false,
+            textarea_fallback,
+        ),
+        spec(
+            MARKDOWN,
+            Some("source"),
+            MARKDOWN_PROPS,
+            false,
+            markdown_fallback,
+        ),
+    ]
+}
+
+/// A line of `Text` for each line of the document: headings accented, code
+/// and quotes dimmed.
+fn markdown_fallback(n: &Node) -> Node {
+    use crate::markdown::{self, LineKind};
+    let mut out = Node::new("Column");
+    let blocks = markdown::parse(n.str("source").unwrap_or(""));
+    for line in markdown::lines(&blocks) {
+        let mut text = Node::new("Text").prop("text", line.text);
+        match line.kind {
+            LineKind::Heading(_) => text = text.prop("tone", "accent"),
+            LineKind::Muted => text = text.prop("tone", "muted"),
+            LineKind::Body => {}
+        }
+        out.children.push(text);
+    }
+    out
 }
 
 /// The text as lines of `Text`, or the placeholder dimmed.
@@ -98,10 +144,40 @@ mod tests {
         let n = Node::new(TEXTAREA).prop("value", "one\r\ntwo\n\tthree");
         let out = textarea_fallback(&n);
         assert_eq!(out.kind, "Column");
-        let lines: Vec<_> = out.children.iter().map(|c| c.str("text").unwrap()).collect();
+        let lines: Vec<_> = out
+            .children
+            .iter()
+            .map(|c| c.str("text").unwrap())
+            .collect();
         assert_eq!(lines, ["one", "two", "    three"]);
-        let empty = Node::new(TEXTAREA).prop("value", "").prop("placeholder", "Write");
+        let empty = Node::new(TEXTAREA)
+            .prop("value", "")
+            .prop("placeholder", "Write");
         let out = textarea_fallback(&empty);
-        assert_eq!((out.kind.as_str(), out.str("text")), ("Text", Some("Write")));
+        assert_eq!(
+            (out.kind.as_str(), out.str("text")),
+            ("Text", Some("Write"))
+        );
+    }
+
+    #[test]
+    fn markdown_falls_back_to_lines_of_text() {
+        let n = Node::new(MARKDOWN).prop("source", "# Hi\n\nbody\n\n    code");
+        let out = markdown_fallback(&n);
+        let lines: Vec<_> = out
+            .children
+            .iter()
+            .map(|c| (c.str("text").unwrap(), c.str("tone")))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                ("Hi", Some("accent")),
+                ("", None),
+                ("body", None),
+                ("", None),
+                ("    code", Some("muted"))
+            ]
+        );
     }
 }
