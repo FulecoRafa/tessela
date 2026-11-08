@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -17,6 +18,7 @@ use crate::topic::{AnyTopic, Topic};
 
 type Reply = Pin<Box<dyn Future<Output = Result<Value>>>>;
 type Handler = Rc<dyn Fn(Value) -> Reply>;
+type Guard = Rc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<()>>>>>;
 
 /// A request line longer than this closes the connection.
 const MAX_LINE: usize = 1 << 20;
@@ -27,6 +29,7 @@ pub struct Service {
     pub(crate) name: String,
     topics: BTreeMap<String, Rc<dyn AnyTopic>>,
     methods: BTreeMap<String, Handler>,
+    guards: BTreeMap<String, Guard>,
 }
 
 /// What `describe` answers.
@@ -56,6 +59,7 @@ impl Service {
             name: name.into(),
             topics: BTreeMap::new(),
             methods: BTreeMap::new(),
+            guards: BTreeMap::new(),
         }
     }
 
@@ -72,6 +76,19 @@ impl Service {
         let t = Topic::new(path, initial);
         self.topics.insert(path.to_string(), Rc::new(t.clone()));
         t
+    }
+
+    /// Make reading `path` (`get` and `subscribe`) wait for `f`: an `Err`
+    /// answers `{"error": message}` and the client gets nothing of the topic.
+    /// For data that only some callers may see; the check runs on every read.
+    pub fn guard<F, Fut>(&mut self, path: &str, f: F) -> &mut Self
+    where
+        F: Fn() -> Fut + 'static,
+        Fut: Future<Output = Result<()>> + 'static,
+    {
+        self.guards
+            .insert(path.to_string(), Rc::new(move || Box::pin(f())));
+        self
     }
 
     /// Declare an async method. `A` is the argument type (`serde_json::Value`
@@ -156,6 +173,9 @@ impl Service {
                 }
             }
         });
+        // Set when the client leaves, so a guarded subscription that is still
+        // waiting does not register for a client that is gone.
+        let gone = Rc::new(Cell::new(false));
         let mut reader = BufReader::new(stream);
         let mut buf = String::new();
         loop {
@@ -166,7 +186,7 @@ impl Service {
                 Ok(_) => {}
             }
             match serde_json::from_str::<Value>(&buf) {
-                Ok(Value::Object(req)) => self.dispatch(client, &tx, req),
+                Ok(Value::Object(req)) => self.dispatch(client, &tx, &gone, req),
                 Ok(_) => {
                     let _ = tx.try_send(line(
                         &json!(0),
@@ -183,6 +203,7 @@ impl Service {
                 }
             }
         }
+        gone.set(true);
         for t in self.topics.values() {
             t.drop_client(client);
         }
@@ -191,7 +212,13 @@ impl Service {
         writer.detach();
     }
 
-    fn dispatch(&self, client: u64, tx: &Sender<String>, req: serde_json::Map<String, Value>) {
+    fn dispatch(
+        &self,
+        client: u64,
+        tx: &Sender<String>,
+        gone: &Rc<Cell<bool>>,
+        req: serde_json::Map<String, Value>,
+    ) {
         let id = req.get("id").cloned().unwrap_or(json!(0));
         let send = |key: &str, v: Value| {
             let _ = tx.try_send(line(&id, key, &v));
@@ -203,10 +230,30 @@ impl Service {
                 let topic = path
                     .and_then(Value::as_str)
                     .and_then(|p| self.topics.get(p));
-                match topic {
-                    None => send("error", json!(format!("unknown path {}", shown(path)))),
-                    Some(t) if op == "get" => send("result", t.current()),
-                    Some(t) => t.subscribe(client, id.clone(), tx),
+                let guard = path
+                    .and_then(Value::as_str)
+                    .and_then(|p| self.guards.get(p));
+                match (topic, guard) {
+                    (None, _) => send("error", json!(format!("unknown path {}", shown(path)))),
+                    (Some(t), Some(guard)) => {
+                        let (t, check, tx, gone, get) =
+                            (t.clone(), guard(), tx.clone(), gone.clone(), op == "get");
+                        spawn(async move {
+                            match check.await {
+                                Err(e) => {
+                                    let _ = tx.try_send(line(&id, "error", &json!(e.message())));
+                                }
+                                Ok(()) if get => {
+                                    let _ = tx.try_send(line(&id, "result", &t.current()));
+                                }
+                                Ok(()) if gone.get() => {}
+                                Ok(()) => t.subscribe(client, id, &tx),
+                            }
+                        })
+                        .detach();
+                    }
+                    (Some(t), None) if op == "get" => send("result", t.current()),
+                    (Some(t), None) => t.subscribe(client, id.clone(), tx),
                 }
             }
             Some("unsubscribe") => {

@@ -55,7 +55,7 @@ services = ["audio", "power"]   # sockets it serves: the runner waits for them
 
 | | |
 |---|---|
-| `Service::new(name)` | a service; `topic(path, initial)` → `Topic<T>`; `method(name, async fn)`; `method_sync(name, fn)`; `describe()`; `run(background)` |
+| `Service::new(name)` | a service; `topic(path, initial)` → `Topic<T>`; `guard(path, async fn)` (reading the path waits for it; `Err` refuses); `method(name, async fn)`; `method_sync(name, fn)`; `describe()`; `run(background)` |
 | `Topic<T>` | `publish(v)` (skipped when the JSON is equal), `update(\|v\| ..)`, `get()`; `Send + Sync`, publish from anywhere |
 | methods | `Fn(A) -> Result<R>` (or a future of it): `A: Deserialize` (`Value` for raw args; no args reads as `{}`), `R: Serialize` (`()` is `null`); `Err(e)` answers `{"error": "<e>"}`. Calls run concurrently |
 | `Host` | `add(service)`, `dir(path)`, `shutdown_handle()`, `run(main)` |
