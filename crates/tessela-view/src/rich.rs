@@ -20,8 +20,12 @@ pub const TEXTAREA: &str = "TextArea";
 /// A Markdown source, drawn to be read (crate::markdown).
 pub const MARKDOWN: &str = "Markdown";
 
+/// Rows that open to show the rows under them, drawn as they scroll into
+/// view (crate::tree).
+pub const TREE: &str = "Tree";
+
 /// Names of the rich components.
-pub const RICH: &[&str] = &[TEXTAREA, MARKDOWN];
+pub const RICH: &[&str] = &[TEXTAREA, MARKDOWN, TREE];
 
 const fn opt(name: &'static str, ty: PropType) -> PropSpec {
     PropSpec {
@@ -74,6 +78,31 @@ const MARKDOWN_PROPS: &[PropSpec] = &[
     opt("on_link", LINK_EVENT),
 ];
 
+const ID_EVENT: PropType = PropType::Handler {
+    payload: "{ id: string }",
+};
+
+const TREE_PROPS: &[PropSpec] = &[
+    req("items", PropType::Items),
+    // The id the cursor is on; it follows when this changes.
+    opt("selected", PropType::String),
+    opt("size", PropType::Number),
+    // The font of the items' icons, e.g. "Phosphor-Fill".
+    opt("icon_font", PropType::String),
+    opt("autofocus", PropType::Bool),
+    // A branch opened or closed, by the user: { id, open }.
+    opt(
+        "on_toggle",
+        PropType::Handler {
+            payload: "{ id: string, open: boolean }",
+        },
+    ),
+    // The cursor moved to a row.
+    opt("on_select", ID_EVENT),
+    // A leaf was opened: Enter, or a second click.
+    opt("on_open", ID_EVENT),
+];
+
 pub(crate) fn specs() -> Vec<ComponentSpec> {
     let spec = |name, shorthand, props, children, f: fn(&Node) -> Node| ComponentSpec {
         name,
@@ -97,7 +126,47 @@ pub(crate) fn specs() -> Vec<ComponentSpec> {
             false,
             markdown_fallback,
         ),
+        spec(TREE, None, TREE_PROPS, false, tree_fallback),
     ]
+}
+
+/// A line of `Text` for each row, indented, with what is open by the
+/// items' word; the selected row accented.
+fn tree_fallback(n: &Node) -> Node {
+    use std::collections::HashSet;
+
+    use crate::tree::{self, Item};
+    let items = n.props.get("items").map(tree::items).unwrap_or_default();
+    fn open(items: &[Item], out: &mut HashSet<String>) {
+        for i in items {
+            if i.open == Some(true) {
+                out.insert(i.id.clone());
+            }
+            open(&i.children, out);
+        }
+    }
+    let mut is_open = HashSet::new();
+    open(&items, &mut is_open);
+    let selected = n.str("selected");
+    let mut out = Node::new("Column");
+    for row in tree::flatten(&items, &is_open) {
+        let mark = match (row.branch, row.open) {
+            (true, true) => "▾ ",
+            (true, false) => "▸ ",
+            _ => "  ",
+        };
+        let mut text = format!("{}{mark}{}", "  ".repeat(row.depth), row.label);
+        if let Some(d) = &row.detail {
+            text.push_str("  ");
+            text.push_str(d);
+        }
+        let mut t = Node::new("Text").prop("text", text);
+        if selected == Some(row.id.as_str()) {
+            t = t.prop("tone", "accent");
+        }
+        out.children.push(t);
+    }
+    out
 }
 
 /// A line of `Text` for each line of the document: headings accented, code
@@ -157,6 +226,31 @@ mod tests {
         assert_eq!(
             (out.kind.as_str(), out.str("text")),
             ("Text", Some("Write"))
+        );
+    }
+
+    #[test]
+    fn a_tree_falls_back_to_indented_rows() {
+        let items = serde_json::json!([
+            { "id": "a", "label": "src", "open": true, "children": [
+                { "id": "b", "label": "lib.rs", "detail": "2 KB" },
+            ]},
+            { "id": "c", "label": "docs", "branch": true },
+        ]);
+        let n = Node::new(TREE).prop("items", items).prop("selected", "b");
+        let out = tree_fallback(&n);
+        let lines: Vec<_> = out
+            .children
+            .iter()
+            .map(|c| (c.str("text").unwrap(), c.str("tone")))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                ("▾ src", None),
+                ("    lib.rs  2 KB", Some("accent")),
+                ("▸ docs", None)
+            ]
         );
     }
 

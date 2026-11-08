@@ -17,6 +17,7 @@ mod markdown;
 mod motion;
 mod shell;
 mod svg;
+mod tree;
 
 pub use inspect::{InspectCommand, InspectControl, Inspector, RenderProbe, WindowInfo};
 pub use shell::{ImageResolver, Shell, Theme};

@@ -51,6 +51,7 @@ use crate::layer::{self, Layer};
 use crate::markdown;
 use crate::motion::{self, Motion, Params};
 use crate::svg;
+use crate::tree as tree_el;
 
 // ---------------------------------------------------------------- options
 
@@ -357,6 +358,8 @@ pub(crate) struct Model {
     inputs: field::Inputs,
     /// Parsed `Markdown` sources, by node.
     docs: markdown::Docs,
+    /// What is open in each `Tree`, and its cursor, by node.
+    outlines: tree_el::Trees,
     drag: Rc<RefCell<Option<Drag>>>,
     /// Time-driven `Slider`s (docs/adr/0021), by node.
     motion: Rc<RefCell<HashMap<(usize, NodeId), Motion>>>,
@@ -670,6 +673,7 @@ impl Draw<'_> {
             styled::INPUT => self.input(id, r, window, cx, false),
             rich::TEXTAREA => self.input(id, r, window, cx, true),
             rich::MARKDOWN => self.markdown(id, r, window, cx),
+            rich::TREE => self.tree(id, r, window, cx),
             // Drawn in its own window; here it only marks the anchor.
             styled::POPUP => self.anchor_probe(id),
             _ => self.core(id, r, window, cx),
@@ -1349,6 +1353,36 @@ impl Draw<'_> {
             },
         };
         markdown::markdown(&m.docs, props, window, cx)
+    }
+
+    /// A `Tree` of rows that open.
+    fn tree(&self, id: NodeId, r: &Retained, window: &mut Window, cx: &mut App) -> AnyElement {
+        let p = P(r);
+        let m = &self.m;
+        let props = tree_el::Props {
+            key: (self.slot, id),
+            element_id: eid(self.slot, id),
+            items: r.props.get("items").cloned().unwrap_or(Value::Null),
+            selected: p.str("selected"),
+            size: p.f32("size").unwrap_or(13.0),
+            icon_font: p.str("icon_font").map(SharedString::from),
+            autofocus: p.bool("autofocus"),
+            palette: tree_el::Palette {
+                text: m.token_or("text", 0xbfbdb6),
+                muted: m.token_or("textMuted", 0x565b66),
+                selected: m.token_or("yellow", 0xe6b450),
+                on_selected: m.token_or("onAccent", 0x0b0e14),
+                hover: m.token_or("raised", 0x272d38),
+            },
+            on_toggle: p.handler("on_toggle"),
+            on_select: p.handler("on_select"),
+            on_open: p.handler("on_open"),
+            send: {
+                let ui = self.ui().clone();
+                Rc::new(move |e| ui.send(e))
+            },
+        };
+        tree_el::tree(&m.outlines, props, window, cx)
     }
 
     /// Core components, themed.
@@ -2320,6 +2354,7 @@ impl Renderer for Shell {
                     anchors: Rc::default(),
                     inputs: Rc::default(),
                     docs: Rc::default(),
+                    outlines: Rc::default(),
                     drag: Rc::default(),
                     motion: Rc::default(),
                     regions: Rc::default(),
@@ -2363,6 +2398,9 @@ impl Renderer for Shell {
                                 trees.tree(*slot).is_some_and(|t| t.get(*node).is_some())
                             });
                             m.docs.borrow_mut().retain(|(slot, node), _| {
+                                trees.tree(*slot).is_some_and(|t| t.get(*node).is_some())
+                            });
+                            m.outlines.borrow_mut().retain(|(slot, node), _| {
                                 trees.tree(*slot).is_some_and(|t| t.get(*node).is_some())
                             });
                             cx.notify();

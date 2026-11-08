@@ -16,6 +16,7 @@ pub mod patch;
 pub mod rich;
 pub mod styled;
 pub mod text;
+pub mod tree;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -168,6 +169,8 @@ pub enum PropType {
     Place,
     /// An absolute path or a list of them (styled::paths).
     Paths,
+    /// The items of a `Tree` (tree::is_items).
+    Items,
     /// One of a fixed set of strings.
     Enum(&'static [&'static str]),
     /// An event prop: a guest function or an action. `payload` documents what
@@ -190,6 +193,7 @@ impl PropType {
             PropType::Radius => styled::radius(v).is_some(),
             PropType::Place => styled::place(v).is_some(),
             PropType::Paths => styled::paths(v).is_some(),
+            PropType::Items => tree::is_items(v),
             PropType::Enum(options) => v.as_str().is_some_and(|s| options.contains(&s)),
             PropType::Handler { .. } => Handler::from_value(v).is_some(),
         }
@@ -207,6 +211,9 @@ impl PropType {
             PropType::Radius => "number or [tl, tr, br, bl]".into(),
             PropType::Place => "{ top?, right?, bottom?, left? } of numbers".into(),
             PropType::Paths => "absolute path or a list of them".into(),
+            PropType::Items => {
+                "list of { id, label, icon?, detail?, children?, branch?, open? }".into()
+            }
             PropType::Enum(options) => format!("one of {}", options.join("|")),
             PropType::Handler { .. } => "function or action".into(),
         }
