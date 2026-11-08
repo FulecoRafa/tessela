@@ -4,7 +4,8 @@ Estado: aceita, implementada em parte. O crate [`tessela-dbus`](../../crates/tes
 fala MPRIS, UPower, NetworkManager, `org.freedesktop.Notifications` e
 StatusNotifierWatcher; seus testes rodam sobre conexões D-Bus ponto a ponto, sem daemon,
 e passam no macOS. **Nada foi verificado contra um barramento de sessão Linux de
-verdade:** a máquina Linux estava fora do ar. No macOS existem os backends de energia
+verdade:** a máquina Linux estava fora do ar; o código `cfg(linux)` só foi conferido pelo
+compilador, numa checagem cruzada a partir do Mac. No macOS existem os backends de energia
 (`pmset`), rede (`scutil`) e notificações (UserNotifications, só dentro de um bundle).
 
 Complementa as ADRs [0022](0022-sdk-rust-e-servicos-num-processo.md) e
@@ -119,6 +120,15 @@ permissão e repassam ao bridge.
 - **Bandeja sem watcher dono.** Com o watcher de outro programa, o bridge se registra
   nele como host (como `tessela-desktop` já faz). Sem watcher, o bridge é o watcher e o
   host.
+- **O objeto existe antes do nome.** As interfaces entram na conexão
+  (`Builder::serve_at`) antes de ela ficar pronta, e o nome só é pedido depois: quem
+  chama logo que o nome aparece já encontra o objeto. Se o nome volta `Exists`, o bridge
+  tira o objeto que serviria por ele.
+- **No macOS,** o bridge mostra as notificações dos apps Tessela pelo UserNotifications
+  quando roda de dentro de `Tessela.app`: o cliente procura o executável do bundle em
+  `/Applications` e `~/Applications` antes do próprio, para que o sistema veja um só
+  remetente, o Tessela, com um só pedido de autorização. O app que postou vai no
+  subtítulo e agrupa as notificações (`threadIdentifier`).
 
 ### Quem chama pelo D-Bus é um chamador externo
 
@@ -157,7 +167,22 @@ mostra pelo registro, como os de qualquer app.
   é o código real.
 - Um teste opcional sobe o `dbus-daemon` (o do Homebrew, no macOS) quando ele está no
   PATH: um "mako" de mentira ocupa `org.freedesktop.Notifications` e o bridge fica de fora.
-- Os widgets renderizam sem janela na barra, verificados pelo CLI do devtools.
+- Os widgets renderizam sem janela na barra, verificados pelo CLI do devtools no macOS:
+  `tessela run examples/sidebar --headless --devtools` com `examples/system` em
+  `TESSELA_APPS`. Sem janela não há onde perguntar, e o broker recusa as cinco leituras
+  ("nothing to ask with"); os widgets mostram "precisa da sua permissão", e os de mídia e
+  bandeja, que leem `status` sem permissão, mostram `unsupported`. Com um observador
+  ligado ao broker (`{"op":"watch"}`), as cinco perguntas ficaram pendentes,
+  `tessela permissions decide <id> once` as liberou, e `devtools tree bar` mostrou a
+  bateria, o Wi-Fi e uma notificação postada pelo bridge. `devtools introspect` listou os
+  serviços da barra e os do bridge, e com `--project system.widget-battery` os do
+  processo de um widget.
+- O código só de Linux é conferido do Mac com `cargo check --target
+  x86_64-unknown-linux-gnu -p tessela-cli --no-default-features`, com o `zig cc` como
+  compilador C dos crates `-sys`. Isso só confere tipos: nada liga nem roda.
+- O bridge foi exercitado no macOS por um script: postar, listar, dispensar, e uma
+  segunda instância que sai ao ver a trava. O caminho do UserNotifications dentro de um
+  bundle só foi compilado; rodá-lo pediria a autorização de notificações no Mac.
 
 ## Consequências
 
@@ -176,9 +201,21 @@ mostra pelo registro, como os de qualquer app.
 - **Revogar não fecha uma assinatura já aberta** nos providers oficiais: a permissão é
   conferida a cada `get` e `subscribe`, mas uma revogação só vale na próxima.
 - **Bluetooth (BlueZ)** ficou de fora.
-- **Componentes.** Os widgets usam só o vocabulário de widget atual (`Box`, `Label`,
-  `Image` de ícone, `Ring`). Uma barra de progresso de mídia e uma imagem de capa (a
-  `artUrl` do MPRIS é um arquivo ou uma URL, não um ícone) precisariam de componentes
-  novos no vocabulário, que é de outra frente.
+- **Componentes.** Nenhum componente novo foi preciso: os widgets usam os do kit
+  (`MediaPlayer`, `NotificationCard`, `Meter`, `Icon`), que já têm capa (`Image`) e linha
+  de progresso (`Slider`). Falta ao provider, não ao vocabulário, a posição da faixa: o
+  MPRIS não a manda com os metadados (`Position` não emite `PropertiesChanged`), e a
+  linha fica parada no começo até o provider ler `Position` e publicar com a hora.
+- **Ações e cliques de volta ao app Tessela.** Uma notificação que veio pelo D-Bus
+  devolve a ação a quem a postou (`ActionInvoked`). Uma postada por um app Tessela (por
+  `post`) não tem caminho de volta: `invoke` não chega ao app, nem no Linux nem no
+  macOS (onde a resposta do clique iria ao delegate do `UNUserNotificationCenter`, que o
+  bridge não tem). Pede um tópico ou um intent por app no provider.
+- **Identidade do bridge no macOS.** Fora de `Tessela.app` o sistema não mostra nada, e o
+  `status` diz isso. Um `tessela` de desenvolvimento ao lado de um `Tessela.app`
+  instalado usa o bridge do bundle, que pode ser de outra versão.
+- **Pré-autorizar sem prompt.** `grant` no broker exige um escopo, então uma permissão sem
+  escopo (todas as desta ADR) só se dá respondendo a uma pergunta. Para testes sem janela
+  isso pede um observador do broker.
 - **Now Playing no macOS** só com API pública que leia outros apps, se um dia houver.
 - **Windows** é só o mapa acima.
