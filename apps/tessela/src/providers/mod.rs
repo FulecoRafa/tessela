@@ -10,6 +10,8 @@ pub(crate) mod system;
 mod media;
 mod network;
 mod power;
+mod notifications;
+mod tray;
 
 /// What the permissions of the official providers are called. The others say
 /// so in their manifests.
@@ -19,10 +21,12 @@ pub const TITLES: &[(&str, &[(&str, &str)])] = &[
     ("media", media::TITLES),
     ("network", network::TITLES),
     ("power", power::TITLES),
+    ("notifications", notifications::TITLES),
+    ("tray", tray::TITLES),
 ];
 
 pub fn official(name: &str) -> bool {
-    matches!(name, "files" | "permissions" | "registry" | "settings" | "media" | "network" | "power")
+    matches!(name, "files" | "permissions" | "registry" | "settings" | "media" | "network" | "power" | "notifications" | "tray")
 }
 
 pub fn run(name: &str) -> anyhow::Result<()> {
@@ -34,6 +38,8 @@ pub fn run(name: &str) -> anyhow::Result<()> {
         "media" => media::run(),
         "network" => network::run(),
         "power" => power::run(),
+        "notifications" => notifications::run(),
+        "tray" => tray::run(),
         other => anyhow::bail!("no official provider named '{other}'"),
     }
 }

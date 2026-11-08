@@ -324,6 +324,8 @@ const CONFINED_MAY_ASK: &[&str] = &[
     "provider:media",
     "provider:network",
     "provider:power",
+    "provider:notifications",
+    "provider:tray",
 ];
 
 /// Whether a capability takes a guest to the service called `service`: by
