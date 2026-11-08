@@ -9,7 +9,8 @@ use crate::broker;
 
 /// The `status` topic: `ok`, `unsupported` (this system has no backend for the
 /// function), `unavailable` (it has one, and it does not answer: no UPower, no
-/// session bus) or `taken` (another program owns the name, with `owner`).
+/// session bus), `taken` (another program owns the name, with `owner`) or
+/// `denied` (the system's own setting turns it off).
 pub fn status(state: &str, detail: impl Serialize) -> Value {
     json!({ "state": state, "detail": detail })
 }

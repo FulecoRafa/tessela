@@ -24,6 +24,9 @@ use tessela_service::{Error, Host, Service, Timer, Topic};
 use crate::broker;
 use crate::providers::system;
 
+#[cfg(target_os = "macos")]
+mod user_notifications;
+
 /// What a D-Bus caller asks for when it posts: the permission of `provider:notifications`.
 pub const POST: &str = "notifications.post";
 pub const POST_TITLE: &str = "Mostrar notificações";
@@ -126,14 +129,20 @@ pub fn run() -> anyhow::Result<()> {
         let replaces = p.replaces;
         let n = notification(p);
         let posted = n.clone();
-        let (id, _) = s.post(n, replaces);
+        let (id, dropped) = s.post(n, replaces);
+        if let Some(old) = dropped {
+            system_remove(old.id);
+        }
         system_notify(id, &posted);
         Ok(id)
     });
     let (s, b) = (store.clone(), bus.clone());
     notes.method("dismiss", move |a: Id| {
         let (s, b) = (s.clone(), b.clone());
-        async move { Ok(tessela_dbus::notifications::close(b.conn().as_ref(), &s, a.id, tessela_dbus::notifications::Reason::Dismissed).await) }
+        async move {
+            system_remove(a.id);
+            Ok(tessela_dbus::notifications::close(b.conn().as_ref(), &s, a.id, tessela_dbus::notifications::Reason::Dismissed).await)
+        }
     });
     let (s, b) = (store.clone(), bus.clone());
     notes.method("invoke", move |a: Invoke| {
@@ -205,13 +214,36 @@ async fn activate(_: &Bus, _: &[Item], _: &str, _: bool) -> Result<(), Error> {
     Err(Error::msg("unsupported"))
 }
 
-/// A tessela app's notification, shown by the system too where it can.
-fn system_notify(_id: u32, _n: &Notification) {}
+/// A tessela app's notification, shown by the system too where it can. On
+/// Linux the bridge is that system (or someone else is, and the app's
+/// notification stays in tessela).
+fn system_notify(_id: u32, _n: &Notification) {
+    #[cfg(target_os = "macos")]
+    user_notifications::show(_id, _n);
+}
+
+fn system_remove(_id: u32) {
+    #[cfg(target_os = "macos")]
+    user_notifications::remove(_id);
+}
 
 #[cfg(not(target_os = "linux"))]
 impl Backend {
     async fn run(self) {
-        self.notes_status.publish(system::status("ok", "kept by tessela; the system does not show them"));
+        #[cfg(target_os = "macos")]
+        let bundle = user_notifications::bundle();
+        #[cfg(not(target_os = "macos"))]
+        let bundle: Option<String> = None;
+        match bundle {
+            #[cfg(target_os = "macos")]
+            Some(bundle) => user_notifications::start(bundle, self.notes_status.clone()),
+            _ => {
+                self.notes_status.publish(system::status(
+                    "ok",
+                    "kept by tessela: the system shows them only from inside an app bundle (packaging/macos)",
+                ));
+            }
+        }
         self.tray_status.publish(system::unsupported("no public API reads other apps' status items on this system"));
     }
 }
@@ -400,7 +432,18 @@ fn connect(service: &str) -> std::io::Result<UnixStream> {
     if crate::confine::active() {
         return Err(std::io::Error::other("a sandbox does not start the bridge"));
     }
-    let mut c = Command::new(std::env::current_exe()?);
+    let mut failed = std::io::Error::other("no executable to start the bridge from");
+    for exe in executables() {
+        match start(&exe, service) {
+            Ok(c) => return Ok(c),
+            Err(e) => failed = std::io::Error::other(format!("{}: {e}", exe.display())),
+        }
+    }
+    Err(failed)
+}
+
+fn start(exe: &std::path::Path, service: &str) -> std::io::Result<UnixStream> {
+    let mut c = Command::new(exe);
     // It answers for every app, so not as the one that happened to ask first.
     c.arg("bridge").env_remove("TESSELA_APP").stdin(Stdio::null()).stdout(Stdio::null()).stderr(broker::log_file());
     {
@@ -413,6 +456,7 @@ fn connect(service: &str) -> std::io::Result<UnixStream> {
         match UnixStream::connect(socket(service)) {
             Ok(c) => break Ok(c),
             Err(e) if Instant::now() > deadline => break Err(e),
+            // An older Tessela.app without `bridge`, say: the next one.
             Err(_) if matches!(started.try_wait(), Ok(Some(status)) if !status.success()) => {
                 break Err(std::io::Error::other("the bridge did not start"));
             }
@@ -421,6 +465,30 @@ fn connect(service: &str) -> std::io::Result<UnixStream> {
     };
     broker::reap(started, "bridge");
     connected
+}
+
+/// What the bridge may run as, in order. On macOS, Tessela.app's first when
+/// it is installed: the system shows the notifications as coming from the
+/// bundle the bridge runs in, and that should not be whichever app happened
+/// to start it.
+fn executables() -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+        for app in [PathBuf::from("/Applications"), home.join("Applications")] {
+            let stub = app.join("Tessela.app/Contents/MacOS/tessela");
+            if stub.is_file() {
+                found.push(stub);
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && !found.contains(&exe)
+    {
+        found.push(exe);
+    }
+    found
 }
 
 /// One `call` to the bridge's `service`. Blocking: run it with `unblock`.
