@@ -6956,6 +6956,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessela-dbus"
+version = "0.1.0"
+dependencies = [
+ "async-io",
+ "enumflags2",
+ "futures-lite",
+ "log",
+ "serde",
+ "serde_json",
+ "zbus",
+]
+
+[[package]]
 name = "tessela-desktop"
 version = "0.1.0"
 dependencies = [

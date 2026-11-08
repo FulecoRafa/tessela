@@ -14,6 +14,7 @@ default-members = [
     "crates/tessela-timer",
     "crates/tessela-state",
     "crates/tessela-desktop",
+    "crates/tessela-dbus",
     "crates/tessela-tui",
     "apps/marathon",
     "sdk/rust",
@@ -40,6 +41,7 @@ tessela-tui = { path = "crates/tessela-tui" }
 tessela-gpui = { path = "crates/tessela-gpui" }
 tessela-state = { path = "crates/tessela-state" }
 tessela-desktop = { path = "crates/tessela-desktop" }
+tessela-dbus = { path = "crates/tessela-dbus" }
 # external
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
