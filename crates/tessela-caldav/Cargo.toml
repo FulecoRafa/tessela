@@ -1,0 +1,27 @@
+[package]
+name = "tessela-caldav"
+description = "CalDAV without a UI: discovery, tasks (VTODO) synced with markdown, and events (VEVENT) over a range"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# Taken from Fuchico (crates/fuchico-core/src/caldav) so that Fuchico and
+# provider:calendar share one client. It knows nothing of Tessela: no broker,
+# no service, no keyring (passwords go through `config::Credentials`).
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+regex = "1"
+chrono = { version = "0.4", features = ["serde"] }
+tempfile = "3"
+reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "http2"] }
+quick-xml = "0.41.0"
+icalendar = { version = "0.17.12", features = ["chrono-tz"] }
+uuid = { version = "1", features = ["v4"] }
+sha2 = "0.11.0"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros"] }
+wiremock = "0.6.5"

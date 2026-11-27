@@ -108,11 +108,21 @@ export default function Prompt() {
               </Box>
               {r.scope ? <Scope scope={r.scope} /> : null}
               <Box grow />
-              <Label text="Você pode mudar esta resposta em Configurações > Permissões." size={11} color="$textFaint" maxWidth={410} />
+              {permissions.eachTime(r) ? (
+                <Label text="A senha, se o sistema pedir, vai para a janela do próprio sistema, não para o Tessela." size={11} color="$textFaint" maxWidth={410} wrap />
+              ) : (
+                <Label text="Você pode mudar esta resposta em Configurações > Permissões." size={11} color="$textFaint" maxWidth={410} />
+              )}
               <Box gap={8} justify="end">
                 <ActionButton label="Negar" onClick={() => permissions.decide(r.id, "deny")} />
-                <ActionButton label="Permitir uma vez" onClick={() => permissions.decide(r.id, "once")} />
-                <ActionButton label="Permitir sempre" primary accent="$yellow" onClick={() => permissions.decide(r.id, "always")} />
+                {permissions.eachTime(r) ? (
+                  <ActionButton label="Permitir desta vez" primary accent="$yellow" onClick={() => permissions.decide(r.id, "once")} />
+                ) : (
+                  <>
+                    <ActionButton label="Permitir uma vez" onClick={() => permissions.decide(r.id, "once")} />
+                    <ActionButton label="Permitir sempre" primary accent="$yellow" onClick={() => permissions.decide(r.id, "always")} />
+                  </>
+                )}
               </Box>
             </Box>
           );

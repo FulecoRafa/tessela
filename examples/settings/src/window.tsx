@@ -2,6 +2,7 @@
 // decided, and what happened. All of it drawn from data: no app's code runs here.
 import { ActionButton } from "@tessela/kit/components/ActionButton";
 import { Toggle } from "@tessela/kit/components/Toggle";
+import { hm, shortDate } from "@tessela/kit/lib/format";
 import * as permissions from "./permissions";
 import type { Field, Tab } from "./permissions";
 
@@ -156,6 +157,35 @@ function Permissions() {
   );
 }
 
+const when = (ms: number) => `${shortDate(new Date(ms))} ${hm(new Date(ms))}`;
+
+// Names only: a value never leaves the vault for this window.
+function Secrets() {
+  const all = permissions.secrets();
+  if (all.length === 0) {
+    return (
+      <Box direction="column" gap={4}>
+        <Label text="Nenhum segredo guardado" color="$textMuted" />
+        <Label text="Senhas e tokens que os apps guardam pelo Tessela ficam no cofre do sistema e aparecem aqui pelo nome." size={11} color="$textFaint" wrap />
+      </Box>
+    );
+  }
+  return (
+    <Box direction="column" gap={4}>
+      {all.map((s) => (
+        <Decision
+          key={`${s.owner}/${s.name}`}
+          title={`${s.owner} · ${s.name}`}
+          scope={s.used ? `usado ${when(s.used)}${s.used_by && s.used_by !== s.owner ? ` por ${s.used_by}` : ""}` : `guardado ${when(s.created)}, nunca usado`}
+        >
+          {s.installed ? null : <NotInstalled />}
+          <ActionButton label="Esquecer" onClick={() => permissions.forgetSecret(s)} />
+        </Decision>
+      ))}
+    </Box>
+  );
+}
+
 function Activity() {
   return (
     <Box direction="column" gap={2}>
@@ -222,6 +252,7 @@ export default function SettingsWindow() {
           {() => permissions.tabs().map((t) => <NavItem key={`${t.space}/${t.title}`} id={`${t.space}/${t.title}`} title={t.title} />)}
           <NavItem id="permissions" title="Permissões" />
           <NavItem id="activity" title="Atividade" />
+          <NavItem id="secrets" title="Segredos" />
         </Box>
         <Box grow scroll direction="column" gap={14} padding={22}>
           {() => <Problems />}
@@ -229,6 +260,7 @@ export default function SettingsWindow() {
             const shown = page();
             if (shown === "permissions") return <Permissions />;
             if (shown === "activity") return <Activity />;
+            if (shown === "secrets") return <Secrets />;
             const tab = permissions.tabs().find((t) => `${t.space}/${t.title}` === shown);
             return tab ? <Settings tab={tab} /> : null;
           }}

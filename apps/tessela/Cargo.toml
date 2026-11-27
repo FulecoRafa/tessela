@@ -31,10 +31,23 @@ gpui = { workspace = true, optional = true }
 gpui_platform = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
 rusqlite = { version = "0.41.1", features = ["bundled"] }
+# provider:calendar (docs/adr/0030): CalDAV, over reqwest, on a tokio runtime of its own.
+tessela-caldav = { path = "../../crates/tessela-caldav" }
+chrono = "0.4"
+uuid = { version = "1", features = ["v4"] }
+tokio = { version = "1", features = ["rt-multi-thread"] }
 
-# The bridge's notifications in macOS's own list (src/bridge/user_notifications.rs).
 [target.'cfg(target_os = "macos")'.dependencies]
+# The bridge's notifications in macOS's own list (src/bridge/user_notifications.rs).
 objc2 = "0.6"
 objc2-foundation = "0.3"
 objc2-user-notifications = "0.3"
 block2 = "0.6"
+# provider:secrets keeps secrets in the system's vault (docs/adr/0028).
+security-framework = "3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+secret-service = { version = "5", features = ["rt-async-io-crypto-rust"] }
+
+[dev-dependencies]
+tempfile = "3"

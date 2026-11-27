@@ -31,4 +31,7 @@ Escreva um ADR novo que substitui o antigo; não reescreva o histórico.
 | [0024](0024-ecossistema-broker-e-confinamento.md) | Ecossistema: níveis de confiança, broker, contribuições no manifesto e permissões em runtime | aceita |
 | [0025](0025-edicao-no-input.md) | `Input` edita: cursor, seleção, área de transferência e composição pelo `InputHandler` | aceita |
 | [0026](0026-componentes-ricos.md) | Componentes ricos: `TextArea`, `Markdown` e `Tree`, com fallback; só `Markdown` em widgets | aceita |
+| [0027](0027-apps-externos.md) | Apps externos: `[native]` no manifesto, identidade pelas credenciais do par, `tessela open` e `tessela_service::platform` | aceita |
+| [0028](0028-provider-secrets.md) | `provider:secrets`: o cofre do sistema com dono por app, sem texto claro; o índice no Settings; elevação pelo polkit e pelo Authorization Services | aceita |
 | [0029](0029-integracao-com-o-sistema.md) | Integração com o sistema: um provider por função, um backend por SO; o Tessela em cima do D-Bus | aceita |
+| [0030](0030-provider-calendar.md) | `provider:calendar`: CalDAV num cache SQLite, o tópico `events` sobre um intervalo, `create` e `update`; a senha no `provider:secrets`; o crate `tessela-caldav` | aceita |

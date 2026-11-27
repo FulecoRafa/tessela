@@ -263,8 +263,9 @@ mesmo num mundo só dele.
 - **O broker só responde.** Ele não inicia processos confinados (só o Settings) nem
   roteia chamadas: quem pergunta antes de agir é o provider oficial, ou o gate diante de
   um provider de terceiro. O protocolo não tem versão nem `caller`.
-- **O catálogo de providers é pequeno.** Os oficiais são só quatro: `files`,
-  `permissions`, `registry` e `settings`. O `command` de um provider de terceiro só tem
+- **O catálogo de providers é pequeno.** Os oficiais são `files`, `permissions`,
+  `registry`, `settings`, `secrets` e `calendar`. O `secrets` não foi usado contra o
+  chaveiro real, e o `calendar` não foi usado contra um servidor CalDAV real. O `command` de um provider de terceiro só tem
   limites no Linux, no domínio dele; no macOS roda como o usuário.
 - **Intents não têm permissão.** `intent:<app>/<nome>` não existe, por isso um app
   confinado não pode usar `provider:registry`. Entregar um intent não passa pelo
