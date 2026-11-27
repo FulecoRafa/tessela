@@ -315,7 +315,18 @@ fn valid_name(s: &str) -> bool {
 /// All a confined project may ask for: what touches nothing outside itself,
 /// and the official providers that ask the broker. Anything else would act on
 /// the desktop with no one to ask (`provider:registry` runs any app's intents).
-const CONFINED_MAY_ASK: [&str; 5] = ["context", "state", "timer", "provider:files", "provider:settings"];
+const CONFINED_MAY_ASK: &[&str] = &[
+    "context",
+    "state",
+    "timer",
+    "provider:files",
+    "provider:settings",
+    "provider:media",
+    "provider:network",
+    "provider:power",
+    "provider:notifications",
+    "provider:tray",
+];
 
 /// Whether a capability takes a guest to the service called `service`: by
 /// either of its two names, or by a wildcard (`Grants::allows`).

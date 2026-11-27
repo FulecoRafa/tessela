@@ -901,6 +901,8 @@ tessela devtools [--project NAME] <command>
   node <surface> <id>           one node: props, handlers, path; bounds if highlighted and drawn
   highlight <surface> <id>|off  outline a node in the running shell
   pick                          next click in the shell selects a node; prints it
+  introspect [service]          the run's services and the bridge's: topics with
+                                their values, methods, a provider's permissions
   ui                            graphical devtools (a window of its own)";
 
 pub(crate) fn socket(project: Option<&str>) -> anyhow::Result<PathBuf> {
@@ -1524,7 +1526,76 @@ pub fn client(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
                 break;
             }
         }
+        "introspect" => introspect(&sock, arg(1).as_deref())?,
         other => anyhow::bail!("unknown devtools command {other}\n{USAGE}"),
+    }
+    Ok(())
+}
+
+/// The service sockets of a run, and the bridge's: `(name, socket)`, by name.
+fn service_sockets(sock: &Path) -> Vec<(String, PathBuf)> {
+    let mut found = Vec::new();
+    let dirs = [(sock.with_file_name("services"), ""), (crate::bridge::dir(), "bridge/")];
+    for (dir, prefix) in dirs {
+        let mut here: Vec<(String, PathBuf)> = std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let path = e.path();
+                let name = path.file_name()?.to_str()?.strip_suffix(".sock")?.to_string();
+                Some((format!("{prefix}{name}"), path))
+            })
+            .collect();
+        here.sort();
+        found.extend(here);
+    }
+    found
+}
+
+/// `introspect [service]`: what each service answers, as `busctl introspect`
+/// shows a D-Bus object. Topics with their value, methods, and, for an
+/// official provider, the permissions it asks for. A guarded topic is not
+/// read: that would ask the broker, for nobody, on this command's behalf.
+fn introspect(sock: &Path, only: Option<&str>) -> anyhow::Result<()> {
+    let sockets: Vec<_> = service_sockets(sock).into_iter().filter(|(n, _)| only.is_none_or(|o| n == o || n.strip_prefix("bridge/") == Some(o))).collect();
+    if sockets.is_empty() {
+        anyhow::bail!("no service named {}", only.unwrap_or("at all"));
+    }
+    for (name, path) in sockets {
+        let d = match ask(&path, json!({ "id": 1, "op": "describe" })) {
+            Ok(d) => d["result"].clone(),
+            Err(e) => {
+                println!("{name}  (not answering: {e})\n");
+                continue;
+            }
+        };
+        println!("{name}  {}", path.display());
+        println!("  {:<20} {:<8} VALUE", "NAME", "TYPE");
+        let guarded: Vec<&str> = d["guarded"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        for topic in d["paths"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            let value = if guarded.contains(&topic) {
+                "(guarded: read with a permission)".to_string()
+            } else {
+                match ask(&path, json!({ "id": 2, "op": "get", "path": topic })) {
+                    Ok(v) => short(&v["result"], 60),
+                    Err(e) => format!("(error: {e})"),
+                }
+            };
+            println!("  {topic:<20} {:<8} {value}", "topic");
+        }
+        for method in d["methods"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            println!("  {method:<20} method");
+        }
+        let provider = name.strip_prefix("bridge/").unwrap_or(&name);
+        if !name.starts_with("bridge/")
+            && let Some((_, titles)) = crate::providers::TITLES.iter().find(|(p, _)| *p == provider)
+        {
+            for (permission, title) in titles.iter() {
+                println!("  {permission:<20} {:<8} {title}", "perm");
+            }
+        }
+        println!();
     }
     Ok(())
 }

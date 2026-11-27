@@ -6942,16 +6942,21 @@ name = "tessela-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "block2 0.6.2",
  "crossbeam-channel",
  "futures",
  "gpui-platform-gpui-unofficial",
  "gpui-unofficial",
  "libc",
  "log",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "objc2-user-notifications",
  "rusqlite",
  "serde",
  "serde_json",
  "tessela",
+ "tessela-dbus",
  "tessela-service",
  "toml 0.9.12+spec-1.1.0",
 ]
@@ -6964,6 +6969,19 @@ dependencies = [
  "serde_json",
  "tessela-view",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "tessela-dbus"
+version = "0.1.0"
+dependencies = [
+ "async-io",
+ "enumflags2",
+ "futures-lite",
+ "log",
+ "serde",
+ "serde_json",
+ "zbus",
 ]
 
 [[package]]

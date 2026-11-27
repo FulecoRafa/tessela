@@ -87,13 +87,13 @@ const REPLY_WITHIN: Duration = Duration::from_secs(10);
 /// How soon a broken store that was fixed by hand is noticed.
 const BROKEN_STORE_TRIED_EVERY: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 3000 });
 
-fn tessela_runtime() -> PathBuf {
+pub(crate) fn tessela_runtime() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("tessela")
 }
 
 /// Its own folder, and not what that sits in: the session's runtime folder being
 /// gone means the session ended, and it is not for a broker to bring it back.
-fn make_runtime() -> std::io::Result<PathBuf> {
+pub(crate) fn make_runtime() -> std::io::Result<PathBuf> {
     let dir = tessela_runtime();
     match std::fs::create_dir(&dir) {
         Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(e),
@@ -1141,7 +1141,7 @@ fn end_when_gone(path: PathBuf) {
 }
 
 /// Its own: holding the stderr of whoever asked would keep their pipe open for as long as it lives.
-fn log_file() -> Stdio {
+pub(crate) fn log_file() -> Stdio {
     let file = make_runtime().and_then(|dir| std::fs::File::options().create(true).append(true).open(dir.join("broker.log")));
     file.map_or_else(|_| Stdio::null(), Stdio::from)
 }

@@ -315,3 +315,74 @@ fn typed_topics_and_arguments() {
     stop.stop();
     h.join().unwrap().unwrap();
 }
+
+#[test]
+fn a_guarded_topic_answers_only_when_the_guard_says_yes() {
+    let dir = temp_dir();
+    let open = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let o = open.clone();
+    let (stop, h) = start(&dir, &["guarded"], move || {
+        let mut s = Service::new("guarded");
+        let secret = s.topic("secret", 7);
+        s.topic("public", 1);
+        s.guard("secret", move || {
+            let o = o.clone();
+            async move {
+                // Answered later, as a broker would.
+                Timer::after(Duration::from_millis(20)).await;
+                if o.load(Ordering::SeqCst) {
+                    Ok(())
+                } else {
+                    Err(tessela_service::Error::msg("denied/ask: secret"))
+                }
+            }
+        });
+        s.method_sync("bump", move |_: Value| {
+            secret.update(|n| *n += 1);
+            Ok(())
+        });
+        vec![s]
+    });
+    let mut c = Client::new(&dir, "guarded");
+    assert_eq!(
+        c.ask(json!({"id":1,"op":"get","path":"secret"})),
+        json!({"id":1,"error":"denied/ask: secret"})
+    );
+    assert_eq!(
+        c.ask(json!({"id":2,"op":"subscribe","path":"secret"})),
+        json!({"id":2,"error":"denied/ask: secret"})
+    );
+    assert_eq!(
+        c.ask(json!({"id":3,"op":"get","path":"public"})),
+        json!({"id":3,"result":1})
+    );
+    // A refused subscription gets no events.
+    c.ask(json!({"id":4,"op":"call","method":"bump"}));
+    assert_eq!(
+        c.ask(json!({"id":5,"op":"get","path":"public"})),
+        json!({"id":5,"result":1})
+    );
+
+    open.store(true, Ordering::SeqCst);
+    assert_eq!(
+        c.ask(json!({"id":6,"op":"get","path":"secret"})),
+        json!({"id":6,"result":8})
+    );
+    assert_eq!(
+        c.ask(json!({"id":7,"op":"subscribe","path":"secret"})),
+        json!({"id":7,"event":8})
+    );
+    c.send(json!({"id":8,"op":"call","method":"bump"}));
+    let mut got = vec![c.recv(), c.recv()];
+    got.sort_by_key(|v| v["id"].as_u64());
+    assert_eq!(
+        got,
+        vec![json!({"id":7,"event":9}), json!({"id":8,"result":null})]
+    );
+    // describe is not guarded: what exists is not a secret, nor which needs a yes.
+    let d = c.ask(json!({"id":9,"op":"describe"}));
+    assert_eq!(d["result"]["paths"], json!(["public", "secret"]));
+    assert_eq!(d["result"]["guarded"], json!(["secret"]));
+    stop.stop();
+    h.join().unwrap().unwrap();
+}

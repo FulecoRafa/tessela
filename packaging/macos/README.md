@@ -54,6 +54,15 @@ of them changes, bump `ABI_VERSION` in both: an app then says to update
 Tessela.app instead of crashing. What else must stay compatible is the
 project format, as with the `tessela` binary.
 
+## Notifications
+
+`tessela bridge` (docs/adr/0029) puts a tessela app's notifications in
+macOS's list through UserNotifications, which needs a bundle id: it is
+started from `Tessela.app/Contents/MacOS/tessela` when that is installed
+(`/Applications` or `~/Applications`), so they show as Tessela's with the
+app's name as the subtitle. A bare `tessela` from `cargo build` keeps them
+in tessela only, and its `status` says so. macOS asks the user once.
+
 ## Verified
 
 macOS 27 (arm64), ad-hoc: `Tessela.app` (13 MB) runs as `tessela --help`,
