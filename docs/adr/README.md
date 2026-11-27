@@ -35,3 +35,4 @@ Escreva um ADR novo que substitui o antigo; não reescreva o histórico.
 | [0028](0028-provider-secrets.md) | `provider:secrets`: o cofre do sistema com dono por app, sem texto claro; o índice no Settings; elevação pelo polkit e pelo Authorization Services | aceita |
 | [0029](0029-integracao-com-o-sistema.md) | Integração com o sistema: um provider por função, um backend por SO; o Tessela em cima do D-Bus | aceita |
 | [0030](0030-provider-calendar.md) | `provider:calendar`: CalDAV num cache SQLite, o tópico `events` sobre um intervalo, `create` e `update`; a senha no `provider:secrets`; o crate `tessela-caldav` | aceita |
+| [0031](0031-backend-gnome.md) | Backend GNOME: uma extensão do Shell hospeda as superfícies da shell (cliente confiável pelo `Meta.WaylandClient`) e serve o backend GNOME de `provider:windows` | proposta |
