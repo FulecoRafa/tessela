@@ -38,6 +38,7 @@ use gpui::{
 use serde_json::{Value, json};
 use tessela_host::{Frame, Renderer, Slot, Surface, Trees, UiEvent};
 use tessela_view::patch::Retained;
+use tessela_view::rich::{self, RICH};
 use tessela_view::styled::{self, Length, STYLED};
 use tessela_view::text::{icon, readable_error};
 use tessela_view::{CORE, ERROR, Handler, NodeId, Tone, ViewTree};
@@ -47,8 +48,10 @@ use crate::field;
 use crate::inspect::{InspectCommand, InspectControl, Inspector, WindowInfo};
 #[cfg(not(target_os = "linux"))]
 use crate::layer::{self, Layer};
+use crate::markdown;
 use crate::motion::{self, Motion, Params};
 use crate::svg;
+use crate::tree as tree_el;
 
 // ---------------------------------------------------------------- options
 
@@ -353,6 +356,10 @@ pub(crate) struct Model {
     /// Popup anchors: bounds in their window, written while painting.
     anchors: Rc<RefCell<HashMap<(usize, NodeId), Bounds<Pixels>>>>,
     inputs: field::Inputs,
+    /// Parsed `Markdown` sources, by node.
+    docs: markdown::Docs,
+    /// What is open in each `Tree`, and its cursor, by node.
+    outlines: tree_el::Trees,
     drag: Rc<RefCell<Option<Drag>>>,
     /// Time-driven `Slider`s (docs/adr/0021), by node.
     motion: Rc<RefCell<HashMap<(usize, NodeId), Motion>>>,
@@ -477,7 +484,7 @@ impl Model {
                 out.push((WindowKey::Surface(slot), Placement::window(root)));
                 for popup in open_popups(tree, id) {
                     let mut p = Placement::popup(self.dev);
-                    p.keyboard = has_kind(tree, popup, styled::INPUT);
+                    p.keyboard = takes_text(tree, popup);
                     out.push((WindowKey::Popup(slot, popup), p));
                 }
                 continue;
@@ -485,13 +492,13 @@ impl Model {
             let mut placement = Placement::of(root, self.dev);
             // A panel (it dismisses) may grow an `Input` while open, like a
             // password field; changing interactivity would reopen its window.
-            placement.keyboard = placement.overlay || has_kind(tree, id, styled::INPUT);
+            placement.keyboard = placement.overlay || takes_text(tree, id);
             placement.grab = root.props.get("keyboard").and_then(Value::as_str) == Some("exclusive");
             placement.keyboard |= placement.grab;
             out.push((WindowKey::Surface(slot), placement));
             for popup in open_popups(tree, id) {
                 let mut p = Placement::popup(self.dev);
-                p.keyboard = has_kind(tree, popup, styled::INPUT);
+                p.keyboard = takes_text(tree, popup);
                 out.push((WindowKey::Popup(slot, popup), p));
             }
         }
@@ -530,6 +537,11 @@ impl Model {
         }
         out
     }
+}
+
+/// Whether the user types in something under `id`: it needs the keyboard.
+fn takes_text(tree: &ViewTree, id: NodeId) -> bool {
+    has_kind(tree, id, styled::INPUT) || has_kind(tree, id, rich::TEXTAREA)
 }
 
 fn has_kind(tree: &ViewTree, id: NodeId, kind: &str) -> bool {
@@ -658,7 +670,10 @@ impl Draw<'_> {
             styled::IMAGE => self.image(r, window),
             styled::RING => self.ring(id, r, window, cx),
             styled::SLIDER => self.slider(id, r, window, cx),
-            styled::INPUT => self.input(id, r, window, cx),
+            styled::INPUT => self.input(id, r, window, cx, false),
+            rich::TEXTAREA => self.input(id, r, window, cx, true),
+            rich::MARKDOWN => self.markdown(id, r, window, cx),
+            rich::TREE => self.tree(id, r, window, cx),
             // Drawn in its own window; here it only marks the anchor.
             styled::POPUP => self.anchor_probe(id),
             _ => self.core(id, r, window, cx),
@@ -1278,7 +1293,15 @@ impl Draw<'_> {
         el.child(bar).child(measure).child(probe).into_any_element()
     }
 
-    fn input(&self, id: NodeId, r: &Retained, window: &mut Window, cx: &mut App) -> AnyElement {
+    /// An `Input`, or with `lines` a `TextArea`: the same field.
+    fn input(
+        &self,
+        id: NodeId,
+        r: &Retained,
+        window: &mut Window,
+        cx: &mut App,
+        lines: bool,
+    ) -> AnyElement {
         let p = P(r);
         let props = field::Props {
             key: (self.slot, id),
@@ -1293,6 +1316,8 @@ impl Draw<'_> {
             placeholder_color: self.m.token_or("textFaint", 0x707a8c),
             caret: self.m.token_or("yellow", 0xffcc66),
             autofocus: p.bool("autofocus"),
+            lines,
+            rows: p.f32("rows").map_or(3, |r| r.clamp(1.0, 200.0) as usize),
             on_change: p.handler("on_change"),
             on_submit: p.handler("on_submit"),
             on_key: p.handler("on_key"),
@@ -1302,6 +1327,62 @@ impl Draw<'_> {
             },
         };
         field::input(&self.m.inputs, props, window, cx)
+    }
+
+    /// A `Markdown`, to read.
+    fn markdown(&self, id: NodeId, r: &Retained, window: &mut Window, cx: &mut App) -> AnyElement {
+        let p = P(r);
+        let m = &self.m;
+        let props = markdown::Props {
+            key: (self.slot, id),
+            element_id: eid(self.slot, id),
+            source: p.str("source").unwrap_or_default(),
+            size: p.f32("size").unwrap_or(14.0),
+            palette: markdown::Palette {
+                text: m.color(&p.str("color").unwrap_or_else(|| "$text".into())),
+                muted: m.token_or("textMuted", 0x565b66),
+                heading: m.token_or("yellow", 0xe6b450),
+                link: m.token_or("cyan", 0x39bae6),
+                code_bg: m.token_or("raised", 0x272d38),
+                border: m.token_or("surfaceBorder", 0x2e3542),
+            },
+            on_link: p.handler("on_link"),
+            send: {
+                let ui = self.ui().clone();
+                Rc::new(move |e| ui.send(e))
+            },
+        };
+        markdown::markdown(&m.docs, props, window, cx)
+    }
+
+    /// A `Tree` of rows that open.
+    fn tree(&self, id: NodeId, r: &Retained, window: &mut Window, cx: &mut App) -> AnyElement {
+        let p = P(r);
+        let m = &self.m;
+        let props = tree_el::Props {
+            key: (self.slot, id),
+            element_id: eid(self.slot, id),
+            items: r.props.get("items").cloned().unwrap_or(Value::Null),
+            selected: p.str("selected"),
+            size: p.f32("size").unwrap_or(13.0),
+            icon_font: p.str("iconFont").map(SharedString::from),
+            autofocus: p.bool("autofocus"),
+            palette: tree_el::Palette {
+                text: m.token_or("text", 0xbfbdb6),
+                muted: m.token_or("textMuted", 0x565b66),
+                selected: m.token_or("yellow", 0xe6b450),
+                on_selected: m.token_or("onAccent", 0x0b0e14),
+                hover: m.token_or("raised", 0x272d38),
+            },
+            on_toggle: p.handler("on_toggle"),
+            on_select: p.handler("on_select"),
+            on_open: p.handler("on_open"),
+            send: {
+                let ui = self.ui().clone();
+                Rc::new(move |e| ui.send(e))
+            },
+        };
+        tree_el::tree(&m.outlines, props, window, cx)
     }
 
     /// Core components, themed.
@@ -2205,7 +2286,7 @@ impl Windows {
 
 impl Renderer for Shell {
     fn supports(&self, kind: &str) -> bool {
-        CORE.contains(&kind) || STYLED.contains(&kind)
+        CORE.contains(&kind) || STYLED.contains(&kind) || RICH.contains(&kind)
     }
 
     fn run(self, surface: Surface) -> anyhow::Result<()> {
@@ -2272,6 +2353,8 @@ impl Renderer for Shell {
                     dev: dev_placement,
                     anchors: Rc::default(),
                     inputs: Rc::default(),
+                    docs: Rc::default(),
+                    outlines: Rc::default(),
                     drag: Rc::default(),
                     motion: Rc::default(),
                     regions: Rc::default(),
@@ -2312,6 +2395,12 @@ impl Renderer for Shell {
                                 trees.tree(*slot).is_some_and(|t| t.get(*node).is_some())
                             });
                             m.inputs.borrow_mut().retain(|(slot, node), _| {
+                                trees.tree(*slot).is_some_and(|t| t.get(*node).is_some())
+                            });
+                            m.docs.borrow_mut().retain(|(slot, node), _| {
+                                trees.tree(*slot).is_some_and(|t| t.get(*node).is_some())
+                            });
+                            m.outlines.borrow_mut().retain(|(slot, node), _| {
                                 trees.tree(*slot).is_some_and(|t| t.get(*node).is_some())
                             });
                             cx.notify();

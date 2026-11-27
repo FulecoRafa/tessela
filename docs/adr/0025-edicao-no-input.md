@@ -65,6 +65,9 @@ atrás. E o guest é código confinado: nada aqui pode lhe dar acesso novo.
   layout, pintura e o handler são os reais; compositor, método de entrada e
   fontes não. Isso não substitui experimentar num Wayland de verdade: teclas
   mortas no xkb, IBus/fcitx pelo text-input-v3 e foco em layer-shell.
-- Ficam de fora: desfazer (Ctrl+Z ainda vai para o guest), seleção primária e
-  colar com o botão do meio, placeholder com o campo em foco, cursor piscando,
-  entrada segura do macOS para `secret`.
+- Ficam de fora: seleção primária e colar com o botão do meio, placeholder com
+  o campo em foco, entrada segura do macOS para `secret`.
+- Depois, com o `TextArea` (ADR 0026), o campo ganhou desfazer e refazer,
+  seleção por palavra e por linha e cursor piscando. Ctrl+Z, Ctrl+Shift+Z e
+  Ctrl+Y são do campo enquanto ele tem histórico; sem histórico, vão para o
+  `onKey` como antes.

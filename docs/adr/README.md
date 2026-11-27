@@ -30,3 +30,4 @@ Escreva um ADR novo que substitui o antigo; não reescreva o histórico.
 | [0023](0023-arrastar-para-fora.md) | `Box drag`: arrastar arquivos para outras aplicações; a origem deixa o ponteiro passar | aceita |
 | [0024](0024-ecossistema-broker-e-confinamento.md) | Ecossistema: níveis de confiança, broker, contribuições no manifesto e permissões em runtime | aceita |
 | [0025](0025-edicao-no-input.md) | `Input` edita: cursor, seleção, área de transferência e composição pelo `InputHandler` | aceita |
+| [0026](0026-componentes-ricos.md) | Componentes ricos: `TextArea`, `Markdown` e `Tree`, com fallback; só `Markdown` em widgets | aceita |

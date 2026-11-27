@@ -1,6 +1,7 @@
 // The window: notebooks on the left, the open one's notes on the right.
 // Everything it knows comes from a provider written in JavaScript, through the
 // gate; "Apagar tudo" calls a method the manifest maps to nothing, on purpose.
+// A note is written in a TextArea and read as Markdown.
 
 import { ActionButton } from "@tessela/kit/components/ActionButton";
 import { Icon } from "@tessela/kit/components/Icon";
@@ -48,8 +49,8 @@ const after = (r: { ok: boolean; error?: string }) => {
 };
 
 // The text stays until it is written: a no must not cost the person their note.
-// A prompt can stand for a while, so Enter again waits, and what was typed
-// meanwhile is not what was saved.
+// A prompt can stand for a while, so Ctrl+Enter again waits, and what was
+// typed meanwhile is not what was saved.
 let adding = false;
 
 function add() {
@@ -62,6 +63,10 @@ function add() {
     after(r);
   });
 }
+
+// A link in a note is only news to the app: opening it is not this example's
+// to do, and the renderer opens nothing by itself.
+const linked = ({ href }: { href: string }) => complaint.set(`Link não aberto: ${href}`);
 
 const wipe = () =>
   notes.call("wipe", {}, (r) => {
@@ -103,9 +108,9 @@ function Notes() {
         ) : (
           <Box grow scroll direction="column" gap={2} padding={8}>
             {p.notes.map((note) => (
-              <Box key={note.id} height={36} padding={[0, 12]} gap={8} align="center">
-                <Box grow>
-                  <Label text={note.text} />
+              <Box key={note.id} padding={[8, 12]} gap={8} align="start">
+                <Box grow direction="column">
+                  <Markdown source={note.text} onLink={linked} />
                 </Box>
                 <ActionButton label="Apagar" onClick={() => notes.call("remove", { notebook: open(), id: note.id }, after)} />
               </Box>
@@ -131,9 +136,15 @@ export default function NotesWindow() {
           <ActionButton label="Apagar tudo" accent="$red" onClick={wipe} />
         </Box>
         <Box grow direction="column">
-          <Box height={44} padding={[0, 12]} gap={8} align="center">
-            <Box grow>
-              <Input value={draft} placeholder="Nova nota" onChange={(e) => draft.set(e.value)} onSubmit={add} />
+          <Box padding={[8, 12]} gap={8} align="end">
+            <Box grow direction="column">
+              <TextArea
+                value={draft}
+                rows={3}
+                placeholder="Nova nota, em Markdown (Ctrl+Enter anota)"
+                onChange={(e) => draft.set(e.value)}
+                onSubmit={add}
+              />
             </Box>
             <ActionButton label="Anotar" primary onClick={add} />
           </Box>
