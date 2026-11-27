@@ -36,7 +36,9 @@ O resto já tem caminho, mas não foi visto num GNOME:
   (xdg-desktop-portal-gnome) são os backends Linux da ADR 0029 e da ADR 0028.
 - O xdg-activation, com que o Tessela pede foco para a janela de um intent.
 
-O GNOME 49 e o 50 são só Wayland. X11 não é caso a considerar.
+O GNOME estável é o 51 (setembro de 2026), e desde o 50 o X11 saiu de vez. X11 não é
+caso a considerar. Uma extensão também não pode acrescentar protocolos Wayland ao
+Mutter: o layer-shell não vem por ela.
 
 ## Decisão
 
@@ -150,14 +152,19 @@ correção local em `vendor/`, que a sondagem pule quando houver `WAYLAND_SOCKET
 
 ### Teste sem tela
 
-`--nested` ganha um segundo compositor: `gnome-shell --headless --wayland
---virtual-monitor WxH`, num `dbus-run-session` e com um dconf próprio em que a extensão
-está instalada e ligada. O sway continua: ele pega erros de protocolo, e o GNOME pega
-os da extensão.
+`--nested` ganha um segundo compositor: o gnome-shell num `dbus-run-session`, com um
+dconf próprio em que a extensão está instalada e ligada. Sem tela, `--headless
+--virtual-monitor WxH`, para o `check.sh`. Com tela, `--devkit` (pacote
+`mutter-devkit`), que substituiu o `--nested` do gnome-shell no 49. O sway continua:
+ele pega erros de protocolo, e o GNOME pega os da extensão.
+
+No Wayland, o Shell não recarrega o JavaScript de uma extensão: mudar a extensão pede
+sair da sessão. Por isso o gnome-shell aninhado é o caminho de desenvolvimento dela, não
+só de teste.
 
 ### Versões
 
-O alvo é o GNOME da versão estável mais recente e a anterior (hoje 50 e 49). A
+O alvo é o GNOME da versão estável mais recente e a anterior (hoje 51 e 50; o Fedora 45 traz o 51, o Ubuntu 26.04 o 50). A
 extensão declara essas em `shell-version` e não tenta cobrir mais: a API do Shell muda
 a cada versão.
 
@@ -165,7 +172,7 @@ a cada versão.
 
 Na ordem, cada passo decide se o seguinte faz sentido:
 
-1. **Spike, numa sessão GNOME real.**
+1. **Spike, numa sessão GNOME 51 real.**
    - O Mutter alvo oferece `zwlr_layer_shell_v1`? Se sim, a seção de superfícies muda.
    - Uma extensão mínima inicia `tessela run` com `Meta.WaylandClient`, e o GPUI abre a
      janela por `WAYLAND_SOCKET` (com ou sem a correção na sondagem da GPU).
@@ -202,8 +209,9 @@ O spike precisa de uma máquina com GNOME. Do Mac, só se confere o tipo do cód
 - **Várias telas:** em qual monitor cada superfície abre, e o que fazer quando um
   monitor sai.
 - **Ler as notificações dos outros apps** pela extensão, para `notifications.manage`.
-- **Distribuição:** extensions.gnome.org (revisão humana, sem binário junto) ou só pelos
-  pacotes do Tessela que instalam no sistema, como o do Nix. O Flatpak não instala
-  extensões do Shell.
+- **Distribuição:** só pelos pacotes do Tessela que instalam no sistema, como o do Nix
+  ou a imagem Bazzite. O Flatpak não instala extensões do Shell. O extensions.gnome.org
+  recusa, desde dezembro de 2025, extensões escritas por IA, além de binários junto e
+  código minificado: publicar ali pediria a extensão escrita à mão.
 - **KDE:** o KWin tem layer-shell, então não precisa desta extensão; um backend de
   janelas para ele seguiria o mesmo contrato.
