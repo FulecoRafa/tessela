@@ -65,6 +65,21 @@ atrás. E o guest é código confinado: nada aqui pode lhe dar acesso novo.
   layout, pintura e o handler são os reais; compositor, método de entrada e
   fontes não. Isso não substitui experimentar num Wayland de verdade: teclas
   mortas no xkb, IBus/fcitx pelo text-input-v3 e foco em layer-shell.
+- Depois, num Wayland de verdade (`tools/wayland-test`): sway headless com
+  renderização por software e teclado e ponteiro virtuais, num Docker e numa
+  VM com Landlock ABI 11, onde o app de teste rodou `confined`. Funcionaram
+  digitar, mover o cursor, selecionar, copiar, recortar e colar (só a primeira
+  linha), teclas mortas pela composição do xkb e o fcitx5 com pinyin pelo
+  text-input-v3: o texto em composição não chega ao guest, o escolhido chega
+  num `onChange` só, e Esc cancela sem chamar o `onKey`. No campo `secret`,
+  copiar e recortar não tocam na área de transferência, colar funciona e o
+  método de entrada fica de fora mesmo ligado. Em nenhum caso o guest recebeu
+  mais que `onChange`, `onKey` e `onSubmit`. Não foram vistos o Hyprland, o
+  foco num layer-shell, um teclado físico nem o IBus.
+- Esse teste achou um defeito no GPUI vendorizado, fora do campo: se o teclado
+  atual do seat não tem keymap (um teclado virtual que saiu), o GPUI morre no
+  primeiro `modifiers` (`wayland/client.rs`). Com teclado físico isso não
+  acontece.
 - Ficam de fora: seleção primária e colar com o botão do meio, placeholder com
   o campo em foco, entrada segura do macOS para `secret`.
 - Depois, com o `TextArea` (ADR 0026), o campo ganhou desfazer e refazer,

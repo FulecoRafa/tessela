@@ -1,0 +1,6 @@
+name = "fieldtest"
+id = "io.github.fuleco.FieldTest"
+trust = "confined"
+
+[surfaces.window]
+entry = "src/window.tsx"
