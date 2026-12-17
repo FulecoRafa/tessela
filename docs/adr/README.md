@@ -36,3 +36,4 @@ Escreva um ADR novo que substitui o antigo; não reescreva o histórico.
 | [0029](0029-integracao-com-o-sistema.md) | Integração com o sistema: um provider por função, um backend por SO; o Tessela em cima do D-Bus | aceita |
 | [0030](0030-provider-calendar.md) | `provider:calendar`: CalDAV num cache SQLite, o tópico `events` sobre um intervalo, `create` e `update`; a senha no `provider:secrets`; o crate `tessela-caldav` | aceita |
 | [0031](0031-backend-gnome.md) | Backend GNOME: uma extensão do Shell hospeda as superfícies da shell (cliente confiável pelo `Meta.WaylandClient`) e serve o backend GNOME de `provider:windows` | proposta |
+| [0032](0032-luau-imports-blocos-e-tipos.md) | Luau: `require` de arquivos do projeto e de pacotes, `when`/`each`, blocos como filhos e `.d.luau` gerado dos schemas | aceita |

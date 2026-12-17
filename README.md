@@ -160,7 +160,8 @@ const stop = every(1000, () => tick.update((n) => n + 1));   // capacidade "time
                                                                  // nenhum código da extensão roda
 {items().map((i) => <Text key={i.id} text={i.name} />)}         // `key` preserva identidade em listas
 ```
-Tipos para o editor: `widgets/marathon.d.ts` e `widgets/marathon.d.luau`.
+Tipos para o editor: `widgets/marathon.d.ts`; em Luau, `types/tessela.d.luau` (gerado dos
+schemas dos componentes) junto com `widgets/marathon.d.luau` (módulos e componentes do marathon).
 
 ## Escrevendo um serviço
 
@@ -191,7 +192,7 @@ prelúdio por linguagem. `crates/tessela-unix` é o exemplo de referência.
 
 | Camada | Como | Testado em `crates/tessela/tests/sandbox.rs` |
 |---|---|---|
-| Sem autoridade ambiente | Luau em `sandbox(true)`, sem `require`/`loadstring`/`getfenv`; QuickJS sem `std`/`os`, sem loader de módulos, sem `fetch`/timers; helpers internos removidos antes do código do usuário | `*_has_no_ambient_authority`, `js_cannot_import_anything` |
+| Sem autoridade ambiente | Luau em `sandbox(true)`, sem `loadstring`/`getfenv`, `require` só de arquivos do projeto (ADR 0032); QuickJS sem `std`/`os`, sem loader de módulos, sem `fetch`/timers; helpers internos removidos antes do código do usuário | `*_has_no_ambient_authority`, `js_cannot_import_anything`, `luau_requires_resolve_inside_the_project_only` |
 | Só módulos registrados | sem o módulo `service`, `use` nem existe | `without_the_module_there_is_no_use` |
 | Capacidades | o módulo recusa o que o manifesto não declara; nomes de serviço não escapam do diretório | `undeclared_service_is_refused`, `service_names_cannot_escape_the_directory` |
 | Prelúdios imutáveis | globais Luau read-only; no JS, `writable:false, configurable:false` | `prelude_is_read_only` |

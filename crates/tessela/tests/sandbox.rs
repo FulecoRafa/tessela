@@ -385,11 +385,13 @@ fn dropping_an_instance_releases_subscriptions() {
 
 #[test]
 fn lua_has_no_ambient_authority() {
+    // `require` exists, but only imports project files through the host
+    // (see `luau_requires_resolve_inside_the_project_only`).
     let mut h = Harness::plain(
         "probe.luau",
         r#"
 local probes = {
-  io = io, require = require, loadstring = loadstring, getfenv = getfenv,
+  io = io, loadstring = loadstring, getfenv = getfenv,
   dofile = dofile, load = load, execute = os.execute, remove = os.remove,
   getenv = os.getenv, popen = io and io.popen, host = __host, rt = __rt,
   debug_getinfo = debug and debug.getinfo,
@@ -700,4 +702,166 @@ fn jsx_survives_a_variable_named_h() {
     let node = project("main.tsx", &files).unwrap();
     assert_eq!(node.children.len(), 2, "{node:?}");
     assert_eq!(node.children[1].str("text"), Some("23h"));
+}
+
+#[test]
+fn luau_requires_resolve_inside_the_project_only() {
+    let files = [
+        (
+            "src/main.luau",
+            r#"local tile = require("../lib/tile"); local n = require("./n"); local again = require("./n.luau")
+               return tile.Tile("x" .. n.value .. tostring(n == again))"#,
+        ),
+        ("src/n.luau", "return { value = 2 }"),
+        (
+            "lib/tile/init.luau",
+            r#"local label = require("./label"); return { Tile = function(s) return Text(label(s)) end }"#,
+        ),
+        ("lib/tile/label.lua", "return function(s) return '[' .. s .. ']' end"),
+        ("pkg.luau", r#"return Text(require("@kit/hello").text)"#),
+        ("@kit/hello.luau", r#"return { text = "from kit" }"#),
+        ("escape.luau", r#"return Text(require("../outside"))"#),
+        ("bare.luau", r#"return Text(require("fs"))"#),
+        ("missing.luau", r#"return Text(require("./nope"))"#),
+        ("cycle.luau", r#"return Text(require("./cycle_b"))"#),
+        ("cycle_b.luau", r#"return require("./cycle")"#),
+        ("tsx.luau", r#"return Text(require("./n_ts"))"#),
+        ("n_ts.ts", "export const n = 1;"),
+    ];
+    let node = project("src/main.luau", &files).unwrap();
+    assert_eq!(node.str("text"), Some("[x2true]"));
+    let node = project("pkg.luau", &files).unwrap();
+    assert_eq!(node.str("text"), Some("from kit"));
+    for (entry, needle) in [
+        ("escape.luau", "outside the project"),
+        ("bare.luau", "only relative imports"),
+        ("missing.luau", "cannot find"),
+        ("cycle.luau", "cycle"),
+        ("tsx.luau", "cannot find"),
+    ] {
+        let err = project(entry, &files).unwrap_err();
+        assert!(err.contains(needle), "{entry}: {err}");
+    }
+}
+
+#[test]
+fn luau_require_without_project_files_is_refused() {
+    let err = load_err("req.luau", r#"return Text(require("./x"))"#);
+    assert!(err.contains("no project files"), "{err}");
+}
+
+#[test]
+fn luau_builder_blocks_collect_children() {
+    let files = [(
+        "b.luau",
+        r#"
+local items = { "a", "b" }
+return Column { gap = 4, function()
+    Text "title"
+    Row { Text "inside" }
+    when(false, Text "hidden")
+    when(true, function() Text "shown" end)
+    each(items, function(i, n) Text(i .. n) end)
+    local orphan = Text "kept by a variable"
+    Row(function() Text "nested" end)
+end }
+"#,
+    )];
+    let node = project("b.luau", &files).unwrap();
+    let texts: Vec<_> = node
+        .children
+        .iter()
+        .map(|c| match c.kind.as_str() {
+            "Text" => c.str("text").unwrap().to_string(),
+            k => format!("{k}:{}", c.children[0].str("text").unwrap()),
+        })
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            "title",
+            "Row:inside",
+            "shown",
+            "a1",
+            "b2",
+            "kept by a variable",
+            "Row:nested"
+        ]
+    );
+}
+
+#[test]
+fn luau_when_and_each_follow_signals() {
+    let mut h = Harness::plain(
+        "r.luau",
+        r#"
+local open = signal(false)
+local items = signal({ "x" })
+return Column {
+    Button { label = "go", on_click = function() open:set(true); items:set({ "x", "y" }) end },
+    when(open, Text "open", Text "closed"),
+    each(items, function(i) return Text(i) end),
+    function() if open() then Text "extra" end end,
+    each({}, function(i) return Text(i) end),
+}
+"#,
+    );
+    let n = h.inst.render();
+    assert!(!n.is(ERROR), "{n:?}");
+    let words = |n: &Node| -> Vec<String> {
+        n.children[1..].iter().map(|c| c.str("text").unwrap_or_else(|| panic!("{c:?}")).to_string()).collect()
+    };
+    assert_eq!(words(&n), ["closed", "x"]);
+    let click = fn_id(&n.children[0], "on_click").unwrap();
+    h.inst.ui(click, Value::Null).unwrap();
+    assert_eq!(words(&h.inst.render()), ["open", "x", "y", "extra"]);
+}
+
+#[test]
+fn luau_block_recovers_after_the_cpu_budget() {
+    // The first run spins past the budget: the error goes through the
+    // block's pcall and still fails the render. The next render works, with
+    // no collector left over from the aborted run.
+    let mut h = Harness::plain(
+        "spin.luau",
+        r#"
+local runs = 0
+local stray = signal(0)
+return Column {
+    Button { label = "go", on_click = function() Text "stray"; stray:set(1) end },
+    function()
+        stray()
+        runs += 1
+        Text "before"
+        if runs == 1 then while true do end end
+        Text "after"
+    end,
+}
+"#,
+    );
+    let n = h.inst.render();
+    assert!(n.is(ERROR), "{n:?}");
+    assert!(n.str("message").unwrap().contains("CPU budget"), "{n:?}");
+    let words = |n: &Node| -> Vec<String> {
+        n.children[1..].iter().map(|c| c.str("text").unwrap().to_string()).collect()
+    };
+    let n = h.inst.render();
+    assert!(!n.is(ERROR), "{n:?}");
+    assert_eq!(words(&n), ["before", "after"]);
+    let go = fn_id(&n.children[0], "on_click").unwrap();
+    h.inst.ui(go, Value::Null).unwrap();
+    assert_eq!(words(&h.inst.render()), ["before", "after"]);
+}
+
+#[test]
+fn luau_each_wants_a_list() {
+    for (src, needle) in [
+        (r#"return Column { each({ a = 1 }, function(v) return Text(v) end) }"#, "a table with keys"),
+        (r#"return Column { each("ab", function(v) return Text(v) end) }"#, "got string"),
+    ] {
+        let err = load_err("each.luau", src);
+        assert!(err.contains(needle), "{src}: {err}");
+    }
+    let mut h = Harness::plain("none.luau", r#"return Column { Text "x", each(nil, function(v) return Text(v) end) }"#);
+    assert_eq!(h.inst.render().children.len(), 1);
 }

@@ -9,6 +9,9 @@
 //! (each sees the private `__rt` helpers) → `__rt`/`__host` removed → sandbox
 //! sealed → extension code.
 
+mod types;
+pub use types::declarations;
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -40,6 +43,11 @@ struct LuaEngine {
     lua: Lua,
     host: Rc<HostCtx>,
     fns: Fns,
+    /// Clears the prelude's stack of running blocks. The host enters the
+    /// guest only through `load` and `call` (they take `&mut self`), so no
+    /// block is running then; an error that escaped a block may have left
+    /// its collector behind.
+    reset_blocks: Function,
 }
 
 fn guest_err(e: mlua::Error) -> GuestError {
@@ -207,9 +215,21 @@ impl LuaEngine {
         ] {
             g.set(name, LuaValue::Nil).map_err(guest_err)?;
         }
-        lua.load(PRELUDE)
+        // `require` comes back as the host's import, not Lua's package loader.
+        let require = match host.sources() {
+            Some(sources) => require_fn(&lua, &host, sources.clone()),
+            None => lua.create_function(|_, spec: String| -> mlua::Result<()> {
+                Err(host_err(format!(
+                    "cannot require '{spec}': this extension has no project files to import"
+                )))
+            }),
+        }
+        .map_err(guest_err)?;
+        g.set("require", require).map_err(guest_err)?;
+        let reset_blocks: Function = lua
+            .load(PRELUDE)
             .set_name("=prelude")
-            .exec()
+            .eval()
             .map_err(guest_err)?;
         for (name, code) in host.module_preludes(Lang::Luau) {
             lua.load(code)
@@ -222,7 +242,12 @@ impl LuaEngine {
         // From here on, built-ins and preludes are read-only and every script
         // gets a fresh global table.
         lua.sandbox(true).map_err(guest_err)?;
-        Ok(Self { lua, host, fns })
+        Ok(Self {
+            lua,
+            host,
+            fns,
+            reset_blocks,
+        })
     }
 
     fn host_table(lua: &Lua, host: &Rc<HostCtx>, fns: &Fns) -> mlua::Result<Table> {
@@ -318,6 +343,7 @@ impl LuaEngine {
 
 impl Engine for LuaEngine {
     fn load(&mut self, source: &str, file: &str) -> Result<Value, GuestError> {
+        self.reset_blocks.call::<()>(()).map_err(guest_err)?;
         let ret: LuaValue = self
             .lua
             .load(source)
@@ -343,6 +369,7 @@ impl Engine for LuaEngine {
             .cloned()
             .ok_or_else(|| GuestError(format!("unknown function {f}")))?;
         let arg = to_lua(&self.lua, &args).map_err(guest_err)?;
+        self.reset_blocks.call::<()>(()).map_err(guest_err)?;
         let ret: LuaValue = func.call(arg).map_err(guest_err)?;
         self.convert(ret).map_err(guest_err)
     }
@@ -353,6 +380,84 @@ impl Engine for LuaEngine {
             fns.remove(id);
         }
     }
+}
+
+/// File extensions a Luau `require` may load; the rest of
+/// [`tessela_core::IMPORT_EXTENSIONS`] belongs to other engines.
+const LUAU_EXTENSIONS: &[&str] = &["luau", "lua"];
+
+/// The file of the guest code calling into the host: the first frame in a
+/// file (chunks named `@file`), past the prelude and host functions.
+fn calling_file(lua: &Lua) -> Option<String> {
+    (1..8).find_map(|level| {
+        lua.inspect_stack(level, |d| {
+            let source = d.source().source?.to_string();
+            source.strip_prefix('@').map(str::to_string)
+        })
+        .flatten()
+    })
+}
+
+/// A loaded module's value, or `None` while its chunk is still running
+/// (a `require` that comes back to it is a cycle).
+type Loaded = Rc<RefCell<HashMap<String, Option<LuaValue>>>>;
+
+/// `require("./x")` and `require("@kit/x")`, the same two kinds of imports
+/// as TSX ([`tessela_core::resolve_import`]), read through the host's
+/// [`Sources`](tessela_core::Sources): `x`, `x.luau`, `x.lua`, `x/init.luau`,
+/// `x/init.lua`. Each file runs once; later calls return the same value.
+/// Modules share the extension's globals, as Luau scripts do in a sandbox.
+fn require_fn(
+    lua: &Lua,
+    host: &Rc<HostCtx>,
+    sources: std::sync::Arc<dyn tessela_core::Sources>,
+) -> mlua::Result<Function> {
+    let loaded: Loaded = Rc::default();
+    let host = host.clone();
+    lua.create_function(move |lua, spec: String| {
+        let base = calling_file(lua).unwrap_or_default();
+        let target = tessela_core::resolve_import(&base, &spec).map_err(host_err)?;
+        let has_ext = std::path::Path::new(&target)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| LUAU_EXTENSIONS.contains(&e));
+        let mut candidates = Vec::new();
+        if has_ext {
+            candidates.push(target.clone());
+        }
+        candidates.extend(LUAU_EXTENSIONS.iter().map(|e| format!("{target}.{e}")));
+        candidates.extend(LUAU_EXTENSIONS.iter().map(|e| format!("{target}/init.{e}")));
+
+        if let Some(path) = candidates.iter().find(|c| loaded.borrow().contains_key(c.as_str())) {
+            return match &loaded.borrow()[path] {
+                Some(v) => Ok(v.clone()),
+                None => Err(host_err(format!(
+                    "cannot require '{spec}' from {base}: {path} is still loading (a require cycle)"
+                ))),
+            };
+        }
+        let (path, code) = candidates
+            .into_iter()
+            .find_map(|c| sources.read(&c).map(|s| (c, s)))
+            .ok_or_else(|| host_err(format!("cannot find '{spec}' (required from {base})")))?;
+        // Reading ran on the host; it is not guest CPU time.
+        host.rearm();
+        loaded.borrow_mut().insert(path.clone(), None);
+        let result = lua
+            .load(code)
+            .set_name(format!("@{path}"))
+            .call::<LuaValue>(());
+        let value = match result {
+            Ok(LuaValue::Nil) => LuaValue::Boolean(true),
+            Ok(v) => v,
+            Err(e) => {
+                loaded.borrow_mut().remove(&path);
+                return Err(e);
+            }
+        };
+        loaded.borrow_mut().insert(path, Some(value.clone()));
+        Ok(value)
+    })
 }
 
 /// `file:line` of the guest code that called `log`: the first frame in a
