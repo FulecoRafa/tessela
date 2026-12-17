@@ -25,7 +25,7 @@ use tessela_core::{
 
 const PRELUDE: &str = include_str!("prelude.js");
 
-/// Factory for `.tsx`, `.ts`, `.jsx` and `.js` extensions.
+/// Factory for `.tsx`, `.ts`, `.jsx`, `.js` and `.tes` (ADR 0033) files.
 pub struct QuickJs;
 
 impl EngineFactory for QuickJs {
@@ -33,7 +33,7 @@ impl EngineFactory for QuickJs {
         "quickjs"
     }
     fn extensions(&self) -> &[&str] {
-        &["tsx", "ts", "jsx", "js"]
+        JS_EXTENSIONS
     }
     fn create(&self, host: Rc<HostCtx>) -> Result<Box<dyn Engine>, GuestError> {
         Ok(Box::new(JsEngine::new(host)?))
@@ -67,6 +67,23 @@ impl Drop for JsEngine {
 /// TSX/TS/JSX → plain ES module.
 pub fn transpile(source: &str, file: &str) -> Result<String, GuestError> {
     transpile_mapped(source, file).map(|(code, _)| code)
+}
+
+/// Any file this engine runs → plain ES module, plus the original line of
+/// each output line. `.tes` goes through the Tessela language compiler,
+/// everything else through oxc.
+fn compile_source(
+    host: &HostCtx,
+    source: &str,
+    file: &str,
+) -> Result<(String, Vec<u32>), GuestError> {
+    if Path::new(file).extension().is_some_and(|e| e == "tes") {
+        let components: Vec<_> = host.components().collect();
+        return tessela_lang::compile(source, &components)
+            .map(|out| (out.code, out.lines))
+            .map_err(|e| GuestError(format!("{file}:{e}")));
+    }
+    transpile_mapped(source, file)
 }
 
 /// [`transpile`], plus the original line of each output line (1-based; 0
@@ -233,7 +250,7 @@ impl ProjectLoader {
     }
 }
 
-const JS_EXTENSIONS: &[&str] = &["tsx", "ts", "jsx", "js"];
+const JS_EXTENSIONS: &[&str] = &["tsx", "ts", "jsx", "js", "tes"];
 
 impl Resolver for ProjectLoader {
     fn resolve<'js>(
@@ -266,7 +283,8 @@ impl Loader for ProjectLoader {
                 .read(name)
                 .ok_or_else(|| throw(ctx, format!("cannot load '{name}'")))?,
         };
-        let (code, lines) = transpile_mapped(&source, name).map_err(|e| throw(ctx, e))?;
+        let (code, lines) =
+            compile_source(&self.host, &source, name).map_err(|e| throw(ctx, e))?;
         self.lines.borrow_mut().insert(name.to_string(), lines);
         let module = Module::declare(ctx.clone(), name, code)?;
         // Reading and transpiling ran on the host; it is not guest CPU time.
@@ -529,7 +547,7 @@ impl JsEngine {
 
 impl Engine for JsEngine {
     fn load(&mut self, source: &str, file: &str) -> Result<Value, GuestError> {
-        let (code, lines) = transpile_mapped(source, file)?;
+        let (code, lines) = compile_source(&self.host, source, file)?;
         self.lines.borrow_mut().insert(file.to_string(), lines);
         let (host, fns) = (self.host.clone(), self.fns.clone());
         self.ctx.with(|ctx| {

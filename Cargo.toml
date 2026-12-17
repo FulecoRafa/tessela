@@ -8,6 +8,7 @@ default-members = [
     "crates/tessela-view",
     "crates/tessela-proto",
     "crates/tessela-luau",
+    "crates/tessela-lang",
     "crates/tessela-quickjs",
     "crates/tessela-host",
     "crates/tessela-unix",
@@ -33,6 +34,7 @@ tessela-core = { path = "crates/tessela-core" }
 tessela-view = { path = "crates/tessela-view" }
 tessela-proto = { path = "crates/tessela-proto" }
 tessela-luau = { path = "crates/tessela-luau" }
+tessela-lang = { path = "crates/tessela-lang" }
 tessela-quickjs = { path = "crates/tessela-quickjs" }
 tessela-host = { path = "crates/tessela-host" }
 tessela-unix = { path = "crates/tessela-unix" }

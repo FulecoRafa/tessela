@@ -34,7 +34,8 @@ crates/
                    ricos: TextArea, Markdown, Tree), modelos de edição, markdown e árvore, schemas, patches
   tessela-host     manifestos, pool de workers, hot reload, trait Renderer, renderer Headless
   tessela-luau     engine Luau            (feature luau)
-  tessela-quickjs  engine JS/TSX          (feature quickjs)
+  tessela-quickjs  engine JS/TSX/.tes     (feature quickjs)
+  tessela-lang     compilador .tes → JS   (ADR 0033, fase 1)
   tessela-unix     módulo de serviços     (feature unix)
   tessela-timer    módulo de timers       (feature timer)
   tessela-state    estado compartilhado   (feature state)
@@ -119,7 +120,7 @@ Cada extensão é uma pasta com `widget.toml` e um arquivo de entrada:
 
 ```toml
 name = "battery"
-entry = "battery.luau"              # .luau/.lua ou .tsx/.ts/.jsx/.js
+entry = "battery.luau"              # .luau/.lua, .tsx/.ts/.jsx/.js ou .tes
 capabilities = ["service:power", "timer"]   # tudo que não está aqui é negado
 memory_mb = 16                      # padrão 16
 budget_ms = 50                      # CPU por entrada no guest; padrão 50

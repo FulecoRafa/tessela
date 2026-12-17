@@ -7773,6 +7773,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessela-lang"
+version = "0.1.0"
+
+[[package]]
 name = "tessela-luau"
 version = "0.1.0"
 dependencies = [
@@ -7797,6 +7801,7 @@ dependencies = [
  "rquickjs",
  "serde_json",
  "tessela-core",
+ "tessela-lang",
 ]
 
 [[package]]

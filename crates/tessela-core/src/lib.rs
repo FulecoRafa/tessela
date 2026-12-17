@@ -239,7 +239,7 @@ pub trait Sources: Send + Sync {
 }
 
 /// File extensions tried, in order, for an import without one.
-pub const IMPORT_EXTENSIONS: &[&str] = &["tsx", "ts", "jsx", "js", "luau", "lua"];
+pub const IMPORT_EXTENSIONS: &[&str] = &["tsx", "ts", "jsx", "js", "tes", "luau", "lua"];
 
 /// Resolve `spec`, imported from the file `base`, to a path for [`Sources`].
 /// Two kinds of imports exist:

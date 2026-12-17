@@ -865,3 +865,125 @@ fn luau_each_wants_a_list() {
     let mut h = Harness::plain("none.luau", r#"return Column { Text "x", each(nil, function(v) return Text(v) end) }"#);
     assert_eq!(h.inst.render().children.len(), 1);
 }
+
+// ---------------------------------------------------------------- .tes (ADR 0033)
+
+const TES_COUNTER: &str = r#"
+var n = state(0)
+export default Row(gap = 4) {
+    Pill(icon = "plus",
+         label = { log("label"); "clicks: $n" },
+         onClick = { n += 1 })
+    Text("static", tone = "muted")
+}
+"#;
+
+#[test]
+fn tes_counter() {
+    counter_behaves("counter.tes", TES_COUNTER);
+}
+
+fn texts(n: &Node) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(t) = n.str("text") {
+        out.push(t.to_string());
+    }
+    for c in &n.children {
+        out.extend(texts(c));
+    }
+    out
+}
+
+#[test]
+fn tes_control_flow_follows_signals() {
+    let mut h = Harness::plain(
+        "flow.tes",
+        r#"
+var n = state(0)
+var items = state(listOf("a"))
+export default Column {
+    Button("add", onClick = {
+        n += 1
+        items = items.concat(listOf("x$n"))
+    })
+    if (n > 0) Text("clicked $n") else Text("never")
+    for (i in items) Text(i)
+    when {
+        n > 1 -> Text("many")
+        else -> Text("few")
+    }
+}
+"#,
+    );
+    let tree = h.inst.render();
+    assert_eq!(texts(&tree), ["never", "a", "few"]);
+    let click = fn_id(&tree.children[0], "on_click").unwrap();
+    h.inst.ui(click, Value::Null).unwrap();
+    assert_eq!(texts(&h.inst.render()), ["clicked 1", "a", "x1", "few"]);
+    h.inst.ui(click, Value::Null).unwrap();
+    assert_eq!(texts(&h.inst.render()), ["clicked 2", "a", "x1", "x2", "many"]);
+}
+
+#[test]
+fn tes_components_take_bound_props_and_children() {
+    let mut h = Harness::plain(
+        "card.tes",
+        r#"
+fun Card(title: String) {
+    Text("[$title]")
+    children
+}
+var n = state(1)
+export default Column {
+    Card("n=$n") { Text("inside") }
+    Button("more", onClick = { n += 1 })
+}
+"#,
+    );
+    let tree = h.inst.render();
+    assert_eq!(texts(&tree), ["[n=1]", "inside"]);
+    let button = tree.children.iter().find(|c| c.is("Button")).unwrap();
+    h.inst.ui(fn_id(button, "on_click").unwrap(), Value::Null).unwrap();
+    assert_eq!(texts(&h.inst.render()), ["[n=2]", "inside"]);
+}
+
+#[test]
+fn tes_and_tsx_import_each_other() {
+    let files = [
+        (
+            "main.tes",
+            "import { Tile } from \"./tile\"\nimport n from \"./n\"\nexport default Tile(label = \"x$n\")",
+        ),
+        ("n.ts", "export default 2;"),
+        (
+            "tile.tsx",
+            r#"export function Tile(p: { label: string }) { return <Text text={p.label} />; }"#,
+        ),
+        (
+            "app.tsx",
+            r#"import { Card } from "./card"; export default <Card title="hi" />;"#,
+        ),
+        ("card.tes", "export fun Card(title: String) = Text(\"[$title]\")"),
+    ];
+    assert_eq!(project("main.tes", &files).unwrap().str("text"), Some("x2"));
+    assert_eq!(project("app.tsx", &files).unwrap().str("text"), Some("[hi]"));
+}
+
+#[test]
+fn tes_compile_errors_say_where() {
+    for (src, want) in [
+        ("val x = 1\nx = 2", "bad.tes:2:1: `x` is a val"),
+        ("export default Nope()", "bad.tes:1:16: unknown component `Nope`"),
+        ("export default Column(\"x\")", "bad.tes:1:23: Column takes no positional argument"),
+        ("val s = \"${1 + }\"", "bad.tes:1:"),
+    ] {
+        let err = load_err("bad.tes", src);
+        assert!(err.contains(want), "{src:?}: {err}");
+    }
+}
+
+#[test]
+fn tes_runaway_loops_are_interrupted() {
+    cpu_bomb("loop.tes", "while (true) {}\nexport default Text(\"x\")");
+    cpu_bomb("loop2.tes", "export default Text({ while (true) {} })");
+}

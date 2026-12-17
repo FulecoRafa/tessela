@@ -1,0 +1,9 @@
+[package]
+name = "tessela-lang"
+description = "Compiler for Tessela's Kotlin-style UI language (.tes) to JavaScript"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
