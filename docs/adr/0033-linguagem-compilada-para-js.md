@@ -188,6 +188,54 @@ e 0019).
    diagnósticos.
 3. Módulos tipados, `await` e as tarefas de Promises no engine.
 4. REPL.
+5. Scripts e serviços derivados em `.tes`, sem UI (ver a seção abaixo).
+
+### Fase 5: scripts e serviços derivados
+A linguagem não serve para escrever serviços que tocam o sistema. Um serviço
+existe para fazer o que o sandbox não deixa (D-Bus, arquivos, processos, rede,
+bibliotecas nativas), e dar isso ao `.tes` exigiria um runtime inteiro no estilo
+do Node: uma API de sistema para desenhar e manter, sem o ecossistema de Go,
+Python e Rust, num interpretador lento para trabalho pesado, e com autoridade
+de sistema do lado do convidado. Esses serviços continuam nos SDKs da
+ADR 0022.
+
+Ela serve para **compor** serviços, no mesmo sandbox e com as mesmas
+capacidades do manifesto, sem nenhuma API nova de sistema:
+- **Scripts e automação.** Uma instância sem UI (o host já tem o renderer
+  `Headless`) roda efeitos fora da árvore:
+  ```kotlin
+  val power = use("power")
+  val bat = power.subscribe("battery")
+  effect {
+      if (bat?.level < 20 && bat?.charging == false)
+          power.call("set_profile", mapOf("profile" to "power-saver"))
+  }
+  ```
+- **Serviços derivados.** Um `.tes` sem UI cujos `export val` viram caminhos
+  assináveis e cujos `export fun` viram métodos, servidos pelo host no
+  protocolo de sempre (`subscribe`, `get`, `call`, `describe`). Um signal
+  exportado é exatamente um caminho: `get` é o valor atual, `subscribe` manda
+  cada mudança. Quem consome não sabe se o outro lado é Go ou `.tes`.
+  ```kotlin
+  export val resumo = derived { "${bat?.level}% · ${net?.ssid ?: "offline"}" }
+  export fun alternarPerfil() { power.call("cycle_profile") }
+  ```
+  O nome publicado vem do manifesto, e outro projeto o consome com a
+  capacidade `service:<nome>` de sempre.
+- **Blocos de escopo** (`use (recurso) { … } else { … }`): adquire na
+  entrada, libera na saída por qualquer caminho; o `else` roda quando a
+  aquisição falha. Os recursos (`Lockfile`, `Mutex` com nome) são módulos do
+  host, cada um com sua capacidade, e o host registra o que cada instância
+  tem: libera no fim da chamada ao convidado e quando a instância cai,
+  recarrega ou estoura CPU ou memória. O `finally` gerado é conveniência, não
+  garantia, porque a interrupção por CPU não deixa o convidado reagir. Até o
+  `await` (fase 3) só há tentativa sem espera. Num bloco de UI, `use` liga o
+  recurso ao tempo em que o trecho está na árvore.
+
+O que falta para isso: `effect { }` fora de um bloco de UI; o host carregar
+uma entrada sem superfície e expor os exports de uma instância como serviço
+num socket; e os módulos de recurso. Os módulos tipados e o `await` da fase 3
+deixam as chamadas diretas (`power.setProfile(…)`), mas não são pré-requisito.
 
 ### Fase 1: o que foi feito
 - `crates/tessela-lang`: lexer, parser (descida recursiva, precedência por
