@@ -5,8 +5,8 @@
 
 - boxes: nodes (same key, or same structural path) whose screen boxes differ
   by more than N px on any edge or size;
-- kinds: which GTK draws natively and which it lowers to core (from
-  crates/tessela-gtk/src/lib.rs, NATIVE), and which got no box in GTK;
+- kinds: which GTK draws natively and which it lowers to core (from the
+  `names` in crates/tessela-gtk/src/kinds), and which got no box in GTK;
 - props: what the vocabulary declares that the app does not use;
 - events: what each input step added to the logs, side by side.
 """
@@ -44,14 +44,25 @@ def vocabulary(repo):
 
 
 def gtk_native(repo):
-    p = os.path.join(repo, "crates/tessela-gtk/src/lib.rs")
-    if not os.path.exists(p):
+    """The kinds tessela-gtk registers: every `names: &[...]` in kinds/, with
+    `styled::BOX`-style constants read from tessela-view."""
+    root = os.path.join(repo, "crates/tessela-gtk/src/kinds")
+    if not os.path.isdir(root):
         return None
-    m = re.search(r"pub const NATIVE: &\[&str\] = &\[(.*?)\];", open(p).read(), re.S)
-    consts = re.findall(r"styled::(\w+)", m.group(1)) if m else []
-    names = {"BOX": "Box", "LABEL": "Label", "IMAGE": "Image", "RING": "Ring", "POPUP": "Popup",
-             "INPUT": "Input", "SLIDER": "Slider", "SURFACE": "Surface", "WINDOW": "Window"}
-    return set(KINDS_CORE) | {names.get(c, c.title()) for c in consts} | set(re.findall(r'"(\w+)"', m.group(1) if m else ""))
+    consts = {}
+    for f in ("styled.rs", "rich.rs", "lib.rs"):
+        p = os.path.join(repo, "crates/tessela-view/src", f)
+        if os.path.exists(p):
+            consts.update(re.findall(r'pub const (\w+): &str = "(\w+)";', open(p).read()))
+    native = set()
+    for d, _, files in os.walk(root):
+        for f in files:
+            if not f.endswith(".rs"):
+                continue
+            for body in re.findall(r"names: &\[(.*?)\]", open(os.path.join(d, f)).read(), re.S):
+                native |= set(re.findall(r'"(\w+)"', body))
+                native |= {consts.get(c, c) for c in re.findall(r"(?:\w+::)?([A-Z][A-Z_]+)\b", body)}
+    return native
 
 
 def load(out, renderer, section):

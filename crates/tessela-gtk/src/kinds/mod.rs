@@ -31,7 +31,6 @@ macro_rules! kinds {
 
 kinds!(
     boxes, text, button, progress, input, textarea,
-    // Not drawn yet: each lowers through its fallback until its KINDS fill.
     image, ring, slider, popup, markdown, tree,
 );
 
