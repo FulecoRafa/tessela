@@ -15,7 +15,7 @@ default = ["gpui"]
 gpui = ["tessela/gpui", "dep:gpui", "dep:gpui_platform", "dep:futures"]
 # The GTK 4 renderer spike (docs/spikes/gtk4-renderer.md): with gpui too,
 # TESSELA_RENDERER=gtk picks it; alone, it is the renderer.
-gtk = ["tessela/gtk"]
+gtk = ["tessela/gtk", "dep:gtk", "dep:async-channel"]
 
 [dependencies]
 tessela = { workspace = true, features = ["luau", "quickjs", "unix", "timer", "state", "desktop"] }
@@ -33,6 +33,10 @@ libc = "0.2"
 gpui = { workspace = true, optional = true }
 gpui_platform = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
+# The graphical devtools on GTK (docs/spikes/devtools-on-gtk.md), at
+# tessela-gtk's version.
+gtk = { package = "gtk4", version = "0.11", features = ["v4_12"], optional = true }
+async-channel = { version = "2", optional = true }
 rusqlite = { version = "0.41.1", features = ["bundled"] }
 # provider:calendar (docs/adr/0030): CalDAV, over reqwest, on a tokio runtime of its own.
 tessela-caldav = { path = "../../crates/tessela-caldav" }

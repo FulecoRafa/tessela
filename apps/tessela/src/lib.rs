@@ -33,6 +33,12 @@ mod confine;
 #[cfg(target_os = "linux")]
 mod confine_check;
 mod devtools;
+#[cfg(feature = "gtk")]
+mod devtools_gtk;
+#[cfg(any(feature = "gpui", feature = "gtk"))]
+mod devtools_link;
+#[cfg(any(feature = "gpui", feature = "gtk"))]
+mod devtools_model;
 #[cfg(feature = "gpui")]
 mod devtools_ui;
 mod intents;
@@ -435,7 +441,7 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
         }
         app.run(r)
     } else if gtk_wanted() {
-        run_gtk(app, &project, &desktop, args.dev)
+        run_gtk(app, &project, &desktop, args.dev, devtools)
     } else {
         run_gpui(app, &project, &desktop, args.dev, devtools, raises)
     };
@@ -606,7 +612,13 @@ fn gtk_wanted() -> bool {
 }
 
 #[cfg(feature = "gtk")]
-fn run_gtk(app: tessela::host::App, project: &Project, desktop: &Arc<Desktop>, dev: bool) -> anyhow::Result<()> {
+fn run_gtk(
+    app: tessela::host::App,
+    project: &Project,
+    desktop: &Arc<Desktop>,
+    dev: bool,
+    devtools: Option<Arc<Devtools>>,
+) -> anyhow::Result<()> {
     use tessela::gtk::{Shell, Theme};
     let mut shell = Shell::new(project.name.clone());
     shell.font = project.font.clone();
@@ -616,11 +628,12 @@ fn run_gtk(app: tessela::host::App, project: &Project, desktop: &Arc<Desktop>, d
     };
     shell.dev_placement = dev;
     shell.scheme = Some(desktop.context.color_scheme());
+    shell.inspector = devtools.map(|d| tessela::host::inspect::Inspector(d));
     app.run(shell)
 }
 
 #[cfg(not(feature = "gtk"))]
-fn run_gtk(_: tessela::host::App, _: &Project, _: &Arc<Desktop>, _: bool) -> anyhow::Result<()> {
+fn run_gtk(_: tessela::host::App, _: &Project, _: &Arc<Desktop>, _: bool, _: Option<Arc<Devtools>>) -> anyhow::Result<()> {
     unreachable!("gtk_wanted is false without the feature")
 }
 

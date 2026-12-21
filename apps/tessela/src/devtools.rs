@@ -31,6 +31,7 @@ use anyhow::Context;
 use crossbeam_channel::{Sender, unbounded};
 use serde_json::{Value, json};
 use tessela::core::{FN, Inbound, InvokeRecord, LogLevel};
+use tessela::host::inspect::{InspectCommand, InspectControl, RenderProbe, WindowInfo};
 use tessela::host::{Frame, GraphStats, Probe, Slot, Trees, UiEvent};
 use tessela::view::{Handler, NodeId, ViewTree};
 
@@ -107,8 +108,7 @@ pub struct Devtools {
     watchers: Mutex<Vec<(Vec<String>, Sender<String>)>>,
     sources: Mutex<Option<Sources>>,
     /// Highlight and pick requests, once the renderer attached.
-    #[cfg(feature = "gpui")]
-    control: Mutex<Option<tessela::gpui::InspectControl>>,
+    control: Mutex<Option<InspectControl>>,
 }
 
 fn ms(d: Duration) -> f64 {
@@ -212,7 +212,6 @@ impl Devtools {
             }),
             watchers: Mutex::default(),
             sources: Mutex::default(),
-            #[cfg(feature = "gpui")]
             control: Mutex::default(),
         })
     }
@@ -598,9 +597,7 @@ impl Devtools {
         })
     }
 
-    #[cfg(feature = "gpui")]
     fn to_renderer(&self, ask: Ask) -> anyhow::Result<()> {
-        use tessela::gpui::InspectCommand;
         let control = self.control.lock().unwrap();
         let control = control
             .as_ref()
@@ -613,13 +610,9 @@ impl Devtools {
         Ok(())
     }
 
-    #[cfg(not(feature = "gpui"))]
-    fn to_renderer(&self, _: Ask) -> anyhow::Result<()> {
-        anyhow::bail!("built without the gpui renderer")
-    }
 }
 
-/// What devtools asks of the renderer (see `tessela::gpui::InspectCommand`).
+/// What devtools asks of the renderer (see [`InspectCommand`]).
 enum Ask {
     Highlight(Option<(usize, NodeId)>),
     Pick(bool),
@@ -830,8 +823,7 @@ impl Probe for Devtools {
     }
 }
 
-#[cfg(feature = "gpui")]
-impl tessela::gpui::RenderProbe for Devtools {
+impl RenderProbe for Devtools {
     fn rendered(&self, slot: usize, _popup: bool, took: Duration) {
         let mut st = self.state.lock().unwrap();
         if let Some(s) = st.surfaces.get_mut(slot) {
@@ -844,11 +836,11 @@ impl tessela::gpui::RenderProbe for Devtools {
         self.state.lock().unwrap().drawn.insert(slot, size);
     }
 
-    fn windows(&self, windows: Vec<tessela::gpui::WindowInfo>) {
+    fn windows(&self, windows: Vec<WindowInfo>) {
         self.state.lock().unwrap().windows = serde_json::to_value(windows).unwrap_or(Value::Null);
     }
 
-    fn attach(&self, control: tessela::gpui::InspectControl) {
+    fn attach(&self, control: InspectControl) {
         *self.control.lock().unwrap() = Some(control);
     }
 
@@ -1617,14 +1609,20 @@ fn watch(sock: &Path, channels: Vec<String>) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "gpui")]
+/// The graphical devtools, on the renderer `tessela run` would pick: GTK in
+/// a build without `gpui` or with `TESSELA_RENDERER=gtk`, else GPUI.
 fn ui(project: Option<String>) -> anyhow::Result<()> {
-    crate::devtools_ui::run(project)
-}
-
-#[cfg(not(feature = "gpui"))]
-fn ui(_: Option<String>) -> anyhow::Result<()> {
-    anyhow::bail!("built without the `gpui` feature: no graphical devtools")
+    #[cfg(feature = "gtk")]
+    if crate::gtk_wanted() {
+        return crate::devtools_gtk::run(project);
+    }
+    #[cfg(feature = "gpui")]
+    return crate::devtools_ui::run(project);
+    #[cfg(not(feature = "gpui"))]
+    {
+        let _ = project;
+        anyhow::bail!("built without the `gpui` and `gtk` features: no graphical devtools")
+    }
 }
 
 #[cfg(test)]
@@ -1951,25 +1949,20 @@ mod tests {
         assert_eq!(handler_prop("change", |p| p == "change"), "change");
     }
 
-    #[cfg(feature = "gpui")]
     #[test]
     fn highlight_and_pick_go_to_the_renderer() {
-        use futures::StreamExt;
-        use tessela::gpui::{InspectCommand, InspectControl, RenderProbe};
 
         let d = devtools();
         let highlight = json!({ "op": "highlight", "surface": "bar", "id": 3 });
         let err = d.request(&highlight).unwrap_err().to_string();
         assert!(err.contains("does not inspect"), "{err}");
 
-        let (control, mut commands) = InspectControl::channel();
-        RenderProbe::attach(&*d, control);
+        let (tx, commands) = unbounded();
+        RenderProbe::attach(&*d, InspectControl::new(move |c| tx.send(c).is_ok()));
         let v = d.request(&highlight).unwrap();
         assert_eq!(v["highlight"], json!({ "surface": "bar", "id": 3 }));
-        let next = |c: &mut futures::channel::mpsc::UnboundedReceiver<InspectCommand>| {
-            futures::executor::block_on(c.next()).unwrap()
-        };
-        assert_eq!(next(&mut commands), InspectCommand::Highlight(Some((0, 3))));
+        let next = |c: &crossbeam_channel::Receiver<InspectCommand>| c.try_recv().unwrap();
+        assert_eq!(next(&commands), InspectCommand::Highlight(Some((0, 3))));
         // Unknown nodes are refused; no id clears.
         assert!(
             d.request(&json!({ "op": "highlight", "surface": "bar", "id": 99 }))
@@ -1977,10 +1970,10 @@ mod tests {
         );
         let v = d.request(&json!({ "op": "highlight" })).unwrap();
         assert!(v["highlight"].is_null());
-        assert_eq!(next(&mut commands), InspectCommand::Highlight(None));
+        assert_eq!(next(&commands), InspectCommand::Highlight(None));
 
         d.request(&json!({ "op": "pick" })).unwrap();
-        assert_eq!(next(&mut commands), InspectCommand::Pick(true));
+        assert_eq!(next(&commands), InspectCommand::Pick(true));
         // The renderer reports the hover, then the click.
         d.picked(0, Some(2), false);
         d.picked(0, Some(3), true);

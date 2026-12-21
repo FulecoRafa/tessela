@@ -50,6 +50,7 @@ pub(crate) struct Ui {
     pub windows: HashMap<usize, Win>,
     pub styles: Styles,
     pub main: glib::MainLoop,
+    pub inspect: Option<crate::inspect::Inspect>,
     started: Instant,
     frames: u64,
 }
@@ -86,9 +87,14 @@ pub(crate) fn run(shell: Shell, surface: Surface) -> anyhow::Result<()> {
         windows: HashMap::new(),
         styles,
         main: main.clone(),
+        inspect: None,
         started,
         frames: 0,
     }));
+
+    if let Some(inspector) = shell.inspector {
+        crate::inspect::start(&ui, inspector);
+    }
 
     if let Some(scheme) = shell.scheme {
         let (tx, rx) = async_channel::unbounded::<String>();
@@ -119,9 +125,11 @@ pub(crate) fn run(shell: Shell, surface: Surface) -> anyhow::Result<()> {
             }
             let mut ui = ui.borrow_mut();
             for f in &batch {
+                ui.inspect_before(f.slot);
                 ui.apply(f);
             }
             ui.styles.flush();
+            ui.inspect_after();
         }
     });
     main.run();

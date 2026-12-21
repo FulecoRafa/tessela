@@ -19,7 +19,8 @@
 //!   engine GPUI uses, through a `gtk::LayoutManager`;
 //! - `style`: looks become generated classes on one global sheet, with theme
 //!   tokens as `@define-color`s reloaded on a light/dark switch;
-//! - `events`, `props`, `surfaces`: controllers, prop reading, windows.
+//! - `events`, `props`, `surfaces`: controllers, prop reading, windows;
+//! - `inspect`: the devtools' outline, pick mode and probes.
 //!
 //! [`ViewTree`]: tessela_view::ViewTree
 //! [`NodeId`]: tessela_view::NodeId
@@ -29,6 +30,7 @@ use std::collections::HashMap;
 use tessela_host::{Renderer, Surface};
 
 mod events;
+mod inspect;
 mod kinds;
 mod layout;
 mod props;
@@ -53,6 +55,8 @@ pub struct Shell {
     pub dev_placement: bool,
     /// The desktop's color scheme, `"dark"` or `"light"`, as it changes.
     pub scheme: Option<crossbeam_channel::Receiver<String>>,
+    /// The devtools' view of what is drawn (docs/adr/0019).
+    pub inspector: Option<tessela_host::inspect::Inspector>,
 }
 
 impl Shell {
@@ -63,6 +67,7 @@ impl Shell {
             theme: Theme::default(),
             dev_placement: false,
             scheme: None,
+            inspector: None,
         }
     }
 }

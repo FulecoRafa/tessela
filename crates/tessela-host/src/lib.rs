@@ -11,6 +11,7 @@
 //! ```
 
 mod headless;
+pub mod inspect;
 mod manifest;
 mod probe;
 mod sources;

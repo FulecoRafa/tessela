@@ -1,5 +1,7 @@
-//! The window's connection to a running project: the same socket and
-//! requests as the CLI, off the UI thread.
+//! The devtools window's connection to a running project: the same socket
+//! and requests as the CLI, off the UI thread. Shared by both windows, GPUI
+//! (`devtools_ui`) and GTK (`devtools_gtk`): what reaches the window goes
+//! through an [`Out`], which each wraps around its own channel.
 //!
 //! One thread follows every channel (`watch`); another polls what has no
 //! stream (overview, state, trees, the selected node) and runs the window's
@@ -15,7 +17,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
-use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded as ui_channel};
 use serde_json::{Value, json};
 
 use crate::devtools::{CHANNELS, ask, shot, socket};
@@ -25,6 +26,8 @@ pub enum Msg {
     Connected(String),
     Disconnected(String),
     Overview(Value),
+    /// Only the GPUI window's Application panel shows it.
+    #[cfg_attr(not(feature = "gpui"), allow(dead_code))]
     State(Value),
     Tree(String, Value),
     Node(Value),
@@ -44,23 +47,38 @@ pub enum Cmd {
     Tree(String),
     /// Follow this node's details (path, drawn bounds).
     Node(Option<(String, u64)>),
+    /// Only the GPUI window's Application panel asks for it.
+    #[cfg_attr(not(feature = "gpui"), allow(dead_code))]
     Shot(String),
+}
+
+/// Where messages for the window go; `send` is false once it is gone.
+#[derive(Clone)]
+pub struct Out(Arc<dyn Fn(Msg) -> bool + Send + Sync>);
+
+impl Out {
+    pub fn new(send: impl Fn(Msg) -> bool + Send + Sync + 'static) -> Self {
+        Self(Arc::new(send))
+    }
+
+    fn unbounded_send(&self, m: Msg) -> Result<(), ()> {
+        if (self.0)(m) { Ok(()) } else { Err(()) }
+    }
 }
 
 const TICK: Duration = Duration::from_millis(200);
 const POLL: Duration = Duration::from_secs(1);
 
-pub fn start(project: Option<String>) -> (Sender<Cmd>, UnboundedReceiver<Msg>) {
+pub fn start(project: Option<String>, tx: Out) -> Sender<Cmd> {
     let (cmd_tx, cmd_rx) = unbounded();
-    let (tx, rx) = ui_channel();
     std::thread::Builder::new()
         .name("devtools-link".into())
         .spawn(move || supervise(project, cmd_rx, tx))
         .expect("spawn devtools link");
-    (cmd_tx, rx)
+    cmd_tx
 }
 
-fn supervise(project: Option<String>, cmds: Receiver<Cmd>, tx: UnboundedSender<Msg>) {
+fn supervise(project: Option<String>, cmds: Receiver<Cmd>, tx: Out) {
     let mut last_error = String::new();
     loop {
         match socket(project.as_deref()) {
@@ -96,7 +114,7 @@ fn supervise(project: Option<String>, cmds: Receiver<Cmd>, tx: UnboundedSender<M
     }
 }
 
-fn report(tx: &UnboundedSender<Msg>, last: &mut String, e: String) {
+fn report(tx: &Out, last: &mut String, e: String) {
     if *last != e {
         let _ = tx.unbounded_send(Msg::Disconnected(e.clone()));
         *last = e;
@@ -104,7 +122,7 @@ fn report(tx: &UnboundedSender<Msg>, last: &mut String, e: String) {
 }
 
 /// One connection's life; returns why it ended.
-fn session(sock: &Path, cmds: &Receiver<Cmd>, tx: &UnboundedSender<Msg>) -> String {
+fn session(sock: &Path, cmds: &Receiver<Cmd>, tx: &Out) -> String {
     let alive = Arc::new(AtomicBool::new(true));
     // History first, then the stream: a record may show up twice, never
     // go missing... unless it lands between the two, which is rare enough.
@@ -197,7 +215,7 @@ fn session(sock: &Path, cmds: &Receiver<Cmd>, tx: &UnboundedSender<Msg>) -> Stri
     }
 }
 
-fn follow(sock: &Path, tx: &UnboundedSender<Msg>) -> anyhow::Result<()> {
+fn follow(sock: &Path, tx: &Out) -> anyhow::Result<()> {
     let mut s = UnixStream::connect(sock)?;
     writeln!(s, "{}", json!({ "op": "watch", "channels": CHANNELS }))?;
     for line in BufReader::new(s).lines() {

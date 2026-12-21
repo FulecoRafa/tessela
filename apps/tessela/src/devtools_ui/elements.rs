@@ -18,17 +18,7 @@ use super::widgets::{
     FieldEvent, Fonts, TextField, button, chip, json_lines, section, theme, value_inline,
 };
 use super::{Devtools, Split, divider, field};
-
-/// Props worth showing inline in a row.
-const SUMMARY: &[&str] = &[
-    "text",
-    "label",
-    "src",
-    "name",
-    "value",
-    "tooltip",
-    "placeholder",
-];
+use crate::devtools_model::{self as model, Row, find, path_to};
 
 pub(super) struct Elements {
     pub surface: Option<String>,
@@ -48,19 +38,6 @@ pub(super) struct Elements {
     payload: Entity<TextField>,
     /// Scroll to the selection on the next render.
     reveal: bool,
-}
-
-#[derive(Clone)]
-struct Row {
-    id: u64,
-    depth: usize,
-    kind: String,
-    key: Option<String>,
-    summary: Vec<(String, Value)>,
-    handlers: Vec<String>,
-    children: usize,
-    expanded: bool,
-    matched: bool,
 }
 
 impl Elements {
@@ -92,56 +69,8 @@ impl Elements {
 
     /// A new tree arrived: expand the first levels of nodes never seen.
     pub fn saw_tree(&mut self, surface: &str, tree: &Value) {
-        fn walk(e: &mut Elements, surface: &str, v: &Value, depth: usize) {
-            let Some(id) = v["id"].as_u64() else { return };
-            let key = (surface.to_string(), id);
-            if e.seen.insert(key.clone()) && depth < 4 {
-                e.expanded.insert(key);
-            }
-            for c in v["children"].as_array().into_iter().flatten() {
-                walk(e, surface, c, depth + 1);
-            }
-        }
-        walk(self, surface, tree, 0);
+        model::saw_tree(&mut self.seen, &mut self.expanded, surface, tree);
     }
-}
-
-/// Ids from the root to `id`, both included.
-fn path_to(v: &Value, id: u64, out: &mut Vec<u64>) -> bool {
-    let Some(me) = v["id"].as_u64() else {
-        return false;
-    };
-    out.push(me);
-    if me == id {
-        return true;
-    }
-    for c in v["children"].as_array().into_iter().flatten() {
-        if path_to(c, id, out) {
-            return true;
-        }
-    }
-    out.pop();
-    false
-}
-
-fn find(v: &Value, id: u64) -> Option<&Value> {
-    if v["id"].as_u64() == Some(id) {
-        return Some(v);
-    }
-    v["children"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find_map(|c| find(c, id))
-}
-
-fn matches(v: &Value, q: &str) -> bool {
-    !q.is_empty()
-        && (v["kind"].as_str().unwrap_or("").to_lowercase().contains(q)
-            || v["props"].to_string().to_lowercase().contains(q)
-            || v["id"]
-                .as_u64()
-                .is_some_and(|id| q.trim_start_matches('#') == id.to_string()))
 }
 
 impl Devtools {
@@ -157,69 +86,10 @@ impl Devtools {
     /// way to every match.
     fn build_rows(&mut self, surface: &str, cx: &Context<Self>) {
         let q = self.el.search.read(cx).text.to_lowercase();
-        let Some(tree) = self.trees.get(surface) else {
-            self.el.rows.clear();
-            return;
+        self.el.rows = match self.trees.get(surface) {
+            Some(tree) => model::rows(tree, surface, &q, &mut self.el.expanded),
+            None => vec![],
         };
-        if !q.is_empty() {
-            let mut open = vec![];
-            fn collect(v: &Value, q: &str, path: &mut Vec<u64>, open: &mut Vec<u64>) {
-                if matches(v, q) {
-                    open.extend(path.iter().copied());
-                }
-                let Some(id) = v["id"].as_u64() else { return };
-                path.push(id);
-                for c in v["children"].as_array().into_iter().flatten() {
-                    collect(c, q, path, open);
-                }
-                path.pop();
-            }
-            collect(tree, &q, &mut vec![], &mut open);
-            for id in open {
-                self.el.expanded.insert((surface.to_string(), id));
-            }
-        }
-        let mut rows = vec![];
-        fn walk(
-            v: &Value,
-            depth: usize,
-            surface: &str,
-            q: &str,
-            expanded: &HashSet<(String, u64)>,
-            rows: &mut Vec<Row>,
-        ) {
-            let Some(id) = v["id"].as_u64() else { return };
-            let props = v["props"].as_object();
-            let mut summary = vec![];
-            let mut handlers = vec![];
-            for (k, val) in props.into_iter().flatten() {
-                if let Some(h) = k.strip_prefix("on_") {
-                    handlers.push(h.to_string());
-                } else if SUMMARY.contains(&k.as_str()) {
-                    summary.push((k.clone(), val.clone()));
-                }
-            }
-            let children = v["childCount"].as_u64().unwrap_or(0) as usize;
-            let open = expanded.contains(&(surface.to_string(), id));
-            rows.push(Row {
-                id,
-                depth,
-                kind: v["kind"].as_str().unwrap_or("?").to_string(),
-                key: v["key"].as_str().map(String::from),
-                summary,
-                handlers,
-                children,
-                expanded: open,
-                matched: matches(v, q),
-            });
-            if open {
-                for c in v["children"].as_array().into_iter().flatten() {
-                    walk(c, depth + 1, surface, q, expanded, rows);
-                }
-            }
-        }
-        walk(tree, 0, surface, &q, &self.el.expanded, &mut rows);
-        self.el.rows = rows;
     }
 
     /// Selects the next search match after the selection.
@@ -500,24 +370,11 @@ impl Devtools {
             .into_iter()
             .filter(|(k, _)| !k.starts_with("on_"))
             .collect();
-        let bounds = match self
+        let bounds = self
             .el
             .bounds
             .get(&(surface.clone(), id))
-            .and_then(Value::as_array)
-        {
-            Some(b) => {
-                let n: Vec<f64> = b.iter().filter_map(Value::as_f64).collect();
-                Some(format!(
-                    "{:.0} × {:.0} at ({:.0}, {:.0}) in its window",
-                    n.get(2).unwrap_or(&0.0),
-                    n.get(3).unwrap_or(&0.0),
-                    n.first().unwrap_or(&0.0),
-                    n.get(1).unwrap_or(&0.0)
-                ))
-            }
-            _ => None,
-        };
+            .and_then(model::bounds_text);
         let handler_rows = handlers.into_iter().map(|(prop, label)| {
             let (s, p) = (surface.clone(), prop.clone());
             div()

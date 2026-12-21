@@ -352,13 +352,7 @@ pub fn value_inline(v: &Value, max: usize) -> gpui::Div {
     div().text_color(c).child(ellipsize(&text, max))
 }
 
-pub fn ellipsize(s: &str, max: usize) -> String {
-    if s.chars().count() > max {
-        format!("{}…", s.chars().take(max).collect::<String>())
-    } else {
-        s.to_string()
-    }
-}
+use crate::devtools_model::ellipsize;
 
 /// Pretty JSON as colored lines (keys, strings, numbers, keywords), at
 /// most `max_lines`.

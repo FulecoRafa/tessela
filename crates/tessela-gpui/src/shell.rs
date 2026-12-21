@@ -1668,7 +1668,7 @@ fn inspect_layer(m: &Model, model: &Entity<Model>, slot: usize, measure: &Measur
             if reported.get() != Some((slot, node, rect)) {
                 reported.set(Some((slot, node, rect)));
                 if let Some(i) = &inspector {
-                    i.0.measured(slot, node, rect.map(|v| v as f32));
+                    i.measured(slot, node, rect.map(|v| v as f32));
                 }
             }
         },
@@ -1695,7 +1695,7 @@ fn inspect_layer(m: &Model, model: &Entity<Model>, slot: usize, measure: &Measur
                 if m.inspect.hover != Some((slot, node)) {
                     m.inspect.hover = Some((slot, node));
                     if let Some(i) = &m.inspector {
-                        i.0.picked(slot, Some(node), false);
+                        i.picked(slot, Some(node), false);
                     }
                     cx.notify();
                 }
@@ -1711,7 +1711,7 @@ fn inspect_layer(m: &Model, model: &Entity<Model>, slot: usize, measure: &Measur
                 m.inspect.hover = None;
                 m.inspect.highlight = Some((slot, node));
                 if let Some(i) = &m.inspector {
-                    i.0.picked(slot, Some(node), true);
+                    i.picked(slot, Some(node), true);
                 }
                 cx.notify();
             });
@@ -1722,7 +1722,7 @@ fn inspect_layer(m: &Model, model: &Entity<Model>, slot: usize, measure: &Measur
                 m.inspect.picking = false;
                 m.inspect.hover = None;
                 if let Some(i) = &m.inspector {
-                    i.0.picked(slot, None, true);
+                    i.picked(slot, None, true);
                 }
                 cx.notify();
             });
@@ -2424,8 +2424,8 @@ impl Renderer for Shell {
                 // Devtools requests: outline a node, pick mode.
                 let inspector = model.read(cx).inspector.clone();
                 if let Some(i) = inspector {
-                    let (control, mut commands) = InspectControl::channel();
-                    i.0.attach(control);
+                    let (tx, mut commands) = unbounded::<InspectCommand>();
+                    i.attach(InspectControl::new(move |c| tx.unbounded_send(c).is_ok()));
                     let m = model.clone();
                     cx.spawn(async move |cx| {
                         while let Some(c) = commands.next().await {
