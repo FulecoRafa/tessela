@@ -89,19 +89,37 @@ O app de paridade, no harness do sway no Docker, dá:
   coluna. O `Progress` com rótulo difere só na medição (o AT-SPI mede a
   barra); as capturas de tela são iguais.
 
-O `gtk` ainda não entra em `default`. Antes disso faltam:
-- a altura da `Label` (19 contra 20 px);
-- `opacity` num `Box` com `bg`: o texto dentro sai escuro no GTK e claro no
-  GPUI;
-- `Box height={N}` cresce até o conteúdo no GTK (o mínimo do GTK vence);
-- acessibilidade: `Icon`, `Spacer`, alguns `Box`, `Markdown` e `Tree` não
-  aparecem no AT-SPI com papel e nome;
-- no devtools GTK, os painéis Network e Application;
-- verificar no harness o que as frentes fizeram sem testar: `raise`,
-  `TESSELA_DEV_PLACEMENT`, PageUp/PageDown na `Tree`, rolar até o item,
-  `rate`/`at` no `Slider`, o esquema claro e HiDPI;
-- `motion.rs` existe em `tessela-gpui` e em `tessela-gtk`; deve ir para
-  `tessela-view`.
+Depois disso, no branch `claude/gtk-gaps`:
+- **altura de linha:** a `Label` mede 19 px nos dois renderers. A seção A caiu
+  de 39 caixas diferentes para 7 (`Progress` e pesos de fonte);
+- **`opacity` num `Box`:** esmaece cada filho, como no GPUI, e o texto não
+  escurece mais;
+- **`Box height={N}`:** não cresce mais até o conteúdo;
+- **acessibilidade:** `Icon`, `Spacer`, `Box` com tooltip, `Markdown` e
+  `Tree` aparecem no AT-SPI com papel e nome;
+- **devtools GTK:** tem os painéis Network e Application;
+- **`motion.rs`:** está em `tessela-view`, usado pelos dois renderers.
+
+Verificado no harness:
+- **`Tree`:** PageUp/PageDown andam uma página, Home/End vão às pontas, e a
+  lista rola até o item escolhido.
+- **`Slider` com `rate`/`at`:** o nível avança. Antes ele parava no primeiro
+  passo: o timeout do glib dispara um pouco antes do `tick_due` do
+  `claim_tick`.
+- **esquema claro:** o ajuste `global.colorScheme` troca as cores do tema e
+  `ctx.colorScheme()` na hora, e volta ao escuro.
+- **HiDPI:** com o output do sway em escala 2 e 1,5, texto e formas saem
+  nítidos e a barra reserva 32 px lógicos.
+- **`TESSELA_DEV_PLACEMENT`:** no GTK a barra não reserva espaço. O GPUI, no
+  mesmo cenário, ainda reserva.
+- **`raise`:** o GTK pede `xdg_activation_v1.activate` ao receber um intent,
+  como deve. O sway não muda o foco, porque o token não tem serial de entrada.
+  O GPUI faz o mesmo. Falta ver num compositor que aceite.
+
+Falta para o `gtk` entrar em `default`:
+- **decidir:** escolher o padrão e mudar a feature;
+- **hardware real:** testar com GPU (não llvmpipe), IME com fcitx5, leitor de
+  tela (Orca) e vários monitores.
 
 **Devtools (frente F).** A janela gráfica é gtk4-rs
 (`apps/tessela/src/devtools_gtk/`), não um app do vocabulário. A ferramenta não
