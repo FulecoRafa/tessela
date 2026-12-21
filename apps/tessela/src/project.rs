@@ -321,7 +321,7 @@ pub struct ThemeConfig {
     pub light: HashMap<String, String>,
 }
 
-fn valid_name(s: &str) -> bool {
+pub(crate) fn valid_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
         && s.chars()
