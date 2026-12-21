@@ -22,7 +22,15 @@
 //!   entry   the desktop entry it is a sidecar for
 //!   command a program in a terminal (a TUI) with no entry, for a launcher to list
 //! open { app, action? }        an installed app with [native], as `tessela open` starts it
+//! suggestions: [{ catalog, id, title, version, match, trust, offers }]
+//!   match   { desktop } | { flatpak } | { path }: what is installed here that it is for
 //! ```
+//!
+//! `suggestions` are the catalogs' sidecars (docs/adr/0035, layer 3) for what
+//! is installed here and has none: compared here, against the indexes as
+//! last fetched, which this fetches again once a day. Installing one is
+//! `tessela catalog install <id>`, in a terminal: the person sees what it
+//! reaches before saying yes.
 //!
 //! A launcher that shows desktop entries starts one with a sidecar through
 //! `open`, so that the app runs in its sidecar's scope. A `command` sidecar
@@ -369,7 +377,8 @@ pub fn run_service() -> anyhow::Result<()> {
     let icons = IconTheme::system();
     let apps = Project::installed();
     let mut stamp = entries_stamp();
-    let mut desktop = implicit_all(&tessela::desktop::scan(), &spoken_for(&apps), &icons);
+    let mut entries = tessela::desktop::scan();
+    let mut desktop = implicit_all(&entries, &spoken_for(&apps), &icons);
     let all = |apps: &[Project], desktop: &[Intent]| {
         offered(apps)
             .into_iter()
@@ -380,6 +389,8 @@ pub fn run_service() -> anyhow::Result<()> {
     let topic = svc.topic("intents", all(&apps, &desktop));
     let shown = svc.topic("widgets", widgets(&apps));
     let cars = svc.topic("sidecars", sidecars(&apps));
+    let mut catalogs = Catalogs::default();
+    let offered_here = svc.topic("suggestions", catalogs.suggest(&apps, &entries));
     svc.method("run", |a: RunArgs| async move { unblock(move || run(a)).await.map_err(Error::msg) });
     svc.method("open", |a: OpenArgs| async move { unblock(move || open(a)).await.map_err(Error::msg) });
     svc.run(async move {
@@ -392,16 +403,58 @@ pub fn run_service() -> anyhow::Result<()> {
             if now != stamp || installed != spoken {
                 (stamp, spoken) = (now, installed.clone());
                 let icons = icons.clone();
-                desktop =
-                    unblock(move || implicit_all(&tessela::desktop::scan(), &installed, &icons))
-                        .await;
+                (entries, desktop) = unblock(move || {
+                    let entries = tessela::desktop::scan();
+                    let desktop = implicit_all(&entries, &installed, &icons);
+                    (entries, desktop)
+                })
+                .await;
             }
             topic.publish(all(&apps, &desktop));
             shown.publish(widgets(&apps));
             cars.publish(sidecars(&apps));
+            offered_here.publish(catalogs.suggest(&apps, &entries));
         }
     })?;
     Ok(())
+}
+
+/// The catalogs' indexes, read again when one is fetched, and fetched again
+/// in the background once they are a day old.
+#[derive(Default)]
+struct Catalogs {
+    stamp: Option<(Vec<crate::catalog::Source>, Vec<Option<SystemTime>>)>,
+    indexes: Vec<(String, crate::catalog::Index)>,
+    fetching: Option<std::thread::JoinHandle<()>>,
+    tried: Option<std::time::Instant>,
+}
+
+/// How long after a fetch that failed before trying again.
+const RETRY: Duration = Duration::from_secs(3600);
+
+impl Catalogs {
+    fn suggest(&mut self, apps: &[Project], entries: &[DesktopEntry]) -> Vec<crate::catalog::Suggestion> {
+        use crate::catalog;
+        let sources = catalog::sources();
+        let idle = self.fetching.as_ref().is_none_or(|t| t.is_finished());
+        let stale: Vec<_> = sources.iter().filter(|s| catalog::stale(s)).cloned().collect();
+        if idle && !stale.is_empty() && self.tried.is_none_or(|t| t.elapsed() > RETRY) {
+            self.tried = Some(std::time::Instant::now());
+            self.fetching = Some(std::thread::spawn(move || {
+                for s in stale {
+                    if let Err(e) = catalog::refresh(&s) {
+                        log::warn!("catalog {}: {e:#}", s.name);
+                    }
+                }
+            }));
+        }
+        let now = Some((sources.clone(), catalog::cache_stamp(&sources)));
+        if now != self.stamp {
+            self.indexes = catalog::indexes(&sources);
+            self.stamp = now;
+        }
+        catalog::suggestions_here(&self.indexes, apps, entries)
+    }
 }
 
 #[cfg(test)]
