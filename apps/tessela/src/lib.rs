@@ -616,6 +616,8 @@ fn run_gtk(app: tessela::host::App, project: &Project, desktop: &Arc<Desktop>, d
     };
     shell.dev_placement = dev;
     shell.scheme = Some(desktop.context.color_scheme());
+    let images = Arc::new(desktop.images(Some(project.root.clone())));
+    shell.images = Arc::new(move |src| images.resolve(src));
     app.run(shell)
 }
 
