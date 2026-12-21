@@ -42,7 +42,11 @@ mod imp {
     use super::*;
 
     #[derive(Default)]
-    pub struct FlexBox;
+    pub struct FlexBox {
+        /// `opacity` and `hoverOpacity`, given to each child as it is drawn.
+        pub fade: Cell<Option<f32>>,
+        pub hover_fade: Cell<Option<f32>>,
+    }
 
     #[glib::object_subclass]
     impl ObjectSubclass for FlexBox {
@@ -57,6 +61,17 @@ mod imp {
     }
 
     impl ObjectImpl for FlexBox {
+        fn constructed(&self) {
+            self.parent_constructed();
+            // Hovered, the children's opacity may change though no CSS does.
+            self.obj().connect_state_flags_changed(|b, old| {
+                let hovered = |f: gtk::StateFlags| f.contains(gtk::StateFlags::PRELIGHT);
+                if b.imp().hover_fade.get().is_some() && hovered(b.state_flags()) != hovered(old) {
+                    b.queue_draw();
+                }
+            });
+        }
+
         fn dispose(&self) {
             while let Some(child) = self.obj().first_child() {
                 child.unparent();
@@ -64,7 +79,25 @@ mod imp {
         }
     }
 
-    impl WidgetImpl for FlexBox {}
+    impl WidgetImpl for FlexBox {
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let b = self.obj();
+            let hovered = b.state_flags().contains(gtk::StateFlags::PRELIGHT);
+            let fade = self.hover_fade.get().filter(|_| hovered).or(self.fade.get());
+            let mut c = b.first_child();
+            while let Some(child) = c {
+                c = child.next_sibling();
+                match fade.filter(|o| *o < 1.0) {
+                    Some(o) => {
+                        snapshot.push_opacity(o as f64);
+                        b.snapshot_child(&child, snapshot);
+                        snapshot.pop();
+                    }
+                    None => b.snapshot_child(&child, snapshot),
+                }
+            }
+        }
+    }
 
     #[derive(Default)]
     pub struct FlexLayout {
@@ -108,7 +141,19 @@ mod imp {
                 (h, h)
             };
             let (min, nat) = (min.ceil() as i32, nat.ceil() as i32);
-            (if clips { 0 } else { min }, nat.max(if clips { 0 } else { min }), -1, -1)
+            // A box of a fixed size keeps it, as GPUI's does, and what does
+            // not fit overflows: no minimum, or GTK would floor it at its
+            // content's when the parent allocates it.
+            let size = item(widget).size;
+            let fixed = match orientation {
+                gtk::Orientation::Horizontal => size.width,
+                _ => size.height,
+            }
+            .into_raw()
+            .tag()
+                == taffy::CompactLength::LENGTH_TAG;
+            let floor = !(clips || fixed);
+            (if floor { min } else { 0 }, nat.max(if floor { min } else { 0 }), -1, -1)
         }
 
         fn allocate(&self, widget: &gtk::Widget, width: i32, height: i32, _baseline: i32) {
@@ -148,6 +193,11 @@ impl FlexBox {
         glib::Object::new()
     }
 
+    /// `role` is what assistive technologies are told it is.
+    pub(crate) fn with_role(role: gtk::AccessibleRole) -> Self {
+        glib::Object::builder().property("accessible-role", role).build()
+    }
+
     fn flex(&self) -> FlexLayout {
         self.layout_manager()
             .and_downcast::<FlexLayout>()
@@ -161,6 +211,16 @@ impl FlexBox {
         if *imp.style.borrow() != style {
             *imp.style.borrow_mut() = style;
             self.queue_resize();
+        }
+    }
+
+    /// GPUI's `opacity`: it fades each thing drawn, not the box as a group.
+    /// The box's CSS fades its own background and border; this fades each
+    /// child, so text over a faded background blends with it.
+    pub(crate) fn set_fade(&self, fade: Option<f32>, hover: Option<f32>) {
+        let imp = self.imp();
+        if imp.fade.replace(fade) != fade || imp.hover_fade.replace(hover) != hover {
+            self.queue_draw();
         }
     }
 

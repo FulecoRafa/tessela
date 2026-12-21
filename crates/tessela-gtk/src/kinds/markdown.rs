@@ -22,7 +22,7 @@ use super::{Kind, Make, Made, Sync};
 use crate::events::{self, Live};
 use crate::layout::{FlexBox, set_item};
 use crate::props::{f32_of, str_of};
-use crate::style::{Decl, Styles, Worn};
+use crate::style::{Decl, Styles, Worn, line_px};
 
 pub(crate) const KINDS: &[Kind] = &[Kind { names: &["Markdown"], make, sync, css: Some(css) }];
 
@@ -62,7 +62,7 @@ impl Texts {
 }
 
 fn make(m: &Make) -> Made {
-    let root = FlexBox::new();
+    let root = FlexBox::with_role(gtk::AccessibleRole::Document);
     root.add_css_class("tessela-markdown");
     let texts: Rc<RefCell<Texts>> = Default::default();
     if let Some(settings) = gtk::Settings::default() {
@@ -200,8 +200,9 @@ impl Build<'_> {
         self.worn.push(worn);
     }
 
-    fn boxed(&mut self, container: Style, item: Style, children: &[gtk::Widget]) -> FlexBox {
-        let b = FlexBox::new();
+    /// A box of `children`; `role` is what assistive technologies are told.
+    fn boxed(&mut self, role: gtk::AccessibleRole, container: Style, item: Style, children: &[gtk::Widget]) -> FlexBox {
+        let b = FlexBox::with_role(role);
         b.set_container(container);
         set_item(&b, item);
         b.set_children(children);
@@ -224,10 +225,12 @@ impl Build<'_> {
                     _ => None,
                 };
                 let color = color.map(|c| format!("color: {c};")).unwrap_or_default();
-                let l = self.text(
+                let l = self.text_as(
+                    gtk::AccessibleRole::Heading,
                     inline,
-                    format!("font-size: {fs}px; line-height: {}px; font-weight: bold; {color}", fs * 1.3),
+                    format!("font-size: {fs}px; line-height: {}px; font-weight: bold; {color}", line_px(fs, 1.3)),
                 );
+                l.update_property(&[gtk::accessible::Property::Level(*level as i32)]);
                 if *level <= 2 {
                     let mut item = Style::DEFAULT;
                     item.margin.top = LengthPercentageAuto::length(size * 0.4);
@@ -239,12 +242,12 @@ impl Build<'_> {
             Block::Code(_, text) => {
                 let l = plain_label();
                 let fs = size * 0.9;
-                self.wear(&l, format!("font-family: {MONO}; font-size: {fs}px; line-height: {}px;", fs * 1.4));
+                self.wear(&l, format!("font-family: {MONO}; font-size: {fs}px; line-height: {}px;", line_px(fs, 1.4)));
                 l.set_text(text.replace('\t', "    ").trim_end_matches('\n'));
                 let mut c = Style::DEFAULT;
                 let (x, y) = (LengthPercentage::length(size * 0.7), LengthPercentage::length(size * 0.5));
                 c.padding = Rect { left: x, right: x, top: y, bottom: y };
-                let b = self.boxed(c, full, &[l.upcast()]);
+                let b = self.boxed(gtk::AccessibleRole::Group, c, full, &[l.upcast()]);
                 let bg = self.pal.code_bg.clone();
                 self.wear(&b, format!("background-color: {bg}; border-radius: 4px;"));
                 b.upcast()
@@ -253,7 +256,7 @@ impl Build<'_> {
                 let children = self.blocks(blocks);
                 let mut c = column(size * 0.4);
                 c.padding.left = LengthPercentage::length(size * 0.8);
-                let b = self.boxed(c, Style::DEFAULT, &children);
+                let b = self.boxed(gtk::AccessibleRole::Group, c, Style::DEFAULT, &children);
                 let (border, muted) = (self.pal.border.clone(), self.pal.muted.clone());
                 self.wear(&b, format!("border-left: 3px solid {border}; color: {muted};"));
                 b.upcast()
@@ -267,7 +270,11 @@ impl Build<'_> {
                         (None, Some(n)) => format!("{}.", n + k as u64),
                         (None, None) => "•".to_string(),
                     };
-                    let m = plain_label();
+                    // A bullet or number is the list's to tell; a task's box is not.
+                    let m = match item.task {
+                        Some(_) => plain_label(),
+                        None => role_label(gtk::AccessibleRole::Presentation),
+                    };
                     m.set_text(&mark);
                     let muted = self.pal.muted.clone();
                     let body = self.body();
@@ -283,20 +290,20 @@ impl Build<'_> {
                     ci.flex_shrink = 1.0;
                     ci.flex_basis = Dimension::percent(0.0);
                     ci.min_size.width = Dimension::length(0.0);
-                    let content = self.boxed(column(size * 0.3), ci, &children);
+                    let content = self.boxed(gtk::AccessibleRole::Generic, column(size * 0.3), ci, &children);
                     if item.task == Some(true) {
                         self.wear(&content, format!("color: {muted};"));
                     }
-                    rows.push(self.boxed(row(size * 0.5), Style::DEFAULT, &[m.upcast(), content.upcast()]).upcast());
+                    rows.push(self.boxed(gtk::AccessibleRole::ListItem, row(size * 0.5), Style::DEFAULT, &[m.upcast(), content.upcast()]).upcast());
                 }
-                self.boxed(column(size * 0.2), Style::DEFAULT, &rows).upcast()
+                self.boxed(gtk::AccessibleRole::List, column(size * 0.2), Style::DEFAULT, &rows).upcast()
             }
             Block::Table { align, head, rows } => {
                 let mut out = vec![self.table_row(align, head, true)];
                 for r in rows {
                     out.push(self.table_row(align, r, false));
                 }
-                let b = self.boxed(column(0.0), full, &out);
+                let b = self.boxed(gtk::AccessibleRole::Table, column(0.0), full, &out);
                 let border = self.pal.border.clone();
                 self.wear(&b, format!("border-top: 1px solid {border};"));
                 b.upcast()
@@ -307,7 +314,7 @@ impl Build<'_> {
                 let m = LengthPercentageAuto::length(size * 0.3);
                 item.margin.top = m;
                 item.margin.bottom = m;
-                let b = self.boxed(Style::DEFAULT, item, &[]);
+                let b = self.boxed(gtk::AccessibleRole::Separator, Style::DEFAULT, item, &[]);
                 let border = self.pal.border.clone();
                 self.wear(&b, format!("background-color: {border};"));
                 b.upcast()
@@ -334,10 +341,11 @@ impl Build<'_> {
             ci.flex_shrink = 1.0;
             ci.flex_basis = Dimension::percent(0.0);
             ci.min_size.width = Dimension::length(0.0);
-            out.push(self.boxed(cs, ci, &[l.upcast()]).upcast());
+            let role = if head { gtk::AccessibleRole::ColumnHeader } else { gtk::AccessibleRole::Cell };
+            out.push(self.boxed(role, cs, ci, &[l.upcast()]).upcast());
         }
         let full = Style { size: Size { width: Dimension::percent(1.0), height: Dimension::auto() }, ..Style::DEFAULT };
-        let b = self.boxed(row(0.0), full, &out);
+        let b = self.boxed(gtk::AccessibleRole::Row, row(0.0), full, &out);
         let border = self.pal.border.clone();
         self.wear(&b, format!("border-bottom: 1px solid {border};"));
         b.upcast()
@@ -345,12 +353,16 @@ impl Build<'_> {
 
     /// Body text's line, in pixels: a bare factor would be Pango's.
     fn body(&self) -> String {
-        format!("line-height: {}px;", self.size * 1.5)
+        format!("line-height: {}px;", line_px(self.size, 1.5))
     }
 
     /// The runs as one label of markup; links go to the guest when clicked.
     fn text(&mut self, inline: &Inline, css: String) -> gtk::Label {
-        let l = plain_label();
+        self.text_as(gtk::AccessibleRole::Label, inline, css)
+    }
+
+    fn text_as(&mut self, role: gtk::AccessibleRole, inline: &Inline, css: String) -> gtk::Label {
+        let l = role_label(role);
         l.set_use_markup(true);
         self.wear(&l, css);
         if inline.runs.iter().any(|r| r.style.link.is_some()) {
@@ -366,7 +378,11 @@ impl Build<'_> {
 }
 
 fn plain_label() -> gtk::Label {
-    let l = gtk::Label::new(None);
+    role_label(gtk::AccessibleRole::Label)
+}
+
+fn role_label(role: gtk::AccessibleRole) -> gtk::Label {
+    let l: gtk::Label = glib::Object::builder().property("accessible-role", role).build();
     l.set_xalign(0.0);
     l.set_yalign(0.0);
     l.set_wrap(true);

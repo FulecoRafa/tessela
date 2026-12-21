@@ -20,8 +20,10 @@ pub(crate) const KINDS: &[Kind] = &[
     Kind { names: &["Spacer"], make: plain, sync: sync_spacer, css: None },
 ];
 
-fn plain(_: &Make) -> Made {
-    Made::container(FlexBox::new())
+fn plain(m: &Make) -> Made {
+    // A spacer is only room: nothing to tell assistive technologies.
+    let role = if m.kind == "Spacer" { gtk::AccessibleRole::Presentation } else { gtk::AccessibleRole::Generic };
+    Made::container(FlexBox::with_role(role))
 }
 
 fn boxed(m: &Make) -> Made {
@@ -89,28 +91,53 @@ fn sync_boxed(cx: &mut Sync) {
     cx.item = item;
     cx.clips = clips;
 
-    if let Some(c) = str_of(r, "bg") {
-        let c = cx.color(c);
-        cx.decl.add(format!("background-color: {c};"));
+    // GPUI fades each thing it draws, not the box as a group: the background
+    // and border here, the children as the FlexBox draws them.
+    let fade = f32_of(r, "opacity").map(|o| o.clamp(0.0, 1.0));
+    let hover_fade = f32_of(r, "hoverOpacity").map(|o| o.clamp(0.0, 1.0));
+    let faded = |c: String, o: Option<f32>| match o {
+        Some(o) if o < 1.0 => format!("alpha({c}, {o})"),
+        _ => c,
+    };
+    let bg = str_of(r, "bg").map(|c| cx.color(c));
+    let border = str_of(r, "border").map(|c| cx.color(c));
+    if let Some(c) = &bg {
+        cx.decl.add(format!("background-color: {};", faded(c.clone(), fade)));
     }
-    if let Some(c) = str_of(r, "border") {
-        let c = cx.color(c);
-        cx.decl.add(format!("border: 1px solid {c};"));
+    if let Some(c) = &border {
+        cx.decl.add(format!("border: 1px solid {};", faded(c.clone(), fade)));
     }
     if let Some([tl, tr, br, bl]) = r.props.get("radius").and_then(styled::radius) {
         cx.decl.add(format!("border-radius: {tl}px {tr}px {br}px {bl}px;"));
     }
-    if let Some(o) = f32_of(r, "opacity") {
-        cx.decl.add(format!("opacity: {};", o.clamp(0.0, 1.0)));
+    let hover_bg = str_of(r, "hoverBg").map(|c| cx.color(c));
+    // GPUI's hover style replaces the opacity, so the background fades anew.
+    let hover_o = hover_fade.or(fade);
+    if let Some(c) = hover_bg.as_ref().or(bg.as_ref().filter(|_| hover_fade.is_some())) {
+        cx.decl.hover(format!("background-color: {};", faded(c.clone(), hover_o)));
     }
-    if let Some(c) = str_of(r, "hoverBg") {
-        let c = cx.color(c);
-        cx.decl.hover(format!("background-color: {c};"));
+    if let (Some(c), Some(_)) = (&border, hover_fade) {
+        cx.decl.hover(format!("border-color: {};", faded(c.clone(), hover_o)));
     }
-    if let Some(o) = f32_of(r, "hoverOpacity") {
-        cx.decl.hover(format!("opacity: {o};"));
+    match cx.widget.downcast_ref::<FlexBox>() {
+        Some(b) => b.set_fade(fade, hover_fade),
+        None => {
+            if let Some(o) = fade {
+                cx.decl.add(format!("opacity: {o};"));
+            }
+            if let Some(o) = hover_fade {
+                cx.decl.hover(format!("opacity: {o};"));
+            }
+        }
     }
-    cx.widget.set_tooltip_text(str_of(r, "tooltip").filter(|t| !t.is_empty()));
+    let tooltip = str_of(r, "tooltip").filter(|t| !t.is_empty());
+    if cx.widget.tooltip_text().as_deref() != tooltip {
+        cx.widget.set_tooltip_text(tooltip);
+        match tooltip {
+            Some(t) => cx.widget.update_property(&[gtk::accessible::Property::Description(t)]),
+            None => cx.widget.reset_property(gtk::AccessibleProperty::Description),
+        }
+    }
 }
 
 /// How a `Box` lays out its children.
@@ -176,6 +203,8 @@ fn tooltip_css(s: &mut Styles) -> String {
     );
     format!(
         "tooltip.background {{ background-color: {bg}; border: 1px solid {border}; border-radius: 6px;
-           box-shadow: none; color: {text}; font-size: 11px; padding: 4px 8px; }}\n"
+           box-shadow: none; color: {text}; font-size: 11px; padding: 4px 8px; }}
+         tooltip.background label {{ line-height: {}px; }}\n",
+        crate::style::line_px(11.0, crate::style::PHI)
     )
 }

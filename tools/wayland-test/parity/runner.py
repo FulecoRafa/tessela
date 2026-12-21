@@ -330,6 +330,12 @@ def expect(node):
         return ({"level bar", "progress bar"}, None)
     if k == "Image":
         return ({"image"}, None)
+    if k == "Markdown":
+        return ({"document text", "document frame"}, None)
+    if k == "Tree":
+        return ({"list", "tree"}, None)
+    if k == "Icon":
+        return ({"image"}, str(p.get("name", "")).replace("-", " ").replace("_", " "))
     return None
 
 

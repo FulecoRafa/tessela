@@ -9,7 +9,7 @@ use tessela_view::{ERROR, Tone, styled};
 
 use super::{Kind, Make, Made, Sync};
 use crate::props::{bool_of, f32_of, str_of, tone_of};
-use crate::style::Styles;
+use crate::style::{PHI, Styles, line_px};
 
 pub(crate) const KINDS: &[Kind] = &[
     Kind { names: &["Text", "Icon"], make: label, sync: sync_core, css: None },
@@ -17,8 +17,10 @@ pub(crate) const KINDS: &[Kind] = &[
     Kind { names: &[ERROR], make: error, sync: sync_error, css: Some(error_css) },
 ];
 
-fn label(_: &Make) -> Made {
-    let l = gtk::Label::new(None);
+fn label(m: &Make) -> Made {
+    // An icon's glyph is a private-use character: say its name instead.
+    let role = if m.kind == "Icon" { gtk::AccessibleRole::Img } else { gtk::AccessibleRole::Label };
+    let l: gtk::Label = gtk::glib::Object::builder().property("accessible-role", role).build();
     // Stretched, GPUI draws the text at the top left.
     l.set_xalign(0.0);
     l.set_yalign(0.0);
@@ -35,7 +37,13 @@ fn sync_core(cx: &mut Sync) {
     let r = cx.r;
     let l: gtk::Label = cx.part::<gtk::Label>().clone();
     let tone = if r.kind == "Icon" {
-        set_text(&l, icon(str_of(r, "name").unwrap_or_default()));
+        let name = str_of(r, "name").unwrap_or_default();
+        let changed = l.text().as_str() != icon(name);
+        set_text(&l, icon(name));
+        // After the text: setting it makes the glyph the label's name again.
+        if changed {
+            l.update_property(&[gtk::accessible::Property::Label(&name.replace(['-', '_'], " "))]);
+        }
         if r.props.contains_key("tone") { tone_of(r) } else { Tone::Accent }
     } else {
         set_text(&l, str_of(r, "text").unwrap_or_default());
@@ -57,7 +65,7 @@ fn sync_label(cx: &mut Sync) {
     }
     if let Some(s) = f32_of(r, "size") {
         // A length: a bare factor is Pango's, of the font's own height.
-        cx.decl.add(format!("font-size: {s}px; line-height: {}px;", s * 1.25));
+        cx.decl.add(format!("font-size: {s}px; line-height: {}px;", line_px(s, 1.25)));
     }
     if let Some(f) = str_of(r, "font") {
         crate::fonts::check(f);
@@ -135,7 +143,8 @@ fn error_css(s: &mut Styles) -> String {
     let (bg, fg) = (s.token_or("redTint", 0x3a2a2e), s.tone(Tone::Critical));
     format!(
         "box.tessela-error {{ background-color: {bg}; color: {fg}; padding: 8px 12px; border-radius: 6px; }}
-         box.tessela-error > label.what {{ font-size: 14px; font-weight: bold; }}
-         box.tessela-error > label.at {{ font-size: 12px; }}\n"
+         box.tessela-error > label.what {{ font-size: 14px; line-height: {}px; font-weight: bold; }}
+         box.tessela-error > label.at {{ font-size: 12px; }}\n",
+        line_px(14.0, PHI)
     )
 }

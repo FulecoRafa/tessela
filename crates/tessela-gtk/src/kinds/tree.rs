@@ -66,6 +66,7 @@ struct State {
 
 fn make(m: &Make) -> Made {
     let store = gio::ListStore::new::<glib::BoxedAnyObject>();
+    // GTK's rows are list items (a ListItem's role is fixed): a list, then.
     let list = gtk::ListView::new(Some(gtk::NoSelection::new(Some(store.clone()))), None::<gtk::ListItemFactory>);
     list.remove_css_class("view");
     list.add_css_class("tessela");
@@ -116,7 +117,7 @@ fn sync(cx: &mut Sync) {
     static NULL: Value = Value::Null;
     let r = cx.r;
     let size = f32_of(r, "size").unwrap_or(13.0);
-    cx.decl.add(format!("font-size: {size}px;"));
+    cx.decl.add(format!("font-size: {size}px; line-height: {}px;", crate::style::line_px(size, crate::style::PHI)));
     cx.item.flex_grow = 1.0;
     cx.item.size.width = Dimension::percent(1.0);
     cx.item.min_size.height = Dimension::length(size * ROW);
@@ -215,8 +216,10 @@ fn factory(tree: Weak<Tree>) -> gtk::SignalListItemFactory {
             row.add_css_class("trow");
             let inner = gtk::Box::new(gtk::Orientation::Horizontal, 0);
             inner.set_hexpand(true);
+            // The row tells its label and detail itself: its labels are only drawn.
             let label = |class: Option<&str>| {
-                let l = gtk::Label::new(None);
+                let l: gtk::Label =
+                    glib::Object::builder().property("accessible-role", gtk::AccessibleRole::Presentation).build();
                 if let Some(c) = class {
                     l.add_css_class(c);
                 }
@@ -296,7 +299,13 @@ fn draw(t: &Tree, li: &gtk::ListItem) {
         a
     });
     icon.set_attributes(family.as_ref());
+    if name.text().as_str() != r.label {
+        li.set_accessible_label(&r.label);
+    }
     set(name, &r.label);
+    if detail.text().as_str() != r.detail.as_deref().unwrap_or_default() {
+        li.set_accessible_description(r.detail.as_deref().unwrap_or_default());
+    }
     detail.set_visible(r.detail.is_some());
     set(detail, r.detail.as_deref().unwrap_or_default());
     if detail.attributes().is_none() {

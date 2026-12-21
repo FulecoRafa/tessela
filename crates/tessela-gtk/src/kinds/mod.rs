@@ -52,7 +52,6 @@ pub(crate) struct Kind {
 /// What `make` gets.
 pub(crate) struct Make<'a> {
     /// Which of the entry's `names` this node is.
-    #[allow(dead_code)]
     pub kind: &'a str,
     pub slot: &'a Slot,
     pub live: &'a Live,

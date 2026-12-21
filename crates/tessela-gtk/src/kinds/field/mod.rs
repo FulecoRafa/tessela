@@ -31,12 +31,11 @@ use tessela_view::edit::{self, Command, Field, Motion, Unit};
 use super::Sync;
 use crate::events::{self, Live};
 use crate::props::{bool_of, f32_of, str_of};
+use crate::style::PHI;
 
 /// The caret is on for this long, then off as long.
 const BLINK: Duration = Duration::from_millis(500);
 const CARET: f32 = 1.5;
-/// GPUI's default line height, in ems: an `Input`'s.
-const PHI: f32 = std::f32::consts::GOLDEN_RATIO;
 /// A `TextArea`'s line height, in ems.
 const AREA_LINE: f32 = 1.4;
 /// Lines a wheel notch scrolls.

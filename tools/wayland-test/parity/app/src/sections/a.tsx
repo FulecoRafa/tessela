@@ -64,6 +64,13 @@ export function SectionA(p: { log: Log }) {
         <Box key="a-place-host" width={120} height={48} bg="$sunken">
           <Box key="a-place" place={{ right: 4, bottom: 4 }} padding={2} bg="$orange"><Label text="place" color="$onAccent" /></Box>
         </Box>
+        <Box key="a-short-host" direction="column" gap={2}>
+          {/* height is kept with content taller than it: the label after does not move down */}
+          <Box key="a-short" height={24} direction="column" bg="$sunken" width={80}>
+            <Label text="alta 1" /><Label text="alta 2" /><Label text="alta 3" />
+          </Box>
+          <Label key="a-after-short" text="depois" />
+        </Box>
       </Box>
       <Box key="a-grow-row" direction="row" gap={4} bg="$sunken">
         <Box key="a-grow" grow bg="$purpleTint" padding={4}><Label text="grow" /></Box>

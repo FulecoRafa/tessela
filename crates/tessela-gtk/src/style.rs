@@ -109,6 +109,7 @@ impl Styles {
     }
 
     /// Adwaita's look off what Tessela draws; the window's text defaults.
+    /// A label at another size sets its own line height.
     fn base(&mut self, shell: &Shell) -> String {
         let font = shell
             .font
@@ -120,9 +121,10 @@ impl Styles {
         format!(
             "window.tessela {{ background: transparent; box-shadow: none; color: {text}; font-size: 12px; {font} }}
              tessela-box, label {{ all: unset; }}
-             label {{ line-height: 1.618em; }}
+             label {{ line-height: {}px; }}
              button.tessela, entry.tessela, progressbar.tessela {{ all: unset; }}
-             label selection, text selection {{ background-color: alpha({accent}, 0.35); }}\n"
+             label selection, text selection {{ background-color: alpha({accent}, 0.35); }}\n",
+            line_px(12.0, PHI)
         )
     }
 
@@ -270,4 +272,13 @@ fn ident(token: &str) -> String {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
         .collect()
+}
+
+/// GPUI's default line height, a factor of the font size.
+pub(crate) const PHI: f32 = std::f32::consts::GOLDEN_RATIO;
+
+/// A line height in whole pixels, as GPUI rounds it. A CSS `em` or factor
+/// stays fractional and GTK rounds the label up: one pixel taller per line.
+pub(crate) fn line_px(size: f32, factor: f32) -> f32 {
+    (size * factor).round()
 }

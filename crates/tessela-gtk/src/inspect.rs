@@ -59,7 +59,7 @@ popover.tessela-inspect-tag > contents {
   min-height: 0;
   min-width: 0;
 }
-popover.tessela-inspect-tag label { font-size: 11px; color: #ffffff; }
+popover.tessela-inspect-tag label { font-size: 11px; line-height: 18px; color: #ffffff; }
 ";
 
 pub(crate) struct Inspect {
