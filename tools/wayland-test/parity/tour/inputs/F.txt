@@ -1,0 +1,10 @@
+wait 1500
+click f-100x50
+hover f-scroll
+scroll f-scroll 2
+wait 600
+scroll f-scroll -2
+pick f-inner-40
+wait 400
+pick f-100x50
+wait 1800

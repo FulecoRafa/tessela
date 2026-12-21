@@ -1,0 +1,14 @@
+wait 1500
+hover a-hover
+wait 2200
+click a-pill
+wait 500
+click a-pill
+click a-button
+scroll a-scroll 3
+wait 600
+scroll a-scroll -3
+click a-box-events
+rclick a-box-events
+click a-inner
+wait 1500

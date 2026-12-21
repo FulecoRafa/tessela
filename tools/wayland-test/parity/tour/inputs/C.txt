@@ -1,0 +1,11 @@
+wait 1500
+click c-slider
+wait 500
+drag c-slider 0.85
+wait 400
+drag c-slider-styled 0.25
+drag c-slider-wave 0.7
+wait 600
+scroll c-slider -1
+scroll c-slider -1
+wait 2500

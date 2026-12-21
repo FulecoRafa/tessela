@@ -91,7 +91,8 @@ Cada seção é uma execução à parte do app. `runner.py` reescreve
 painel. Para cada uma:
 
 1. mede a caixa de cada nó na tela. GPUI: `devtools highlight` + `node`.
-   GTK: AT-SPI, somando o padding dos ancestrais, que ele omite. Um Box é um
+   GTK: AT-SPI (desde o layout em taffy, as extensões já incluem o padding
+   dos ancestrais). Um Box é um
    painel sem nome no AT-SPI; a caixa dele é *estimada* pela união do que foi
    medido dentro, e só serve de alvo, não entra na comparação;
 2. tira um `grim`;
@@ -101,10 +102,31 @@ painel. Para cada uma:
 
 O relatório lista:
 - as caixas que diferem mais de `PX` px (4 por padrão);
-- os tipos que o GTK rebaixa ao núcleo (lido de `NATIVE` em `tessela-gtk`);
+- os tipos que o GTK rebaixa ao núcleo (lido do registro em
+  `crates/tessela-gtk/src/kinds/`);
 - os nós sem caixa no GTK;
 - as props do vocabulário que o app não usa;
 - os eventos passo a passo, lado a lado.
+
+### Um vídeo do GTK
+
+`tour/tour.py` roda as seções no GTK (ou no GPUI, com `R=gpui`) tocando
+`tour/inputs/<seção>.txt` mais devagar, com o ponteiro deslizando e a
+digitação com intervalo, e grava quadros com `grim` (a imagem não tem
+gravador de vídeo nem JPEG):
+
+```sh
+docker cp tools/wayland-test/parity/tour tparity:/src/tools/wayland-test/parity/tourdir
+docker exec -e PARITY_BIN=/target/parity/tessela-gtko tparity \
+  python3 /src/tools/wayland-test/parity/tourdir/tour.py /run/tour A,B,C,D,E,F
+docker cp tparity:/run/tour /tmp/tour
+```
+
+Os quadros se chamam pelo instante em ns; o último de cada seção pode sair
+cortado (descarte o PNG que não termina em `IEND`). No Mac, o demuxer
+`concat` do ffmpeg com a duração de cada quadro tirada dos nomes monta o
+vídeo. O slider de onda do app é estático de propósito (`speed={0}`, sem
+`onChange`), para as capturas compararem.
 
 ### Uma frente, a sua seção
 

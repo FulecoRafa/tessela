@@ -1,0 +1,14 @@
+wait 1800
+click e-bar-pill
+wait 1800
+click e-popup-button
+wait 600
+key Escape
+wait 500
+click e-panel-input
+type abc
+wait 600
+click e-panel-hide
+wait 800
+dragby e-drag 300 150
+wait 1800

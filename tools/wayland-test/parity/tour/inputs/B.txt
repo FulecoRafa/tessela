@@ -1,0 +1,16 @@
+wait 1200
+click b-input
+type ola mundo do GTK
+wait 500
+key Return
+wait 500
+click b-secret
+type segredo
+key Return
+click b-upper
+type tessela
+click b-area
+type primeira linha
+key Return
+type segunda linha
+wait 1800

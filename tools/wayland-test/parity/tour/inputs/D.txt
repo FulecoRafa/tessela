@@ -1,0 +1,12 @@
+wait 2000
+clickrel d-tree 0.3 0.05
+wait 400
+key Down
+key Down
+key Right
+wait 400
+key Down
+key Left
+key Up
+key Return
+wait 1800
