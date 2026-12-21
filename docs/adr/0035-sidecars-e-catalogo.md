@@ -365,9 +365,24 @@ que outro backend já serve fica com ele.
      e o core do farol na mesma pasta de serviços: a entrada com sidecar
      abriu pelo `open`, a outra direto, e com o registro parado a primeira
      abriu pela entrada.
+   - as provas, em 2026-12-21 na VM `tessela-ll` (Fedora 44, kernel 7.3, sway
+     sem tela), com o `tessela` sem GPUI e o widget pelo modo remoto:
+     - um script no formato do xbar, como fonte `command`: leu o que `reads`
+       dá e não `~/segredo`; só escreveu com `writes`; a rede só abriu com
+       `net`. Para isso foi preciso corrigir o filtro seccomp, que recusava
+       qualquer socket que não fosse Unix mesmo com `net`. Um item com
+       `bash=` mostrou "não faz nada" e não rodou;
+     - o `gh` 2.97: o `wrap` escreveu o sidecar, a espera do `trust.run`
+       listou o comando do widget e o do intent, e o widget de PRs rodou
+       confinado com `net` e mostrou o erro do `gh` sem token (saída 4);
+     - a Calculadora do GNOME do Flathub: o `wrap` achou o Flatpak, o
+       `tessela open` a abriu, e o registro ligou o sidecar à entrada que o
+       Flatpak exporta e a abriu pelo `open`;
+     - o VS Code 1.151 (RPM da Microsoft, Electron): abriu no Wayland, e
+       `--action new-empty-window` abriu outra janela na mesma instância.
+       Ver em Validação onde os processos dos dois foram parar.
 
-   Falta: as provas com apps de verdade, e o farol listar um sidecar de
-   `command`, que não tem entrada.
+   Falta: o farol listar um sidecar de `command`, que não tem entrada.
 4. **Catálogo.** Índice assinado, comparação local, a aba "Integrações".
 5. **Portais.** `Settings` e `Access` primeiro.
 6. **SDKs** em JS/TS e C.
@@ -380,11 +395,22 @@ O que precisa ser conferido numa sessão Linux de verdade (a VM Lima):
   conferido em 2026-12-21 (Fedora 44, systemd de usuário numa sessão
   `limactl shell`). O escopo nasce em `app.slice`, o pid é o mesmo depois do
   `exec`, um filho com outro executável é reconhecido pelo escopo, e a unidade
-  some quando o app sai. Falta ver um app Electron de verdade;
+  some quando o app sai. Com um Electron de verdade (o VS Code, na mesma VM),
+  o Chromium cria ao subir o seu próprio `app-<id da entrada>-<pid>.scope`,
+  sem lançador, e passa para lá o processo principal e o que ele inicia
+  depois (os serviços do Node). Os zygotes, a GPU e o renderizador, que
+  nasceram antes, ficam no `app-tessela-…`. Os dois nomes dão o mesmo app, e
+  o bridge chama ambos de `desktop:com.microsoft.VSCode`. Mas o broker, que
+  só aceita o escopo de lançador `tessela`, não reconheceria pelo escopo um
+  auxiliar desses de um app Electron com `binary` próprio (0027): para ele
+  vale o executável;
 - ~~a leitura de `.flatpak-info` por `/proc/<pid>/root` sem privilégio~~:
   conferida com um sandbox do bubblewrap que monta o arquivo em `/`, como o
   Flatpak faz (o broker recusa o processo como app nativo, o bridge o chama de
-  `flatpak:<id>`). Falta um Flatpak de verdade;
+  `flatpak:<id>`). Com um Flatpak de verdade (a Calculadora do GNOME), o
+  `flatpak run` passa para o seu `app-flatpak-<id>-<aleatório>.scope`, e o
+  escopo do Tessela fica vazio e some; o app, o bwrap e o `xdg-dbus-proxy`
+  mostram `name=org.gnome.Calculator` no `.flatpak-info`;
 - que o GNOME e o KDE nomeiam os escopos dos apps que lançam como esta ADR
   supõe, e a mesma coisa para o niri, que lança pelo próprio `spawn`;
 - que o `xdg-desktop-portal` aceita um backend instalado em
