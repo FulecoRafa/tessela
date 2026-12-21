@@ -16,6 +16,7 @@ pub mod mpris;
 pub mod names;
 pub mod network;
 pub mod notifications;
+pub mod origin;
 pub mod p2p;
 pub mod upower;
 pub mod value;
