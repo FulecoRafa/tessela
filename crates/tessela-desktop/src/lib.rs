@@ -28,7 +28,10 @@ mod tray;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-pub use apps::{Apps, DesktopEntry, exec_argv, lookup, parse_entry, scan, spawn};
+pub use apps::{
+    Apps, DesktopAction, DesktopEntry, Takes, application_path, exec_argv, file_url, icon_url,
+    launch_entry, locales, lookup, parse_entry, parse_entry_in, scan, spawn, url_path,
+};
 pub use context::Context;
 pub use hypr::{Hypr, Hyprland};
 pub use icons::{IconTheme, data_dirs};
