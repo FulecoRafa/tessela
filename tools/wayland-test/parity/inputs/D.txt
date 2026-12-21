@@ -1,0 +1,9 @@
+# Front D: Tree by pointer and keyboard. Markdown links have no node of
+# their own to aim at, so onLink is not driven yet.
+clickrel d-tree 0.3 0.05
+key Down
+key Down
+key Return
+key Up
+key Left
+key Right

@@ -1,0 +1,19 @@
+# Front B: typing, the echo rule, Enter, keys the field does not edit with.
+click b-input
+type ola mundo
+key BackSpace
+key Return
+key Up
+key ctrl+n
+key Escape
+click b-secret
+type abc
+key Return
+click b-upper
+type xy
+click b-area
+type linha1
+key Return
+type linha2
+key ctrl+Return
+key Tab

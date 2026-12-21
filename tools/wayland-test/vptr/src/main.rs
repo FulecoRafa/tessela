@@ -1,6 +1,7 @@
 //! A virtual pointer that stays: `move X Y` (absolute, in output pixels),
 //! `down`, `up`, `click`, `scroll N` (wheel ticks, negative is up), one per
-//! line on stdin.
+//! line on stdin. `down`, `up` and `click` take an optional button:
+//! `left` (the default), `right` or `middle`.
 use std::io::BufRead;
 use std::time::Instant;
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
@@ -32,18 +33,24 @@ fn main() {
     eprintln!("vptr ready");
     let t0 = Instant::now();
     let t = || t0.elapsed().as_millis() as u32;
-    const LEFT: u32 = 0x110;
+    // BTN_LEFT, BTN_RIGHT, BTN_MIDDLE of linux/input-event-codes.h.
+    let button = |b: Option<&&str>| match b.copied() {
+        Some("right") => 0x111,
+        Some("middle") => 0x112,
+        _ => 0x110,
+    };
     for line in std::io::stdin().lock().lines() {
         let line = line.unwrap();
         let f: Vec<&str> = line.split_whitespace().collect();
         match f.as_slice() {
             ["move", x, y] => p.motion_absolute(t(), x.parse().unwrap(), y.parse().unwrap(), w, h),
-            ["down"] => p.button(t(), LEFT, ButtonState::Pressed),
-            ["up"] => p.button(t(), LEFT, ButtonState::Released),
-            ["click"] => {
-                p.button(t(), LEFT, ButtonState::Pressed);
+            ["down", b @ ..] => p.button(t(), button(b.first()), ButtonState::Pressed),
+            ["up", b @ ..] => p.button(t(), button(b.first()), ButtonState::Released),
+            ["click", b @ ..] => {
+                let b = button(b.first());
+                p.button(t(), b, ButtonState::Pressed);
                 p.frame();
-                p.button(t(), LEFT, ButtonState::Released);
+                p.button(t(), b, ButtonState::Released);
             }
             ["scroll", n] => {
                 let n: i32 = n.parse().unwrap();

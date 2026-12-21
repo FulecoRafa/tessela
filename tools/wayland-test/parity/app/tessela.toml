@@ -1,0 +1,43 @@
+# The ADR 0034 parity app: every kind, prop and event of the vocabulary, one
+# section per front (A to F), each event echoed into a log label the harness
+# reads. src/only.ts picks the sections; ../runner.py rewrites it per run
+# and drops the Front E surfaces when E is not among them.
+name = "parity"
+id = "io.github.fuleco.Parity"
+trust = "confined"
+
+# The harness has no desktop theme: without these, "$name" colors draw magenta.
+[theme.dark]
+surface = "#1f2430"
+sunken = "#171b24"
+raised = "#272d38"
+raisedAlt = "#323a47"
+hover = "#3d4656"
+surfaceBorder = "#4a5466"
+track = "#3d4656"
+text = "#cccac2"
+textBright = "#f3f4f5"
+textMuted = "#8a9199"
+textFaint = "#5c6773"
+onAccent = "#1f2430"
+cyan = "#73d0ff"
+cyanTint = "#24384a"
+green = "#bae67e"
+greenTint = "#2f3d2a"
+orange = "#ffa759"
+orangeTint = "#45362a"
+red = "#f28779"
+redTint = "#45302e"
+purpleTint = "#352f4a"
+yellow = "#e6c76a"
+yellowTint = "#45412a"
+
+[surfaces.window]
+entry = "src/window.tsx"
+
+# Front E: a layer-shell bar with a Popup, and an overlay panel over it.
+[surfaces.bar]
+entry = "src/bar.tsx"
+
+[surfaces.panel]
+entry = "src/panel.tsx"
