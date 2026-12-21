@@ -1,7 +1,7 @@
 # 0035 — Apps de fora: o que o desktop já publica, sidecars e um catálogo
 
-Estado: proposta. A fase 1 (identidade) está implementada e foi conferida numa VM
-Fedora 44 em 2026-12-21. O resto do que se diz aqui sobre systemd, Flatpak,
+Estado: proposta. As fases 1 (identidade) e 2 (camada 1) estão implementadas e
+foram conferidas numa VM Fedora 44 em 2026-12-21. O resto do que se diz aqui sobre systemd, Flatpak,
 xdg-desktop-portal e os protocolos D-Bus vem da documentação deles e precisa ser
 conferido no Linux (veja [Validação](#validação)).
 
@@ -55,11 +55,11 @@ Electron e Tauri, e uma biblioteca C, para o resto. Cada um traz o equivalente a
 | ícone de bandeja (StatusNotifierItem, dbusmenu) | widget de bandeja | existe (0029) |
 | MPRIS | widget de mídia | existe (0029) |
 | `org.freedesktop.Notifications` | notificações | existe (0029) |
-| `[Desktop Action …]` do `.desktop` | ações no lançador, intents | falta |
-| `MimeType` e `x-scheme-handler/*` | intents "abrir com" e "abrir link" | falta |
-| `DBusActivatable=true` (`org.freedesktop.Application.ActivateAction`) | intents | falta |
-| provedores de busca do GNOME (`SearchProvider2`) e do KDE (`org.kde.krunner1`) | resultados no farol | falta |
-| `com.canonical.Unity.LauncherEntry` (contador, progresso, urgência; Electron, Telegram, Firefox) | contador e progresso no lançador e na barra | falta |
+| `[Desktop Action …]` do `.desktop` | ações no lançador, intents | existe (fase 2) |
+| `MimeType` e `x-scheme-handler/*` | intents "abrir com" e "abrir link" | existe (fase 2) |
+| `DBusActivatable=true` (`org.freedesktop.Application.ActivateAction`) | intents | existe (fase 2) |
+| provedores de busca do GNOME (`SearchProvider2`) e do KDE (`org.kde.krunner1`) | resultados no farol | existe (`provider:search`) |
+| `com.canonical.Unity.LauncherEntry` (contador, progresso, urgência; Electron, Telegram, Firefox) | contador e progresso no lançador e na barra | existe (`provider:badges`, na barra) |
 | pedidos aos portais XDG | prompt de permissão, tema e atalhos pelo Tessela | falta (abaixo) |
 
 Para cada `.desktop` sem sidecar, o registro monta um **app implícito**: o id é o
@@ -302,7 +302,29 @@ que outro backend já serve fica com ele.
 1. **Identidade.** `tessela open` num escopo; broker e bridge identificam por
    cgroup e por `.flatpak-info`. Feita: `tessela_dbus::origin`.
 2. **Camada 1.** Ações, tipos e esquemas como intents; LauncherEntry; provedores
-   de busca no farol.
+   de busca no farol. Feita:
+   - o registro monta um app implícito por `.desktop` (fonte `desktop`), com um
+     intent por ação, um `open-file` com os tipos e um `open-url` com os
+     esquemas. Um app com `DBusActivatable` é lançado por
+     `org.freedesktop.Application`;
+   - `provider:badges` (`badges.read`) junta os sinais do LauncherEntry que o
+     bridge escuta, e a barra do adwaita-shell mostra o contador nos ícones;
+   - `provider:search` (`search.query`, `search.activate`) acha os provedores
+     do GNOME e do KRunner, pergunta a todos ao mesmo tempo (1,5 s cada) e abre
+     o resultado escolhido. O farol mostra uma seção por app.
+
+   Ficou de fora, e vale saber:
+   - um app chamar o intent implícito de outro (`intent:<app>/<nome>`): o
+     registro só atende o farol e quem já tem `provider:registry`;
+   - o farol não oferece `open-file` e `open-url` na busca digitada, só as
+     ações;
+   - um provedor de busca marcado `DefaultDisabled` fica desligado, e não há
+     onde ligá-lo;
+   - o LauncherEntry não se consulta, só se ouve: um contador posto antes do
+     bridge subir só aparece no próximo sinal. E qualquer processo no barramento
+     pode pôr contador no ícone de qualquer app. O bridge guarda quem mandou
+     (`from`), e a entrada some quando esse processo sai do barramento;
+   - o `LaunchSearch` (abrir o app na própria busca) só existe no GNOME.
 3. **Sidecars.** `[native] desktop`, `flatpak` e `command`; os modelos; as fontes
    `badge`, `dbus`, `file` e `command`; `tessela wrap`. Provar com um app
    Electron, um app GTK em Flatpak, o `gh` e um script do xbar.
@@ -327,7 +349,15 @@ O que precisa ser conferido numa sessão Linux de verdade (a VM Lima):
   supõe, e a mesma coisa para o niri, que lança pelo próprio `spawn`;
 - que o `xdg-desktop-portal` aceita um backend instalado em
   `~/.local/share/xdg-desktop-portal/portals/` ou se exige a pasta do sistema;
-- quais apps de fato publicam o LauncherEntry fora do Unity e do KDE.
+- quais apps de fato publicam o LauncherEntry fora do Unity e do KDE;
+- ~~a camada 1 contra um barramento de verdade~~: conferida em 2026-12-21 na
+  mesma VM. O provedor de busca da Calculadora do GNOME (ativado pelo D-Bus)
+  respondeu `2+3*4`, um runner do KRunner falso em Python recebeu `Match` e
+  `Run`, e um `.ini` de app não instalado foi ignorado. Contador, progresso e
+  urgência de um emissor em Python chegaram ao `provider:badges` e sumiram
+  quando ele saiu. Ações, `open-file` e `open-url` de um `.desktop` falso
+  lançaram o programa com os argumentos certos. Falta um app `DBusActivatable`
+  com ações, e apps reais (Nautilus, Telegram, Firefox).
 
 ## Consequências
 

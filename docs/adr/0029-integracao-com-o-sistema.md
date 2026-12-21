@@ -29,7 +29,8 @@ Ocupar esses nomes sem cuidado quebra o desktop de quem já usa mako, dunst ou w
 ### Um provider por função
 
 Cada função é um provider oficial, e um app só vê o provider: `provider:media`,
-`provider:power`, `provider:network`, `provider:notifications`, `provider:tray`. O
+`provider:power`, `provider:network`, `provider:notifications`, `provider:tray`
+(e, pela ADR 0035, `provider:badges` e `provider:search`). O
 provider escolhe o backend do sistema em que roda; o app não sabe qual é. Um sistema sem
 backend para a função responde um provider que existe e diz `unsupported` no tópico
 `status`, em vez de não existir: o widget mostra "indisponível" e não quebra.
@@ -44,6 +45,8 @@ tópico ou atender um método, e um app confinado pode pedir todas elas.
 | `network` | `network`, `status` | — | `network.read` (Ver a rede a que você está conectado) |
 | `notifications` | `list`, `status` | `post`, `dismiss`, `invoke` | `notifications.post` (Mostrar notificações), `notifications.manage` (Ler e responder às notificações de todos os apps) |
 | `tray` | `items`, `status` | `activate`, `secondaryActivate` | `tray.read` (Ver os ícones da bandeja), `tray.activate` (Usar os ícones da bandeja de outros apps) |
+| `badges` | `list`, `status` | — | `badges.read` (Ver contadores e progresso dos apps) — ADR 0035 |
+| `search` | `providers`, `status` | `query`, `activate`, `launch` | `search.query` (Buscar nos outros apps o que você digita), `search.activate` (Abrir resultados de busca de outros apps) — ADR 0035 |
 
 Ler um tópico (`get` ou `subscribe`) passa pela permissão do tópico: o SDK ganhou
 tópicos guardados (`Service::guard`), que perguntam antes de responder.
