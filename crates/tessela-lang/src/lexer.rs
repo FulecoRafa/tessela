@@ -2,7 +2,7 @@
 //! block or at the top level, not inside `(...)` or `[...]`. Each token says
 //! whether such a newline came before it.
 
-use crate::CompileError;
+use crate::{CompileError, MAX_DEPTH};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Tok {
@@ -49,6 +49,8 @@ struct Lexer {
     stack: Vec<char>,
     /// How many of them were open before the source started.
     base: usize,
+    /// How many templates this source is inside: `"${"${x}"}"`.
+    nest: usize,
 }
 
 impl Lexer {
@@ -60,6 +62,7 @@ impl Lexer {
             col,
             base: stack.len(),
             stack,
+            nest: 0,
         }
     }
 
@@ -255,7 +258,16 @@ impl Lexer {
                     self.bump();
                     let (l, c) = (self.line, self.col);
                     let inner = self.template_expr()?;
-                    let toks = Lexer::new(&inner, l, c, vec!['(']).run()?;
+                    let mut sub = Lexer::new(&inner, l, c, vec!['(']);
+                    sub.nest = self.nest + 1;
+                    if sub.nest > MAX_DEPTH {
+                        return Err(CompileError::new(
+                            l,
+                            c,
+                            format!("templates nested more than {MAX_DEPTH} deep"),
+                        ));
+                    }
+                    let toks = sub.run()?;
                     if toks.len() == 1 {
                         return Err(CompileError::new(l, c, "empty ${}"));
                     }
