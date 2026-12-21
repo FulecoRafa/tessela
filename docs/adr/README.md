@@ -38,3 +38,4 @@ Escreva um ADR novo que substitui o antigo; não reescreva o histórico.
 | [0031](0031-backend-gnome.md) | Backend GNOME: uma extensão do Shell hospeda as superfícies da shell (cliente confiável pelo `Meta.WaylandClient`) e serve o backend GNOME de `provider:windows` | proposta |
 | [0032](0032-luau-imports-blocos-e-tipos.md) | Luau: `require` de arquivos do projeto e de pacotes, `when`/`each`, blocos como filhos e `.d.luau` gerado dos schemas | aceita |
 | [0033](0033-linguagem-compilada-para-js.md) | Uma linguagem estilo Kotlin, compilada no host para JS e executada pelo QuickJS: reatividade inferida, checagem pelos schemas, REPL | proposta |
+| [0035](0035-sidecars-e-catalogo.md) | Apps de fora: o que o desktop já publica (`.desktop`, portais, LauncherEntry), sidecars com modelos e fontes, identidade pelo escopo do systemd e um catálogo que sugere pelo que está instalado | proposta |
