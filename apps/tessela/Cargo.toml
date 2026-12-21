@@ -13,6 +13,9 @@ path = "src/main.rs"
 [features]
 default = ["gpui"]
 gpui = ["tessela/gpui", "dep:gpui", "dep:gpui_platform", "dep:futures"]
+# The GTK 4 renderer spike (docs/spikes/gtk4-renderer.md): with gpui too,
+# TESSELA_RENDERER=gtk picks it; alone, it is the renderer.
+gtk = ["tessela/gtk"]
 
 [dependencies]
 tessela = { workspace = true, features = ["luau", "quickjs", "unix", "timer", "state", "desktop"] }

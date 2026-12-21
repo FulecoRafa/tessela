@@ -46,7 +46,7 @@ wtype "olá"; wtype -M ctrl -k a -m ctrl; wtype -M ctrl -k c -m ctrl
 wl-paste -n; tree                          # área de transferência; o que o guest tem
 ```
 - `p` escreve no `vptr`, um cliente que segura um ponteiro virtual
-  (`move X Y`, `down`, `up`, `click`). Para achar as coordenadas de um nó, use
+  (`move X Y`, `down`, `up`, `click`, `scroll N`). Para achar as coordenadas de um nó, use
   `tessela devtools highlight window <id>` e depois `devtools node window <id>`.
 - O `wtype` junta argumentos de texto com espaço: use `-k` por tecla.
 - O `wl-copy` deixa um processo servindo a seleção: redirecione a saída dele,

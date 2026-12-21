@@ -41,6 +41,7 @@ tessela-unix = { path = "crates/tessela-unix" }
 tessela-timer = { path = "crates/tessela-timer" }
 tessela-tui = { path = "crates/tessela-tui" }
 tessela-gpui = { path = "crates/tessela-gpui" }
+tessela-gtk = { path = "crates/tessela-gtk" }
 tessela-state = { path = "crates/tessela-state" }
 tessela-desktop = { path = "crates/tessela-desktop" }
 tessela-dbus = { path = "crates/tessela-dbus" }

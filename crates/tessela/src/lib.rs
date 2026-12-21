@@ -35,6 +35,8 @@ pub use tessela_view as view;
 pub use tessela_desktop as desktop;
 #[cfg(feature = "gpui")]
 pub use tessela_gpui as gpui;
+#[cfg(feature = "gtk")]
+pub use tessela_gtk as gtk;
 #[cfg(feature = "luau")]
 pub use tessela_luau as luau;
 #[cfg(feature = "quickjs")]

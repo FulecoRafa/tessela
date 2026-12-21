@@ -1,0 +1,11 @@
+# The GTK renderer spike (docs/spikes/gtk4-renderer.md): a layer-shell bar with
+# the core vocabulary and a window with a field, both driven from outside.
+name = "gtkspike"
+id = "io.github.fuleco.GtkSpike"
+trust = "confined"
+
+[surfaces.bar]
+entry = "src/bar.tsx"
+
+[surfaces.window]
+entry = "src/window.tsx"

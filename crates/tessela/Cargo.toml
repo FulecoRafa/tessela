@@ -20,6 +20,8 @@ desktop = ["dep:tessela-desktop"]
 # Renderers (a headless renderer is always available)
 tui = ["dep:tessela-tui"]
 gpui = ["dep:tessela-gpui"]
+# Spike (docs/spikes/gtk4-renderer.md); Linux with GTK 4 and gtk4-layer-shell.
+gtk = ["dep:tessela-gtk"]
 
 [dependencies]
 tessela-core.workspace = true
@@ -34,6 +36,7 @@ tessela-state = { workspace = true, optional = true }
 tessela-desktop = { workspace = true, optional = true }
 tessela-tui = { workspace = true, optional = true }
 tessela-gpui = { workspace = true, optional = true }
+tessela-gtk = { workspace = true, optional = true }
 
 [dev-dependencies]
 anyhow.workspace = true

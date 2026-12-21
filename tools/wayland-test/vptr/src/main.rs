@@ -1,9 +1,11 @@
 //! A virtual pointer that stays: `move X Y` (absolute, in output pixels),
-//! `down`, `up`, `click`, one per line on stdin.
+//! `down`, `up`, `click`, `scroll N` (wheel ticks, negative is up), one per
+//! line on stdin.
 use std::io::BufRead;
 use std::time::Instant;
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
-use wayland_client::protocol::{wl_pointer::ButtonState, wl_registry::WlRegistry, wl_seat::WlSeat};
+use wayland_client::protocol::wl_pointer::{Axis, AxisSource, ButtonState};
+use wayland_client::protocol::{wl_registry::WlRegistry, wl_seat::WlSeat};
 use wayland_client::{delegate_noop, Connection, Dispatch, QueueHandle};
 use wayland_protocols_wlr::virtual_pointer::v1::client::{
     zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1, zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
@@ -42,6 +44,11 @@ fn main() {
                 p.button(t(), LEFT, ButtonState::Pressed);
                 p.frame();
                 p.button(t(), LEFT, ButtonState::Released);
+            }
+            ["scroll", n] => {
+                let n: i32 = n.parse().unwrap();
+                p.axis_source(AxisSource::Wheel);
+                p.axis_discrete(t(), Axis::VerticalScroll, 15.0 * n as f64, n);
             }
             _ => { eprintln!("? {line}"); continue; }
         }
