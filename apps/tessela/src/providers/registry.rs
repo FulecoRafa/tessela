@@ -18,12 +18,18 @@
 //!   kind    "intent" | "action" | "open-file" { file } | "open-url" { url }
 //!   types   the MIME types (open-file) or URL schemes (open-url) it takes
 //! run { app, name, params, source? }
-//! sidecars: [{ app, entry }]   the desktop entry each sidecar is for
+//! sidecars: [{ app, entry } | { app, command }]
+//!   entry   the desktop entry it is a sidecar for
+//!   command a program in a terminal (a TUI) with no entry, for a launcher to list
 //! open { app, action? }        an installed app with [native], as `tessela open` starts it
 //! ```
 //!
 //! A launcher that shows desktop entries starts one with a sidecar through
-//! `open`, so that the app runs in its sidecar's scope.
+//! `open`, so that the app runs in its sidecar's scope. A `command` sidecar
+//! has no entry to show: the launcher lists it by its name. One without
+//! `terminal` is left out: launched bare, a command-line program would show
+//! nothing (as for an entry with `Terminal=true`, below), and its sidecar is
+//! for widgets and intents.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -35,7 +41,7 @@ use tessela::desktop::{DesktopEntry, IconTheme, Takes};
 use tessela_service::{Error, Service, Timer, unblock};
 
 use crate::intents;
-use crate::project::{IntentConfig, Project, valid_name};
+use crate::project::{IntentConfig, Launch, Project, valid_name};
 
 const RESCAN: Duration = Duration::from_secs(5);
 
@@ -90,12 +96,23 @@ struct OpenArgs {
 struct Sidecar {
     app: String,
     /// Its id, without `.desktop`.
-    entry: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    entry: Option<String>,
+    /// The program, for a sidecar that has no entry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    command: Option<String>,
 }
 
 fn sidecars(apps: &[Project]) -> Vec<Sidecar> {
     apps.iter()
-        .filter_map(|p| Some(Sidecar { app: p.name.clone(), entry: p.wrapped_entry()?.to_string() }))
+        .filter_map(|p| {
+            let (entry, command) = match p.native.as_ref()?.launch() {
+                Launch::Desktop(_) | Launch::Flatpak(_) => (Some(p.wrapped_entry()?.to_string()), None),
+                Launch::Command(program, true) => (None, Some(program.to_string())),
+                Launch::Command(_, false) | Launch::Binary(_) => return None,
+            };
+            Some(Sidecar { app: p.name.clone(), entry, command })
+        })
         .collect()
 }
 
@@ -493,12 +510,20 @@ mod tests {
         let by_entry = load("viewer", "desktop = \"org.example.Viewer.desktop\"");
         let by_flatpak = load("flat", "flatpak = \"org.example.Viewer\"");
         let other = load("gh", "command = \"gh\"");
+        let tui = load("top", "command = \"btop\"\nterminal = true");
         assert_eq!((by_entry.wrapped_entry(), by_flatpak.wrapped_entry(), other.wrapped_entry()), (Some("org.example.Viewer"), Some("org.example.Viewer"), None));
-        let all = [by_entry, by_flatpak, other];
+        let mut all = vec![by_entry, by_flatpak, other];
         assert_eq!(spoken_for(&all), ["org.example.Viewer"]);
-        let listed = sidecars(&all);
-        let pairs: Vec<(&str, &str)> = listed.iter().map(|s| (s.app.as_str(), s.entry.as_str())).collect();
-        assert_eq!(pairs, [("viewer", "org.example.Viewer"), ("flat", "org.example.Viewer")]);
+        all.push(tui);
+        let listed = serde_json::to_value(sidecars(&all)).unwrap();
+        assert_eq!(
+            listed,
+            serde_json::json!([
+                { "app": "viewer", "entry": "org.example.Viewer" },
+                { "app": "flat", "entry": "org.example.Viewer" },
+                { "app": "top", "command": "btop" },
+            ])
+        );
         let e = entry("org.example.Viewer", VIEWER);
         assert_eq!(implicit(&e, &spoken_for(&[load("v2", "desktop = \"org.example.Viewer\"")]), "").len(), 2);
         std::fs::remove_dir_all(dir).unwrap();

@@ -381,8 +381,15 @@ que outro backend já serve fica com ele.
      - o VS Code 1.151 (RPM da Microsoft, Electron): abriu no Wayland, e
        `--action new-empty-window` abriu outra janela na mesma instância.
        Ver em Validação onde os processos dos dois foram parar.
-
-   Falta: o farol listar um sidecar de `command`, que não tem entrada.
+   - o farol lista um sidecar de `command` com `terminal`, que não tem
+     entrada: o registro o publica em `sidecars` como `{ app, command }`, e o
+     farol mostra um item com o nome do sidecar e o ícone de terminal, que
+     abre por `open` (ou por `tessela open`, sem o registro) e some quando o
+     registro deixa de citá-lo. Um `command` sem `terminal` fica de fora:
+     um programa de linha de comando lançado sem terminal não mostraria
+     nada, como a entrada com `Terminal=true` não oferece intents. O sidecar
+     dele serve aos widgets e intents. Conferido em 2026-12-21 no mesmo
+     contêiner, com um `xdg-terminal-exec` falso.
 4. **Catálogo.** Índice assinado, comparação local, a aba "Integrações".
 5. **Portais.** `Settings` e `Access` primeiro.
 6. **SDKs** em JS/TS e C.
