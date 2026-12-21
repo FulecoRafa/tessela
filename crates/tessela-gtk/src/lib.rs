@@ -1,4 +1,4 @@
-//! GTK 4 renderer: a spike to compare with the GPUI one on facts
+//! GTK 4 renderer, on its way to parity with the GPUI one
 //! (docs/spikes/gtk4-renderer.md).
 //!
 //! Retained, unlike GPUI: every node of a slot's tree is one GTK widget kept
@@ -9,8 +9,17 @@
 //! the event comes: an `Update` that swaps `on_click` touches no controller.
 //!
 //! A `Surface` root is a layer-shell window (gtk4-layer-shell), a `Window`
-//! root a normal toplevel. Of the vocabulary it draws the core components and
-//! `Box`, `Label`, `Input`; the rest goes through its fallback.
+//! root a normal toplevel.
+//!
+//! - `ui`: the node registry and patch application;
+//! - `kinds`: one module per kind or kind group, each a `KINDS` table of
+//!   make/sync/css functions; a kind not in any table is lowered by the host
+//!   through its fallback;
+//! - `layout`: containers lay their children out with taffy's flexbox, the
+//!   engine GPUI uses, through a `gtk::LayoutManager`;
+//! - `style`: looks become generated classes on one global sheet, with theme
+//!   tokens as `@define-color`s reloaded on a light/dark switch;
+//! - `events`, `props`, `surfaces`: controllers, prop reading, windows.
 //!
 //! [`ViewTree`]: tessela_view::ViewTree
 //! [`NodeId`]: tessela_view::NodeId
@@ -18,8 +27,13 @@
 use std::collections::HashMap;
 
 use tessela_host::{Renderer, Surface};
-use tessela_view::{CORE, styled};
 
+mod events;
+mod kinds;
+mod layout;
+mod props;
+mod style;
+mod surfaces;
 mod ui;
 
 /// Theme tokens per color scheme: `"$surface"` → `0x232834`.
@@ -37,6 +51,8 @@ pub struct Shell {
     pub theme: Theme,
     /// Run next to the desktop's own bar: no surface reserves space.
     pub dev_placement: bool,
+    /// The desktop's color scheme, `"dark"` or `"light"`, as it changes.
+    pub scheme: Option<crossbeam_channel::Receiver<String>>,
 }
 
 impl Shell {
@@ -46,22 +62,14 @@ impl Shell {
             font: None,
             theme: Theme::default(),
             dev_placement: false,
+            scheme: None,
         }
     }
 }
 
-/// Kinds drawn natively; everything else is lowered through its fallback.
-pub const NATIVE: &[&str] = &[
-    styled::BOX,
-    styled::LABEL,
-    styled::INPUT,
-    styled::SURFACE,
-    styled::WINDOW,
-];
-
 impl Renderer for Shell {
     fn supports(&self, kind: &str) -> bool {
-        CORE.contains(&kind) || NATIVE.contains(&kind)
+        kinds::find(kind).is_some()
     }
 
     /// Off Linux (no layer-shell) a `Surface` opens as a plain window.

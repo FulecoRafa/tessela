@@ -1,6 +1,6 @@
 [package]
 name = "tessela-gtk"
-description = "Renderer spike: GTK 4, with Wayland layer-shell surfaces (docs/spikes/gtk4-renderer.md)"
+description = "GTK 4 renderer, with Wayland layer-shell surfaces (docs/spikes/gtk4-renderer.md)"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
@@ -14,6 +14,9 @@ log.workspace = true
 serde_json.workspace = true
 gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
 async-channel = "2"
+crossbeam-channel.workspace = true
+# The flexbox GPUI lays out with, at the version GPUI pins.
+taffy = "=0.13.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk4-layer-shell = "0.9"

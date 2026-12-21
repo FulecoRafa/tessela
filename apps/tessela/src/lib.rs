@@ -435,7 +435,7 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
         }
         app.run(r)
     } else if gtk_wanted() {
-        run_gtk(app, &project, args.dev)
+        run_gtk(app, &project, &desktop, args.dev)
     } else {
         run_gpui(app, &project, &desktop, args.dev, devtools, raises)
     };
@@ -598,7 +598,7 @@ fn run_gpui(
     app.run(shell)
 }
 
-/// The GTK renderer spike (docs/spikes/gtk4-renderer.md): the renderer of a
+/// The GTK renderer (docs/spikes/gtk4-renderer.md): the renderer of a
 /// build without `gpui`, else picked with `TESSELA_RENDERER=gtk`.
 fn gtk_wanted() -> bool {
     cfg!(feature = "gtk")
@@ -606,7 +606,7 @@ fn gtk_wanted() -> bool {
 }
 
 #[cfg(feature = "gtk")]
-fn run_gtk(app: tessela::host::App, project: &Project, dev: bool) -> anyhow::Result<()> {
+fn run_gtk(app: tessela::host::App, project: &Project, desktop: &Arc<Desktop>, dev: bool) -> anyhow::Result<()> {
     use tessela::gtk::{Shell, Theme};
     let mut shell = Shell::new(project.name.clone());
     shell.font = project.font.clone();
@@ -615,11 +615,12 @@ fn run_gtk(app: tessela::host::App, project: &Project, dev: bool) -> anyhow::Res
         light: theme_tokens(&project.theme.light),
     };
     shell.dev_placement = dev;
+    shell.scheme = Some(desktop.context.color_scheme());
     app.run(shell)
 }
 
 #[cfg(not(feature = "gtk"))]
-fn run_gtk(_: tessela::host::App, _: &Project, _: bool) -> anyhow::Result<()> {
+fn run_gtk(_: tessela::host::App, _: &Project, _: &Arc<Desktop>, _: bool) -> anyhow::Result<()> {
     unreachable!("gtk_wanted is false without the feature")
 }
 

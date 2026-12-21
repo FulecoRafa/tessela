@@ -8129,10 +8129,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-channel",
+ "crossbeam-channel",
  "gtk4",
  "gtk4-layer-shell",
  "log",
  "serde_json",
+ "taffy",
  "tessela-host",
  "tessela-view",
 ]

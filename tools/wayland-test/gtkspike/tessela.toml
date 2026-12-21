@@ -9,3 +9,7 @@ entry = "src/bar.tsx"
 
 [surfaces.window]
 entry = "src/window.tsx"
+
+# Layout and style cases, to screenshot under both renderers.
+[surfaces.parity]
+entry = "src/parity.tsx"
