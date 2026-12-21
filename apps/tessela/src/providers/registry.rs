@@ -6,7 +6,11 @@
 //! desktop entry is an implicit app (docs/adr/0035, layer 1): its intents are
 //! what the entry declares, `[Desktop Action …]` groups, `MimeType` and
 //! `x-scheme-handler/*`, and running one launches it. An entry whose id an
-//! installed app has (`id`, or its name) speaks through that app instead.
+//! installed app has (`id`, or its name) speaks through that app instead,
+//! unless the app is a sidecar for that entry (`[native] desktop` or
+//! `flatpak`): then the entry's intents stay, and run through
+//! `tessela open <sidecar>`, in the sidecar's scope. A sidecar's own intents
+//! may have no code to answer them: `open` a URL, or `run` a program.
 //!
 //! ```text
 //! intents: [{ app, id, name, title, params, source, kind, appName, icon, types? }]
@@ -26,7 +30,7 @@ use tessela::desktop::{DesktopEntry, IconTheme, Takes};
 use tessela_service::{Error, Service, Timer, unblock};
 
 use crate::intents;
-use crate::project::{IntentConfig, Project, valid_name};
+use crate::project::{IntentConfig, Launch, Project, valid_name};
 
 const RESCAN: Duration = Duration::from_secs(5);
 
@@ -158,9 +162,20 @@ fn implicit(entry: &DesktopEntry, installed: &[String], icon: &str) -> Vec<Inten
     out
 }
 
-/// The desktop ids installed apps speak for.
+/// The desktop ids installed apps speak for. A sidecar does not speak for
+/// the entry it is for: it adds to it.
 fn spoken_for(apps: &[Project]) -> Vec<String> {
-    apps.iter().map(|p| p.desktop_id().to_string()).collect()
+    apps.iter().filter(|p| wrapped(p) != Some(p.desktop_id())).map(|p| p.desktop_id().to_string()).collect()
+}
+
+/// The desktop entry a sidecar is for: its own, or the one its Flatpak
+/// exports, which has the Flatpak's id.
+fn wrapped(p: &Project) -> Option<&str> {
+    match p.native.as_ref()?.launch() {
+        Launch::Desktop(id) => Some(id.strip_suffix(".desktop").unwrap_or(id)),
+        Launch::Flatpak(id) => Some(id),
+        Launch::Binary(_) | Launch::Command(..) => None,
+    }
 }
 
 fn implicit_all(entries: &[DesktopEntry], installed: &[String], icons: &IconTheme) -> Vec<Intent> {
@@ -215,6 +230,15 @@ fn run(a: RunArgs) -> Result<(), String> {
         .find(|i| i.name == a.name)
         .ok_or_else(|| format!("{} offers no intent '{}'", a.app, a.name))?;
     intent.check(&a.params)?;
+    if intent.open.is_some() || intent.run.is_some() {
+        log::info!("registry: {} answers {} itself", a.app, a.name);
+        if intent.run.is_some() {
+            // As for its widgets: someone agreed to what it runs.
+            crate::confine::let_run(app).map_err(|e| e.to_string())?;
+        }
+        let fields = a.params.as_object().cloned().unwrap_or_default();
+        return crate::sidecar::act(intent.open.as_deref(), intent.run.as_deref(), &fields);
+    }
     intents::deliver_or_start(app, &a.name, &a.params)
 }
 
@@ -226,17 +250,14 @@ fn run_implicit(a: RunArgs) -> Result<(), String> {
         .iter()
         .find(|e| e.id == a.app)
         .ok_or_else(|| format!("no desktop entry '{}'", a.app))?;
-    let offered = implicit(entry, &spoken_for(&Project::installed()), "");
+    let apps = Project::installed();
+    let offered = implicit(entry, &spoken_for(&apps), "");
     let intent = offered
         .iter()
         .find(|i| i.name == a.name)
         .ok_or_else(|| format!("{} offers no intent '{}'", a.app, a.name))?;
-    IntentConfig {
-        name: intent.name.clone(),
-        title: intent.title.clone(),
-        params: intent.params.clone(),
-    }
-    .check(&a.params)?;
+    IntentConfig { name: intent.name.clone(), title: intent.title.clone(), params: intent.params.clone(), ..Default::default() }
+        .check(&a.params)?;
     let targets = match intent.kind {
         OPEN_FILE => vec![file_target(a.params["file"].as_str().unwrap_or_default())?],
         OPEN_URL => vec![url_target(
@@ -246,8 +267,27 @@ fn run_implicit(a: RunArgs) -> Result<(), String> {
         _ => Vec::new(),
     };
     let action = (intent.kind == "action").then_some(intent.name.as_str());
+    if let Some(sidecar) = apps.iter().find(|p| wrapped(p) == Some(entry.id.as_str())) {
+        log::info!("registry: {} {action:?} on {targets:?}, as {}", entry.id, sidecar.name);
+        return open_sidecar(&sidecar.name, action, &targets);
+    }
     log::info!("registry: {} {action:?} on {targets:?}", entry.id);
     tessela::desktop::launch_entry(entry, action, &targets)
+}
+
+/// `tessela open`, which puts it in the sidecar's scope. It outlives whoever asked.
+fn open_sidecar(app: &str, action: Option<&str>, targets: &[String]) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut command = std::process::Command::new(exe);
+    command.arg("open");
+    if let Some(a) = action {
+        command.args(["--action", a]);
+    }
+    command.arg(app).args(targets).stdin(std::process::Stdio::null()).process_group(0);
+    let child = command.spawn().map_err(|e| format!("cannot start {app}: {e}"))?;
+    crate::broker::reap(child, "a sidecar opened for an intent");
+    Ok(())
 }
 
 /// A path that exists (`~/` is the home), or a `file://` URL of one.
@@ -411,6 +451,25 @@ mod tests {
             "[Desktop Entry]\nName=N\nExec=n\nMimeType=text/plain;\n",
         );
         assert!(implicit(&nothing, &[], "").is_empty());
+    }
+
+    #[test]
+    fn a_sidecar_adds_to_its_entry_instead_of_speaking_for_it() {
+        let dir = std::env::temp_dir().join(format!("tessela-registry-side-{}", std::process::id()));
+        let load = |name: &str, native: &str| {
+            let root = dir.join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("tessela.toml"), format!("name = \"{name}\"\nid = \"org.example.Viewer\"\n[native]\n{native}\n")).unwrap();
+            Project::load(&root).unwrap()
+        };
+        let by_entry = load("viewer", "desktop = \"org.example.Viewer.desktop\"");
+        let by_flatpak = load("flat", "flatpak = \"org.example.Viewer\"");
+        let other = load("gh", "command = \"gh\"");
+        assert_eq!((wrapped(&by_entry), wrapped(&by_flatpak), wrapped(&other)), (Some("org.example.Viewer"), Some("org.example.Viewer"), None));
+        assert_eq!(spoken_for(&[by_entry, by_flatpak, other]), ["org.example.Viewer"]);
+        let e = entry("org.example.Viewer", VIEWER);
+        assert_eq!(implicit(&e, &spoken_for(&[load("v2", "desktop = \"org.example.Viewer\"")]), "").len(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

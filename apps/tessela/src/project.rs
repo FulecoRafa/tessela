@@ -38,6 +38,9 @@
 //! title = "Abrir pasta"
 //! params = { path = "string" }        # string, number or boolean; a surface
 //!                                      # answers with onIntent("open-folder", fn)
+//! # Or, with no code to answer (a sidecar, docs/adr/0035), the params fill one of:
+//! # open = "tg://resolve?domain={user}"   a URL, opened by the system
+//! # run = ["gh", "issue", "create"]       a program (trusted apps), whole arguments
 //!
 //! [[widgets]]                          # what other apps may show
 //! name = "recent"
@@ -117,16 +120,39 @@ pub enum Trust {
     Confined,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IntentConfig {
     pub name: String,
     pub title: String,
     #[serde(default)]
     pub params: BTreeMap<String, String>,
+    /// Answered without the app: a URL its params fill, which the system opens…
+    #[serde(default)]
+    pub open: Option<String>,
+    /// …or a program they are arguments of. Only a trusted app runs one.
+    #[serde(default)]
+    pub run: Option<Vec<String>>,
 }
 
 impl IntentConfig {
+    /// `open` or `run`, not both, filled only by its own params.
+    fn check_action(&self, trust: Trust) -> anyhow::Result<()> {
+        if self.open.is_none() && self.run.is_none() {
+            return Ok(());
+        }
+        anyhow::ensure!(self.open.is_none() || self.run.is_none(), "open or run, not both");
+        crate::sidecar::check_action(self.open.as_deref(), self.run.as_deref())?;
+        for field in crate::sidecar::fields(self.open.as_deref(), self.run.as_deref()) {
+            anyhow::ensure!(self.params.contains_key(field), "'{{{field}}}' is none of its params");
+        }
+        anyhow::ensure!(
+            self.run.is_none() || trust != Trust::Confined,
+            "it runs a program of yours, so the app must say trust = \"trusted\" and be let run"
+        );
+        Ok(())
+    }
+
     /// Every declared parameter, of its type, and nothing else.
     pub fn check(&self, params: &serde_json::Value) -> Result<(), String> {
         let empty = serde_json::Map::new();
@@ -619,6 +645,7 @@ impl Project {
                     intent.name
                 );
             }
+            intent.check_action(p.trust).with_context(|| format!("intent {}", intent.name))?;
         }
         for w in &mut p.widgets {
             w.check(p.trust, &root)?;
@@ -1331,6 +1358,29 @@ mod tests {
             "name = \"q\"\n[surfaces]\n[[intents]]\nname = \"i\"\ntitle = \"I\"\nparams = { a = \"date\" }\n",
         );
         assert!(bad.unwrap_err().to_string().contains("unknown type"));
+    }
+
+    #[test]
+    fn a_sidecar_intent_opens_or_runs_what_its_params_fill() {
+        let intent = |trust: &str, rest: &str| {
+            project(&format!(
+                "name = \"s\"\ntrust = \"{trust}\"\n[native]\ncommand = \"gh\"\n[[intents]]\nname = \"i\"\ntitle = \"I\"\nparams = {{ user = \"string\" }}\n{rest}\n"
+            ))
+            .map_err(|e| format!("{e:#}"))
+        };
+        let p = intent("confined", "open = \"tg://resolve?domain={user}\"").unwrap();
+        assert_eq!(p.intents[0].open.as_deref(), Some("tg://resolve?domain={user}"));
+        assert!(intent("trusted", "run = [\"gh\", \"repo\", \"view\", \"{user}\"]").is_ok());
+        for (trust, rest, says) in [
+            ("confined", "run = [\"gh\", \"{user}\"]", "trust = \"trusted\""),
+            ("trusted", "open = \"https://x/{user}\"\nrun = [\"gh\"]", "not both"),
+            ("trusted", "open = \"https://x/{who}\"", "'{who}' is none of its params"),
+            ("trusted", "run = [\"gh\", \"--repo={user}\"]", "whole argument"),
+            ("trusted", "open = \"{user}/x\"", "not a URL"),
+        ] {
+            let err = intent(trust, rest).unwrap_err();
+            assert!(err.contains("intent i") && err.contains(says), "{rest}: {err}");
+        }
     }
 
     #[test]

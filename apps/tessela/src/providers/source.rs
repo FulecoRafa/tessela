@@ -260,41 +260,14 @@ fn run_command(spec: &Spec) -> Result<(String, &'static str), String> {
 /// Whether it did something: an item with neither may still refresh.
 fn activate(on_item: Option<&sidecar::OnItem>, item: &Map<String, Value>) -> Result<bool, String> {
     match on_item {
-        Some(sidecar::OnItem { open: Some(template), .. }) => open_url(&sidecar::fill_url(template, item)?),
-        Some(sidecar::OnItem { run: Some(argv), .. }) => start(&sidecar::fill_argv(argv, item)?),
+        Some(on) => sidecar::act(on.open.as_deref(), on.run.as_deref(), item),
         _ => match item.get("href").and_then(Value::as_str) {
-            Some(href) if sidecar::is_url(href) => open_url(href),
+            Some(href) if sidecar::is_url(href) => sidecar::open_url(href),
             Some(href) => Err(format!("'{href}' is not a URL")),
             None => return Ok(false),
         },
     }
     .map(|()| true)
-}
-
-fn open_url(url: &str) -> Result<(), String> {
-    // Checked again: what is opened is a URL, never a file or an option.
-    if !sidecar::is_url(url) {
-        return Err(format!("'{url}' is not a URL"));
-    }
-    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-    start(&[opener.to_string(), url.to_string()])
-}
-
-/// What a click starts is the user's: it leaves this provider's process
-/// group, so stopping the widget leaves it running.
-fn start(argv: &[String]) -> Result<(), String> {
-    use std::os::unix::process::CommandExt;
-    let program = argv.first().ok_or("nothing to run")?;
-    let mut c = Command::new(program);
-    c.args(&argv[1..]).stdin(Stdio::null()).process_group(0);
-    for (k, _) in std::env::vars_os() {
-        if k.to_string_lossy().starts_with("TESSELA_") {
-            c.env_remove(k);
-        }
-    }
-    let child = c.spawn().map_err(|e| format!("{program}: {e}"))?;
-    crate::broker::reap(child, "a sidecar item's command");
-    Ok(())
 }
 
 #[cfg(target_os = "linux")]

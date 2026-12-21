@@ -1,4 +1,6 @@
-//! `tessela open <app>`: an installed app with `[native]`, started by Tessela.
+//! `tessela open [--action NAME] <app>`: an installed app with `[native]`,
+//! started by Tessela. `--action` is one of the `[Desktop Action]`s of the
+//! entry a sidecar is for (docs/adr/0035): the registry offers them as its own.
 //!
 //! A sidecar's program (docs/adr/0035: a desktop entry, a Flatpak, a command
 //! in `PATH`) is only started, in the scope below. An app with a binary of
@@ -20,14 +22,23 @@ use anyhow::Context;
 use crate::project::{Launch, NativeConfig, Project};
 
 pub fn open(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
-    let name = args.next().context("which app? tessela open <app> [ARGS...]")?;
+    const USAGE: &str = "which app? tessela open [--action NAME] <app> [ARGS...]";
+    let mut name = args.next().context(USAGE)?;
+    let mut action = None;
+    if name == "--action" {
+        action = Some(args.next().context("--action NAME: which of the entry's actions?")?);
+        name = args.next().context(USAGE)?;
+    }
     let installed = Project::installed();
     let app = installed.into_iter().find(|p| p.name == name).with_context(|| format!("no installed app is called '{name}'"))?;
     let native = app.native.as_ref().with_context(|| format!("{name} has no [native]: tessela run {}", app.root.display()))?;
     // As for `tessela run`: someone agrees once, for this app in this folder.
     crate::confine::let_run(&app)?;
+    if let (Some(a), Launch::Binary(_) | Launch::Command(..)) = (&action, native.launch()) {
+        anyhow::bail!("{name} has no desktop entry, so no action '{a}'");
+    }
     let Launch::Binary(binary) = native.launch() else {
-        let argv = sidecar_argv(native, args.collect())?;
+        let argv = sidecar_argv(native, action.as_deref(), args.collect())?;
         log::info!("open: {name} is {}", argv.join(" "));
         in_scope(app.desktop_id());
         let err = Command::new(&argv[0])
@@ -64,15 +75,18 @@ pub fn open(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
 /// What a sidecar's program is started with: no connection, since it would
 /// not know what to do with one, and a Flatpak would carry it into its sandbox.
 /// For a desktop entry, `given` are files or URLs to open; else arguments.
-fn sidecar_argv(native: &NativeConfig, given: Vec<String>) -> anyhow::Result<Vec<String>> {
+fn sidecar_argv(native: &NativeConfig, action: Option<&str>, given: Vec<String>) -> anyhow::Result<Vec<String>> {
+    let from_entry = |id: &str| -> anyhow::Result<Vec<String>> {
+        let entries = tessela::desktop::scan();
+        let entry = tessela::desktop::lookup(&entries, id).with_context(|| format!("no desktop entry '{id}' is installed"))?;
+        let argv = entry.command(action, &given).map_err(anyhow::Error::msg)?;
+        if entry.terminal { tessela::desktop::in_terminal(&argv).map_err(anyhow::Error::msg) } else { Ok(argv) }
+    };
     let argv = match native.launch() {
         Launch::Binary(_) => unreachable!("a binary of its own is not a sidecar's"),
-        Launch::Desktop(id) => {
-            let entries = tessela::desktop::scan();
-            let entry = tessela::desktop::lookup(&entries, id).with_context(|| format!("no desktop entry '{id}' is installed"))?;
-            let argv = entry.command(None, &given).map_err(anyhow::Error::msg)?;
-            if entry.terminal { tessela::desktop::in_terminal(&argv).map_err(anyhow::Error::msg)? } else { argv }
-        }
+        Launch::Desktop(id) => from_entry(id)?,
+        // An action is in the entry the Flatpak exports, whose Exec runs it.
+        Launch::Flatpak(id) if action.is_some() => from_entry(id)?,
         Launch::Flatpak(id) => ["flatpak", "run", id].into_iter().map(String::from).chain(native.args.iter().cloned()).chain(given).collect(),
         Launch::Command(program, terminal) => {
             let found = tessela::desktop::find_program(program).with_context(|| format!("'{program}' is not installed: nothing in PATH has that name"))?;

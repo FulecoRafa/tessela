@@ -276,6 +276,23 @@ fn placeholders(argv: &[String]) -> Vec<&str> {
     argv.iter().filter_map(|a| whole_placeholder(a)).collect()
 }
 
+/// What an `open` or a `run` that [`check_action`] passed fills in.
+pub fn fields<'a>(open: Option<&'a str>, run: Option<&'a [String]>) -> Vec<&'a str> {
+    let mut out = run.map(placeholders).unwrap_or_default();
+    let mut rest = open.unwrap_or("");
+    while let Some(at) = rest.find(['{', '}']) {
+        let tail = &rest[at..];
+        if tail.starts_with("{{") || tail.starts_with("}}") {
+            rest = &tail[2..];
+            continue;
+        }
+        let Some(end) = tail.find('}') else { break };
+        out.push(&tail[1..end]);
+        rest = &tail[end + 1..];
+    }
+    out
+}
+
 fn whole_placeholder(arg: &str) -> Option<&str> {
     let name = arg.strip_prefix('{')?.strip_suffix('}')?;
     valid_field(name).then_some(name)
@@ -390,6 +407,41 @@ pub fn fill_argv(argv: &[String], fields: &Map<String, Value>) -> Result<Vec<Str
             None => Ok(a.clone()),
         })
         .collect()
+}
+
+/// What an `open` or a `run` says, filled in by `fields`, done.
+pub fn act(open: Option<&str>, run: Option<&[String]>, fields: &Map<String, Value>) -> Result<(), String> {
+    match (open, run) {
+        (Some(url), _) => open_url(&fill_url(url, fields)?),
+        (_, Some(argv)) => start(&fill_argv(argv, fields)?),
+        _ => Err("there is nothing to do".into()),
+    }
+}
+
+pub fn open_url(url: &str) -> Result<(), String> {
+    // Checked again: what is opened is a URL, never a file or an option.
+    if !is_url(url) {
+        return Err(format!("'{url}' is not a URL"));
+    }
+    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    start(&[opener.to_string(), url.to_string()])
+}
+
+/// What a click starts is the user's: it leaves this provider's process
+/// group, so stopping the widget leaves it running.
+pub fn start(argv: &[String]) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    let program = argv.first().ok_or("nothing to run")?;
+    let mut c = std::process::Command::new(program);
+    c.args(&argv[1..]).stdin(std::process::Stdio::null()).process_group(0);
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().starts_with("TESSELA_") {
+            c.env_remove(k);
+        }
+    }
+    let child = c.spawn().map_err(|e| format!("{program}: {e}"))?;
+    crate::broker::reap(child, "a sidecar's command");
+    Ok(())
 }
 
 /// What every template draws, whatever the source.
@@ -583,6 +635,14 @@ mod tests {
 
     fn obj(v: Value) -> Map<String, Value> {
         v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn the_fields_an_action_fills() {
+        let run = ["gh".to_string(), "{repo}".into(), "--web".into()];
+        assert_eq!(fields(None, Some(&run)), ["repo"]);
+        assert_eq!(fields(Some("https://x/{{a}}/{b}?q={c}"), None), ["b", "c"]);
+        assert!(fields(None, None).is_empty());
     }
 
     #[test]

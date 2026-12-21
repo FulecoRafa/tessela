@@ -277,6 +277,9 @@ pub fn let_run(project: &Project) -> anyhow::Result<()> {
                 eprintln!("  its widget {} runs: {command}", w.name);
             }
         }
+        for i in project.intents.iter().filter_map(|i| Some((&i.name, i.run.as_ref()?))) {
+            eprintln!("  its intent {} runs: {}", i.0, i.1.join(" "));
+        }
     }
     let question = broker::question(name, TESSELA, "run", RUN_UNCONFINED, RUN_TITLE, &scope);
     let verdict = broker::request(&question).map_or(Err(Denial::Broker), |reply| Denial::of_reply(&reply));
