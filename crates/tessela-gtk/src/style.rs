@@ -164,6 +164,18 @@ impl Styles {
         format!("@f_{}_{fallback:06x}", ident(token))
     }
 
+    /// What `token_or` names, as values: (dark, light). For what CSS cannot
+    /// color, such as Pango attributes inside a label.
+    pub fn token_values(&self, token: &str, fallback: u32) -> (u32, u32) {
+        let get = |m: &HashMap<String, u32>| m.get(token).copied().unwrap_or(fallback);
+        (get(&self.theme.dark), get(&self.theme.light))
+    }
+
+    /// Whether the light scheme is shown now.
+    pub fn is_light(&self) -> bool {
+        self.light
+    }
+
     pub fn tone(&mut self, t: Tone) -> String {
         match t {
             Tone::Normal => self.token_or("text", 0xbfbdb6),
