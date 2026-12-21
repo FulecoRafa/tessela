@@ -12,6 +12,7 @@
 //! tessela open [--action NAME] <app> [ARGS...]   (an installed app with [native]: its binary, given a connection to the broker)
 //! tessela wrap <desktop-id | flatpak-id | program | path.AppImage> [--name NAME] [--shadow-desktop]   (writes a sidecar, docs/adr/0035)
 //! tessela unwrap <name>   (removes one, and its copy of the desktop entry)
+//! tessela catalog [refresh|install ID|update|dismiss ID|add NAME URL KEY|remove NAME]   (reviewed sidecars for what is installed, docs/adr/0035)
 //! tessela permissions list|trace|pending|decide ID once|always|deny|approve DIR|revoke APP PROVIDER PERM [SCOPE]   (no SCOPE: all of them)
 //! tessela settings list|set SPACE KEY JSON|reset SPACE KEY [--system]
 //! tessela devtools [--project NAME] <command>     (see devtools.rs)
@@ -31,6 +32,7 @@
 
 mod bridge;
 mod broker;
+mod catalog;
 mod confine;
 #[cfg(target_os = "linux")]
 mod confine_check;
@@ -84,6 +86,7 @@ tessela gate <project>    (started by the runner: what stands before a declared 
 tessela open [--action NAME] <app> [ARGS...]   (an installed app with [native]: its binary, holding a connection to the broker)
 tessela wrap <desktop-id | flatpak-id | program | path.AppImage> [--name NAME] [--shadow-desktop]   (writes a sidecar, docs/adr/0035)
 tessela unwrap <name>   (removes one, and its copy of the desktop entry)
+tessela catalog [refresh|install ID|update|dismiss ID|add NAME URL KEY|remove NAME]   (reviewed sidecars for what is installed, docs/adr/0035)
 tessela permissions list|trace|pending|decide ID once|always|deny|approve DIR|revoke APP PROVIDER PERM [SCOPE]   (no SCOPE: all of them)
 tessela settings list|set SPACE KEY JSON|reset SPACE KEY [--system]
 tessela devtools [--project NAME] <command>   (tessela devtools --help)
@@ -711,6 +714,7 @@ pub fn main(args: impl Iterator<Item = String>) -> anyhow::Result<()> {
         Some("open") => native::open(args),
         Some("wrap") => wrap::wrap(args),
         Some("unwrap") => wrap::unwrap(args),
+        Some("catalog") => catalog::client(args),
         Some("gate") => gate::run(std::path::Path::new(&args.next().unwrap_or_default())),
         Some("permissions") => broker::client(args),
         Some("settings") => broker::settings_client(args),

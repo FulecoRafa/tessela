@@ -43,6 +43,11 @@ tessela-caldav = { path = "../../crates/tessela-caldav" }
 chrono = "0.4"
 uuid = { version = "1", features = ["v4"] }
 tokio = { version = "1", features = ["rt-multi-thread"] }
+# The catalog of sidecars (docs/adr/0035, layer 3): an index signed with
+# minisign, fetched over HTTPS, its files checked by SHA-256.
+minisign-verify = "0.3"
+sha2 = "0.11"
+reqwest = { version = "0.13.4", default-features = false, features = ["rustls"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # The bridge's notifications in macOS's own list (src/bridge/user_notifications.rs).
@@ -58,3 +63,5 @@ secret-service = { version = "5", features = ["rt-async-io-crypto-rust"] }
 
 [dev-dependencies]
 tempfile = "3"
+# Signs test catalogs as a reviewer would, with minisign.
+minisign = "0.9"
