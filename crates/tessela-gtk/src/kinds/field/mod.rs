@@ -36,7 +36,7 @@ use crate::props::{bool_of, f32_of, str_of};
 const BLINK: Duration = Duration::from_millis(500);
 const CARET: f32 = 1.5;
 /// GPUI's default line height, in ems: an `Input`'s.
-const PHI: f32 = 1.618_034;
+const PHI: f32 = std::f32::consts::GOLDEN_RATIO;
 /// A `TextArea`'s line height, in ems.
 const AREA_LINE: f32 = 1.4;
 /// Lines a wheel notch scrolls.
