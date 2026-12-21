@@ -77,6 +77,8 @@ pub struct Project {
     pub settings: Vec<SettingsConfig>,
     #[serde(default)]
     pub font: Option<String>,
+    /// None for a sidecar, whose app draws its own windows (docs/adr/0035).
+    #[serde(default)]
     pub surfaces: BTreeMap<String, SurfaceConfig>,
     #[serde(default)]
     pub plugins: BTreeMap<String, PluginConfig>,
@@ -199,17 +201,107 @@ pub struct PluginConfig {
     pub sandbox: Option<crate::confine::PluginRules>,
 }
 
-/// `[native]`: the executable that is this app when it runs by itself
-/// (docs/adr/0027). The broker knows it by this file when it connects, and
-/// `tessela open` starts it with a connection of its own.
-#[derive(Debug, Deserialize)]
+/// `[native]`: what this app is when it runs by itself, one of four.
+///
+/// - `binary` (docs/adr/0027): an executable of its own. The broker knows it
+///   by this file when it connects, and `tessela open` starts it with a
+///   connection of its own.
+/// - `desktop`, `flatpak`, `command` (docs/adr/0035): a program installed
+///   some other way, which this manifest is a sidecar of. `tessela open`
+///   starts it in the app's scope and hands it nothing: it does not speak to
+///   the broker.
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeConfig {
     /// Absolute, or relative to the project. Resolved when the manifest loads.
-    pub binary: PathBuf,
+    #[serde(default)]
+    pub binary: Option<PathBuf>,
+    /// The id of an installed desktop entry, started by its `Exec`.
+    #[serde(default)]
+    pub desktop: Option<String>,
+    /// An installed Flatpak: `flatpak run <id>`.
+    #[serde(default)]
+    pub flatpak: Option<String>,
+    /// A program's name, looked up in `PATH`.
+    #[serde(default)]
+    pub command: Option<String>,
+    /// For a `command` that draws in a terminal (a TUI): started in one.
+    #[serde(default)]
+    pub terminal: bool,
     /// What `tessela open` passes it, before the arguments it was given.
     #[serde(default)]
     pub args: Vec<String>,
+}
+
+/// How `tessela open` starts an app with `[native]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Launch<'a> {
+    Binary(&'a Path),
+    Desktop(&'a str),
+    Flatpak(&'a str),
+    /// The program, and whether it needs a terminal.
+    Command(&'a str, bool),
+}
+
+impl NativeConfig {
+    /// Which of the four it is. A manifest that loaded has exactly one.
+    pub fn launch(&self) -> Launch<'_> {
+        match (&self.binary, &self.desktop, &self.flatpak, &self.command) {
+            (Some(b), ..) => Launch::Binary(b),
+            (_, Some(d), ..) => Launch::Desktop(d),
+            (_, _, Some(f), _) => Launch::Flatpak(f),
+            (_, _, _, Some(c)) => Launch::Command(c, self.terminal),
+            _ => unreachable!("a [native] that loaded names what it starts"),
+        }
+    }
+
+    /// Its own executable, when it has one: only that kind talks to the broker.
+    pub fn own_binary(&self) -> Option<&Path> {
+        self.binary.as_deref()
+    }
+
+    fn check(&mut self, trust: Trust, root: &Path) -> anyhow::Result<()> {
+        let named = [self.binary.is_some(), self.desktop.is_some(), self.flatpak.is_some(), self.command.is_some()];
+        anyhow::ensure!(
+            named.iter().filter(|n| **n).count() == 1,
+            "[native] names one of binary, desktop, flatpak or command"
+        );
+        anyhow::ensure!(!self.terminal || self.command.is_some(), "[native]: terminal = true is for a command");
+        anyhow::ensure!(
+            self.desktop.is_none() || self.args.is_empty(),
+            "[native]: a desktop entry says its own command, so args are for binary, flatpak and command"
+        );
+        if let Some(binary) = &mut self.binary {
+            // Its code runs as the user's, wherever it was started from: nothing to confine.
+            anyhow::ensure!(
+                trust != Trust::Confined,
+                "[native]: an app with a binary of its own runs outside any sandbox, so it says trust = \"trusted\""
+            );
+            anyhow::ensure!(!binary.as_os_str().is_empty(), "[native]: binary is empty");
+            *binary = root.join(&*binary);
+        }
+        if let Some(id) = &self.desktop {
+            let id = id.strip_suffix(".desktop").unwrap_or(id);
+            anyhow::ensure!(
+                !id.is_empty() && !id.starts_with('-') && id.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)),
+                "[native]: desktop = \"{id}\" is not a desktop entry's id"
+            );
+            self.desktop = Some(id.to_string());
+        }
+        if let Some(id) = &self.flatpak {
+            anyhow::ensure!(
+                id.split('.').count() >= 3 && id.split('.').all(valid_name),
+                "[native]: flatpak = \"{id}\" is not a Flatpak's id (org.example.App)"
+            );
+        }
+        if let Some(c) = &self.command {
+            anyhow::ensure!(
+                !c.is_empty() && !c.starts_with(['-', '.']) && c.chars().all(|ch| ch.is_ascii_alphanumeric() || "._+-".contains(ch)),
+                "[native]: command = \"{c}\" is a program's name, looked up in PATH"
+            );
+        }
+        Ok(())
+    }
 }
 
 /// What a plugin's guest may ask of it, and which permission each thing needs
@@ -499,13 +591,7 @@ impl Project {
             provider.check(&p.plugins)?;
         }
         if let Some(native) = &mut p.native {
-            // Its code runs as the user's, wherever it was started from: nothing to confine.
-            anyhow::ensure!(
-                p.trust != Trust::Confined,
-                "[native]: an app with a binary of its own runs outside any sandbox, so it says trust = \"trusted\""
-            );
-            anyhow::ensure!(!native.binary.as_os_str().is_empty(), "[native]: binary is empty");
-            native.binary = root.join(&native.binary);
+            native.check(p.trust, &root)?;
         }
         if p.trust == Trust::Confined {
             // Only one that answers to the broker: the others have no gate.
@@ -707,7 +793,7 @@ impl Project {
     /// what a binary that connects to the broker is compared with. Links are
     /// followed, as the kernel does; one not there yet is nobody's.
     pub fn native_binary(&self) -> Option<PathBuf> {
-        self.native.as_ref()?.binary.canonicalize().ok()
+        self.native.as_ref()?.own_binary()?.canonicalize().ok()
     }
 
     /// The id the desktop knows this app by: `id`, or else its name (both
@@ -1020,12 +1106,43 @@ mod tests {
     fn a_native_app_runs_outside_any_sandbox() {
         let ok = project("name = \"n\"\ntrust = \"trusted\"\n[surfaces]\n[native]\nbinary = \"bin/n\"\nargs = [\"--x\"]\n").unwrap();
         let native = ok.native.as_ref().unwrap();
-        assert!(native.binary.is_absolute() && native.binary.ends_with("bin/n"));
+        let binary = native.own_binary().unwrap();
+        assert!(binary.is_absolute() && binary.ends_with("bin/n"));
+        assert_eq!(native.launch(), Launch::Binary(binary));
         assert_eq!(native.args, ["--x"]);
         assert_eq!(ok.native_binary(), None, "no such file yet");
         let confined = project("name = \"n\"\ntrust = \"confined\"\n[surfaces]\n[native]\nbinary = \"bin/n\"\n");
         assert!(confined.unwrap_err().to_string().contains("outside any sandbox"));
         assert!(project("name = \"n\"\ntrust = \"trusted\"\n[surfaces]\n[native]\nbinary = \"\"\n").is_err());
+    }
+
+    #[test]
+    fn a_sidecar_points_at_a_program_installed_otherwise() {
+        let desktop = project("name = \"t\"\n[native]\ndesktop = \"org.telegram.desktop.desktop\"\n").unwrap();
+        assert!(desktop.surfaces.is_empty(), "a sidecar has no surfaces");
+        assert_eq!(desktop.trust, Trust::Confined, "starting an installed app runs nothing new");
+        let native = desktop.native.as_ref().unwrap();
+        assert_eq!(native.launch(), Launch::Desktop("org.telegram.desktop"));
+        assert_eq!(native.own_binary(), None, "it never speaks to the broker");
+        assert_eq!(desktop.native_binary(), None);
+
+        let flatpak = project("name = \"f\"\n[native]\nflatpak = \"org.gnome.Calculator\"\nargs = [\"--x\"]\n").unwrap();
+        assert_eq!(flatpak.native.as_ref().unwrap().launch(), Launch::Flatpak("org.gnome.Calculator"));
+        let tui = project("name = \"b\"\n[native]\ncommand = \"btop\"\nterminal = true\n").unwrap();
+        assert_eq!(tui.native.as_ref().unwrap().launch(), Launch::Command("btop", true));
+
+        let refused = |toml: &str, why: &str| {
+            let e = project(toml).unwrap_err().to_string();
+            assert!(e.contains(why), "{toml}: {e}");
+        };
+        refused("name = \"x\"\n[native]\n", "names one of");
+        refused("name = \"x\"\n[native]\ncommand = \"gh\"\nflatpak = \"a.b.C\"\n", "names one of");
+        refused("name = \"x\"\n[native]\ncommand = \"/usr/bin/gh\"\n", "looked up in PATH");
+        refused("name = \"x\"\n[native]\ncommand = \"-gh\"\n", "looked up in PATH");
+        refused("name = \"x\"\n[native]\nflatpak = \"telegram\"\n", "Flatpak's id");
+        refused("name = \"x\"\n[native]\ndesktop = \"../x\"\n", "desktop entry's id");
+        refused("name = \"x\"\n[native]\ndesktop = \"a.b\"\nargs = [\"-x\"]\n", "says its own command");
+        refused("name = \"x\"\n[native]\ndesktop = \"a.b\"\nterminal = true\n", "for a command");
     }
 
     #[test]

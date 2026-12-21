@@ -231,6 +231,12 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
     if let Some(widget) = &args.widget {
         project.only_widget(widget)?;
     }
+    anyhow::ensure!(
+        !project.surfaces.is_empty() || project.native.is_none(),
+        "{} draws its own windows: tessela open {}",
+        project.name,
+        project.name
+    );
     project.add_providers()?;
     let runtime = project.runtime_dir();
     let services = runtime.join("services");

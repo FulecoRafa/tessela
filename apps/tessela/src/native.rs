@@ -1,5 +1,8 @@
-//! `tessela open <app>`: an installed app with a binary of its own
-//! (docs/adr/0027), started by Tessela. The broker is told first, by this
+//! `tessela open <app>`: an installed app with `[native]`, started by Tessela.
+//!
+//! A sidecar's program (docs/adr/0035: a desktop entry, a Flatpak, a command
+//! in `PATH`) is only started, in the scope below. An app with a binary of
+//! its own (docs/adr/0027) is also introduced. The broker is told first, by this
 //! binary, which it can tell is its own; the connection it answers on is
 //! the app's, inherited across `exec` as `TESSELA_BROKER_FD=<fd>:<pid>`. The app
 //! (`tessela_service::platform`) finds it there and asks `who` it is.
@@ -14,15 +17,28 @@ use std::process::Command;
 
 use anyhow::Context;
 
-use crate::project::Project;
+use crate::project::{Launch, NativeConfig, Project};
 
 pub fn open(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
     let name = args.next().context("which app? tessela open <app> [ARGS...]")?;
     let installed = Project::installed();
     let app = installed.into_iter().find(|p| p.name == name).with_context(|| format!("no installed app is called '{name}'"))?;
-    let native = app.native.as_ref().with_context(|| format!("{name} has no [native] binary: tessela run {}", app.root.display()))?;
+    let native = app.native.as_ref().with_context(|| format!("{name} has no [native]: tessela run {}", app.root.display()))?;
     // As for `tessela run`: someone agrees once, for this app in this folder.
     crate::confine::let_run(&app)?;
+    let Launch::Binary(binary) = native.launch() else {
+        let argv = sidecar_argv(native, args.collect())?;
+        log::info!("open: {name} is {}", argv.join(" "));
+        in_scope(app.desktop_id());
+        let err = Command::new(&argv[0])
+            .args(&argv[1..])
+            .env_remove("TESSELA_SERVICES_DIR")
+            .env_remove("MARATHON_SERVICES_DIR")
+            .env_remove("TESSELA_BROKER_FD")
+            .env_remove("LD_LIBRARY_PATH")
+            .exec();
+        return Err(err).with_context(|| format!("starting {}", argv[0]));
+    };
     let (conn, greeting) = crate::broker::adopt(&name).map_err(anyhow::Error::msg)?;
     log::info!("open: {name} is {greeting}");
     in_scope(app.desktop_id());
@@ -32,7 +48,7 @@ pub fn open(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
         let flags = libc::fcntl(fd, libc::F_GETFD);
         anyhow::ensure!(flags >= 0 && libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) == 0, "cannot hand the connection on");
     }
-    let err = Command::new(&native.binary)
+    let err = Command::new(binary)
         .args(&native.args)
         .args(args)
         // With the pid that will run it (exec keeps it): a child of the app,
@@ -42,7 +58,29 @@ pub fn open(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
         .env_remove("TESSELA_SERVICES_DIR")
         .env_remove("MARATHON_SERVICES_DIR")
         .exec();
-    Err(err).with_context(|| format!("starting {}", native.binary.display()))
+    Err(err).with_context(|| format!("starting {}", binary.display()))
+}
+
+/// What a sidecar's program is started with: no connection, since it would
+/// not know what to do with one, and a Flatpak would carry it into its sandbox.
+/// For a desktop entry, `given` are files or URLs to open; else arguments.
+fn sidecar_argv(native: &NativeConfig, given: Vec<String>) -> anyhow::Result<Vec<String>> {
+    let argv = match native.launch() {
+        Launch::Binary(_) => unreachable!("a binary of its own is not a sidecar's"),
+        Launch::Desktop(id) => {
+            let entries = tessela::desktop::scan();
+            let entry = tessela::desktop::lookup(&entries, id).with_context(|| format!("no desktop entry '{id}' is installed"))?;
+            let argv = entry.command(None, &given).map_err(anyhow::Error::msg)?;
+            if entry.terminal { tessela::desktop::in_terminal(&argv).map_err(anyhow::Error::msg)? } else { argv }
+        }
+        Launch::Flatpak(id) => ["flatpak", "run", id].into_iter().map(String::from).chain(native.args.iter().cloned()).chain(given).collect(),
+        Launch::Command(program, terminal) => {
+            let found = tessela::desktop::find_program(program).with_context(|| format!("'{program}' is not installed: nothing in PATH has that name"))?;
+            let argv: Vec<String> = std::iter::once(found.to_string_lossy().into_owned()).chain(native.args.iter().cloned()).chain(given).collect();
+            if terminal { tessela::desktop::in_terminal(&argv).map_err(anyhow::Error::msg)? } else { argv }
+        }
+    };
+    Ok(argv)
 }
 
 /// Into `app-tessela-<id>-<pid>.scope`, waiting at most a moment: without it

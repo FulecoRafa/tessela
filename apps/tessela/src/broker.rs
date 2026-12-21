@@ -1107,8 +1107,8 @@ fn answer(broker: &Broker, req: &Value, conn: &Arc<UnixStream>) -> anyhow::Resul
                 "only tessela itself hands a connection to an app it starts"
             );
             let installed = Project::installed();
-            let app = installed.into_iter().find(|p| p.name == text("app") && p.native.is_some());
-            let app = app.with_context(|| format!("no installed app '{}' has [native]", text("app")))?;
+            let app = installed.into_iter().find(|p| p.name == text("app") && p.native.as_ref().is_some_and(|n| n.own_binary().is_some()));
+            let app = app.with_context(|| format!("no installed app '{}' has [native] binary", text("app")))?;
             session(broker, conn, app, "launched")?;
             return Ok(None);
         }
@@ -1124,7 +1124,8 @@ fn answer(broker: &Broker, req: &Value, conn: &Arc<UnixStream>) -> anyhow::Resul
 /// that binary, the scope `tessela open` put it in says which: a child the
 /// app started (an Electron helper, an interpreter) or one of two apps that
 /// share a binary. Inside a Flatpak neither counts: the path is the
-/// sandbox's, and no installed app is a Flatpak yet.
+/// sandbox's. A sidecar (`desktop`, `flatpak`, `command`) is never one: its
+/// program does not speak to the broker.
 fn native_app(installed: Vec<Project>, binary: Option<&Path>, origin: Option<&Origin>) -> anyhow::Result<Project> {
     if let Some(Origin::Flatpak { app }) = origin {
         anyhow::bail!("{app} runs in a Flatpak, and no installed app is one");
@@ -1134,7 +1135,7 @@ fn native_app(installed: Vec<Project>, binary: Option<&Path>, origin: Option<&Or
         _ => None,
     };
     let (mut by_binary, rest): (Vec<Project>, Vec<Project>) =
-        installed.into_iter().filter(|p| p.native.is_some()).partition(|p| binary.is_some() && p.native_binary().as_deref() == binary);
+        installed.into_iter().filter(|p| p.native.as_ref().is_some_and(|n| n.own_binary().is_some())).partition(|p| binary.is_some() && p.native_binary().as_deref() == binary);
     let shown = || binary.map_or("an unknown binary".into(), |b| b.display().to_string());
     if by_binary.len() == 1 {
         return Ok(by_binary.remove(0));
