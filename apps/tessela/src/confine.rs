@@ -380,6 +380,8 @@ mod linux {
         abi: u32,
         /// See [`PROC`]: to keep the entries the rules are on.
         held: Vec<File>,
+        /// Whether its programs may open a network socket: see [`filter`].
+        net: bool,
         /// For the runner's caches, in its own state: its environment says so only
         /// when going in, so that what stays out does not hear of it.
         cache: Option<PathBuf>,
@@ -393,14 +395,14 @@ mod linux {
         /// With `net`, TCP is not handled, so it stays open.
         fn with_net(abi: u32, net: bool) -> anyhow::Result<Self> {
             // Here, since `restrict` may be running where nothing can be built.
-            filter();
-            let net = if net { 0 } else { net_rights(abi) };
-            let attr = RulesetAttr { handled_access_fs: fs_rights(abi), handled_access_net: net, scoped: scopes(abi) };
+            filter(net);
+            let handled_net = if net { 0 } else { net_rights(abi) };
+            let attr = RulesetAttr { handled_access_fs: fs_rights(abi), handled_access_net: handled_net, scoped: scopes(abi) };
             // SAFETY: a valid attribute of the size given.
             let fd = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, &raw const attr, size_of::<RulesetAttr>(), 0) };
             anyhow::ensure!(fd >= 0, "landlock_create_ruleset: {}", Error::last_os_error());
             // SAFETY: the kernel just gave it, and with O_CLOEXEC.
-            Ok(Self { fd: unsafe { OwnedFd::from_raw_fd(fd as RawFd) }, abi, held: vec![], cache: None })
+            Ok(Self { fd: unsafe { OwnedFd::from_raw_fd(fd as RawFd) }, abi, held: vec![], net, cache: None })
         }
 
         fn add(&self, file: &File, rights: u64) -> anyhow::Result<()> {
@@ -541,7 +543,7 @@ mod linux {
         }
 
         pub fn for_child(&self) -> ForChild {
-            ForChild { ruleset: self.fd.as_raw_fd(), read: READ & fs_rights(self.abi) }
+            ForChild { ruleset: self.fd.as_raw_fd(), read: READ & fs_rights(self.abi), net: self.net }
         }
 
         /// This process goes in. Only with one thread: others would stay out.
@@ -554,7 +556,7 @@ mod linux {
                     std::env::set_var("XDG_CACHE_HOME", cache);
                 }
             }
-            restrict(self.fd.as_raw_fd()).map_err(|e| anyhow::anyhow!("entering the sandbox: {e}"))?;
+            restrict(self.fd.as_raw_fd(), self.net).map_err(|e| anyhow::anyhow!("entering the sandbox: {e}"))?;
             ACTIVE.store(true, Ordering::Relaxed);
             std::mem::forget(self.held);
             Ok(())
@@ -566,6 +568,7 @@ mod linux {
     pub struct ForChild {
         ruleset: RawFd,
         read: u64,
+        net: bool,
     }
 
     impl ForChild {
@@ -593,7 +596,7 @@ mod linux {
                     }
                 }
             }
-            restrict(self.ruleset)
+            restrict(self.ruleset, self.net)
         }
     }
 
@@ -608,8 +611,8 @@ mod linux {
     }
 
     /// Only system calls, once [`filter`] is built: this also runs between fork and exec.
-    pub fn restrict(ruleset: RawFd) -> std::io::Result<()> {
-        let filter = filter();
+    pub fn restrict(ruleset: RawFd, net: bool) -> std::io::Result<()> {
+        let filter = filter(net);
         let program = libc::sock_fprog { len: filter.len() as u16, filter: filter.as_ptr().cast_mut() };
         // SAFETY: plain system calls, with a program that stays where it is.
         unsafe {
@@ -657,7 +660,9 @@ mod linux {
 
     /// What Landlock does not handle and a call shows by itself:
     /// - a socket that is not a Unix one, since it handles TCP and only that: UDP
-    ///   would go anywhere, netlink shows the machine;
+    ///   would go anywhere, netlink shows the machine. With `net` (a sidecar's
+    ///   command that says so), IPv4 and IPv6 ones too, UDP with them, since
+    ///   a name is looked up over it: TCP is then not handled either;
     /// - changing what a file allows, anywhere, which it says openly it does not stop.
     ///   `chmod` says it worked and does nothing: a program sets a mode on what it just
     ///   made, and there the umask already made it private. What it says of `chown` and
@@ -668,9 +673,9 @@ mod linux {
     ///
     /// Elsewhere there is no filter; [`Statement`] says so.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    fn filter() -> &'static [libc::sock_filter] {
-        static FILTER: std::sync::OnceLock<Vec<libc::sock_filter>> = std::sync::OnceLock::new();
-        FILTER.get_or_init(|| {
+    fn filter(net: bool) -> &'static [libc::sock_filter] {
+        static FILTERS: [std::sync::OnceLock<Vec<libc::sock_filter>>; 2] = [std::sync::OnceLock::new(), std::sync::OnceLock::new()];
+        FILTERS[net as usize].get_or_init(|| {
             use libc::{EPERM, ENOSYS};
             let mut calls: Vec<(libc::c_long, i32)> = vec![
                 (libc::SYS_fchmod, 0),
@@ -704,13 +709,16 @@ mod linux {
             for (call, errno) in calls {
                 f.extend([is(call as u32, 0, 1), fail(errno)]);
             }
+            let families: &[libc::c_int] = if net { &[libc::AF_UNIX, libc::AF_INET, libc::AF_INET6] } else { &[libc::AF_UNIX] };
+            let n = families.len() as u8;
+            f.extend([is(libc::SYS_socket as u32, 1, 0), is(libc::SYS_socketpair as u32, 0, n + 3), load(ARG0_AT)]);
+            for (i, family) in (0..).zip(families) {
+                // Past the other families and the refusal, to the allowing.
+                f.push(is(*family as u32, n - i, 0));
+            }
             f.extend([
-                is(libc::SYS_socket as u32, 1, 0),
-                is(libc::SYS_socketpair as u32, 0, 4),
-                load(ARG0_AT),
-                is(libc::AF_UNIX as u32, 0, 1),
-                allow(),
                 fail(libc::EACCES),
+                allow(),
                 is(libc::SYS_ioctl as u32, 0, 5),
                 load(ARG1_AT),
                 is(libc::TIOCSTI as u32, 2, 0),
@@ -724,7 +732,7 @@ mod linux {
     }
 
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    fn filter() -> &'static [libc::sock_filter] {
+    fn filter(_: bool) -> &'static [libc::sock_filter] {
         &[]
     }
 
@@ -739,10 +747,15 @@ mod linux {
 
         #[test]
         fn the_filter_fits_its_program_and_ends_by_allowing() {
-            let f = filter();
+            for net in [false, true] {
+                let f = filter(net);
+                if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+                    assert!(f.len() < u16::MAX as usize);
+                    assert_eq!(f.last().unwrap().k, libc::SECCOMP_RET_ALLOW);
+                }
+            }
             if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
-                assert!(f.len() < u16::MAX as usize);
-                assert_eq!(f.last().unwrap().k, libc::SECCOMP_RET_ALLOW);
+                assert_eq!(filter(true).len(), filter(false).len() + 2, "IPv4 and IPv6 with net");
             }
         }
     }
