@@ -28,6 +28,7 @@ fn boxed(m: &Make) -> Made {
     let b = FlexBox::new();
     events::clicks(&b, m.slot, m.live);
     events::scrolls(&b, m.slot, m.live);
+    crate::drag::attach(&b, m.slot, m.live);
     Made::container(b)
 }
 

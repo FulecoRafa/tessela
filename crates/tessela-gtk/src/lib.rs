@@ -30,6 +30,7 @@ use std::sync::Arc;
 
 use tessela_host::{Renderer, Surface};
 
+mod drag;
 mod events;
 mod fonts;
 mod images;
@@ -64,6 +65,8 @@ pub struct Shell {
     /// The desktop's color scheme, `"dark"` or `"light"`, as it changes.
     pub scheme: Option<crossbeam_channel::Receiver<String>>,
     pub images: ImageResolver,
+    /// Asks to bring the app's `Window`s up (another launch of it).
+    pub raise: Option<crossbeam_channel::Receiver<()>>,
 }
 
 impl Shell {
@@ -75,6 +78,7 @@ impl Shell {
             dev_placement: false,
             scheme: None,
             images: Arc::new(|_| None),
+            raise: None,
         }
     }
 }

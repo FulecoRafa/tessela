@@ -60,7 +60,8 @@ fn button_prop(button: u32) -> &'static str {
 }
 
 /// `on_press` / `on_release`, in the capture phase: a button's own gesture
-/// claims the press.
+/// claims the press. (`Pill`/`Button` have their own, in `kinds::button`.)
+#[allow(dead_code)]
 pub(crate) fn presses(w: &impl IsA<gtk::Widget>, ui: &Slot, live: &Live) {
     let g = gtk::GestureClick::new();
     g.set_propagation_phase(gtk::PropagationPhase::Capture);

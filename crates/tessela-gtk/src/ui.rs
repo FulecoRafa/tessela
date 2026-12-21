@@ -18,6 +18,7 @@ use crate::events::Live;
 use crate::kinds::{self, Kind, Make, Sync};
 use crate::layout::{self, FlexBox};
 use crate::style::{Decl, Styles, Worn};
+use crate::surfaces::{Win, WinKey};
 
 pub(crate) type Key = (usize, NodeId);
 
@@ -33,21 +34,15 @@ pub(crate) struct Node {
     pointer: bool,
 }
 
-pub(crate) struct Win {
-    pub window: gtk::Window,
-    pub kind: String,
-    pub root: NodeId,
-}
-
 pub(crate) struct Ui {
     pub app_id: String,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    /// Dev placement (`--dev` or `TESSELA_DEV_PLACEMENT`): nothing reserves space.
     pub dev: bool,
     pub slots: Vec<Slot>,
     pub trees: Vec<ViewTree>,
     pub nodes: HashMap<Key, Node>,
     pub parents: HashMap<Key, NodeId>,
-    pub windows: HashMap<usize, Win>,
+    pub windows: HashMap<WinKey, Win>,
     pub styles: Styles,
     pub main: glib::MainLoop,
     started: Instant,
@@ -79,7 +74,7 @@ pub(crate) fn run(shell: Shell, surface: Surface) -> anyhow::Result<()> {
     let n = slots.len();
     let ui = Rc::new(RefCell::new(Ui {
         app_id: shell.app_id.clone(),
-        dev: shell.dev_placement,
+        dev: shell.dev_placement || std::env::var_os("TESSELA_DEV_PLACEMENT").is_some(),
         slots,
         trees: vec![ViewTree::default(); n],
         nodes: HashMap::new(),
@@ -112,6 +107,25 @@ pub(crate) fn run(shell: Shell, surface: Surface) -> anyhow::Result<()> {
         });
     }
 
+    if let Some(raise) = shell.raise {
+        let (tx, rx) = async_channel::unbounded::<()>();
+        std::thread::Builder::new()
+            .name("raise-bridge".into())
+            .spawn(move || {
+                while raise.recv().is_ok() {
+                    if tx.send_blocking(()).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        let ui = ui.clone();
+        glib::spawn_future_local(async move {
+            while rx.recv().await.is_ok() {
+                ui.borrow().raise();
+            }
+        });
+    }
+
     glib::spawn_future_local(async move {
         while let Ok(first) = rx.recv().await {
             let mut batch = vec![first];
@@ -122,6 +136,7 @@ pub(crate) fn run(shell: Shell, surface: Surface) -> anyhow::Result<()> {
             for f in &batch {
                 ui.apply(f);
             }
+            ui.sync_windows();
             ui.styles.flush();
         }
     });
@@ -140,7 +155,6 @@ impl Ui {
             return;
         }
         let mut dirty: Vec<NodeId> = Vec::new();
-        let mut root_changed = false;
         for p in &frame.patches {
             match p {
                 Patch::Create { id, kind, .. } => {
@@ -150,7 +164,7 @@ impl Ui {
                 }
                 Patch::Update { id, .. } => dirty.push(*id),
                 Patch::Children { id, children } => self.set_children(slot, *id, children),
-                Patch::Root { .. } => root_changed = true,
+                Patch::Root { .. } => {}
                 Patch::Remove { ids } => {
                     for id in ids {
                         if let Some(n) = self.nodes.remove(&(slot, *id)) {
@@ -166,11 +180,6 @@ impl Ui {
             if seen.insert(id) {
                 self.sync(slot, id);
             }
-        }
-        let root = self.trees[slot].root();
-        let root_dirty = root.is_some_and(|r| seen.contains(&r));
-        if root_changed || root_dirty {
-            self.sync_window(slot);
         }
         self.frames += 1;
         if self.frames == 1 {
