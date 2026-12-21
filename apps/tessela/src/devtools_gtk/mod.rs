@@ -8,11 +8,13 @@
 //! state. Redrawing never writes the state, so a signal fired while
 //! rebuilding cannot find it borrowed for writing.
 //!
-//! Panels: Elements, Console, Performance. Network and Application are left
-//! to the GPUI window (see the spike doc).
+//! Panels: Elements, Console, Network, Performance, Application, as in the
+//! GPUI window.
 
+mod application;
 mod console;
 mod elements;
+mod network;
 mod perf;
 
 use std::cell::{Cell, RefCell};
@@ -31,13 +33,17 @@ use crate::devtools_model::{self as model, KEEP};
 enum Tab {
     Elements,
     Console,
+    Network,
     Performance,
+    Application,
 }
 
-const TABS: [(Tab, &str); 3] = [
+const TABS: [(Tab, &str); 5] = [
     (Tab::Elements, "Elements"),
     (Tab::Console, "Console"),
+    (Tab::Network, "Network"),
     (Tab::Performance, "Performance"),
+    (Tab::Application, "Application"),
 ];
 
 /// Parts of the window to rebuild.
@@ -47,11 +53,15 @@ mod dirty {
     pub const NODE: u8 = 4;
     pub const CONSOLE: u8 = 8;
     pub const PERF: u8 = 16;
-    pub const ALL: u8 = 31;
+    pub const NET: u8 = 32;
+    pub const APP: u8 = 64;
+    pub const ALL: u8 = 127;
 }
 
 struct Rec {
     seq: u64,
+    /// The channel it came on; the network list mixes three.
+    channel: &'static str,
     v: Value,
 }
 
@@ -68,9 +78,14 @@ struct State {
     seq: u64,
     console: VecDeque<Rec>,
     frames: VecDeque<Rec>,
+    network: VecDeque<Rec>,
+    /// Shared values and desktop topics, from the `state` request.
+    state: Value,
     el: elements::Elements,
     con: console::Console,
+    net: network::Network,
     perf: perf::Perf,
+    app: application::Application,
     /// What the shell currently outlines, to send only changes.
     outlined: Option<(String, u64)>,
     /// Took over the project's highlight since connecting.
@@ -95,7 +110,9 @@ struct Widgets {
     who: gtk::Label,
     el: elements::View,
     con: console::View,
+    net: network::View,
     perf: perf::View,
+    app: application::View,
 }
 
 impl State {
@@ -110,7 +127,11 @@ impl State {
 
     fn push(&mut self, channel: &'static str, v: Value) {
         self.seq += 1;
-        let rec = Rec { seq: self.seq, v };
+        let rec = Rec {
+            seq: self.seq,
+            channel,
+            v,
+        };
         let list = match channel {
             "console" => {
                 self.dirty |= dirty::CONSOLE;
@@ -120,8 +141,10 @@ impl State {
                 self.dirty |= dirty::PERF;
                 &mut self.frames
             }
-            // Network records: no panel here yet.
-            _ => return,
+            _ => {
+                self.dirty |= dirty::NET;
+                &mut self.network
+            }
         };
         list.push_back(rec);
         while list.len() > KEEP {
@@ -135,6 +158,7 @@ impl State {
                 self.connected = Some(name);
                 self.console.clear();
                 self.frames.clear();
+                self.network.clear();
                 self.trees.clear();
                 self.adopted = false;
                 self.outlined = None;
@@ -164,9 +188,14 @@ impl State {
                     self.dirty |= dirty::TREE;
                 }
                 self.overview = v;
-                self.dirty |= dirty::TOP | dirty::PERF;
+                self.dirty |= dirty::TOP | dirty::PERF | dirty::APP;
             }
-            Msg::State(_) => {}
+            Msg::State(v) => {
+                if v != self.state {
+                    self.state = v;
+                    self.dirty |= dirty::APP;
+                }
+            }
             Msg::Tree(surface, v) => {
                 self.el.saw_tree(&surface, &v);
                 self.trees.insert(surface, v);
@@ -195,6 +224,11 @@ impl State {
                         self.push(c, r);
                     }
                 }
+                // Channels arrive one after the other; the network list mixes three.
+                self.network.make_contiguous().sort_by(|a, b| {
+                    let t = |r: &Rec| r.v["t"].as_f64().unwrap_or(0.0);
+                    t(a).total_cmp(&t(b))
+                });
             }
             Msg::Record(channel, r) => match model::channel_name(&channel) {
                 Some("picks") => self.picked(&r),
@@ -232,6 +266,10 @@ impl State {
                     Ok(path) => (format!("captured {surface}: {path}"), false),
                     Err(e) => (format!("capture {surface}: {e}"), true),
                 });
+                if let Ok(path) = r {
+                    self.app.shot = Some((surface, path));
+                    self.dirty |= dirty::APP;
+                }
                 self.dirty |= dirty::TOP;
             }
         }
@@ -316,7 +354,9 @@ impl Dt {
         let visible = match self.st.borrow().tab {
             Tab::Elements => dirty::TREE | dirty::NODE,
             Tab::Console => dirty::CONSOLE,
+            Tab::Network => dirty::NET,
             Tab::Performance => dirty::PERF,
+            Tab::Application => dirty::APP,
         } | dirty::TOP;
         let now = {
             let mut st = self.st.borrow_mut();
@@ -328,6 +368,9 @@ impl Dt {
             }
             if now & dirty::CONSOLE != 0 {
                 st.con_filter();
+            }
+            if now & dirty::NET != 0 {
+                st.net_filter();
             }
             now
         };
@@ -344,8 +387,14 @@ impl Dt {
         if now & dirty::CONSOLE != 0 {
             self.w.con.draw(&st);
         }
+        if now & dirty::NET != 0 {
+            self.w.net.draw(&st);
+        }
         if now & dirty::PERF != 0 {
             self.w.perf.draw(&st);
+        }
+        if now & dirty::APP != 0 {
+            self.w.app.draw(&st);
         }
     }
 
@@ -360,7 +409,9 @@ impl Dt {
         let name = match st.tab {
             Tab::Elements => "elements",
             Tab::Console => "console",
+            Tab::Network => "network",
             Tab::Performance => "performance",
+            Tab::Application => "application",
         };
         self.w.stack.set_visible_child_name(name);
         match &st.status {
@@ -416,8 +467,7 @@ fn build(me: &Weak<Dt>, project: Option<&str>) -> Widgets {
                     st.set_tab(tab);
                     st.dirty |= match tab {
                         Tab::Elements => dirty::TREE | dirty::NODE,
-                        Tab::Console => 0,
-                        Tab::Performance => 0,
+                        _ => 0,
                     };
                 });
             }
@@ -456,12 +506,16 @@ fn build(me: &Weak<Dt>, project: Option<&str>) -> Widgets {
 
     let el = elements::View::new(me);
     let con = console::View::new(me);
+    let net = network::View::new(me);
     let perf = perf::View::new(me);
+    let app = application::View::new(me);
     let stack = gtk::Stack::new();
     stack.set_vexpand(true);
     stack.add_named(&el.root, Some("elements"));
     stack.add_named(&con.root, Some("console"));
+    stack.add_named(&net.root, Some("network"));
     stack.add_named(&perf.root, Some("performance"));
+    stack.add_named(&app.root, Some("application"));
 
     let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
     body.append(&top);
@@ -476,7 +530,9 @@ fn build(me: &Weak<Dt>, project: Option<&str>) -> Widgets {
         who,
         el,
         con,
+        net,
         perf,
+        app,
     }
 }
 
@@ -523,6 +579,34 @@ window.devtools { background: #202124; color: #e8eaed; font-size: 9pt; }
 .devtools .link { color: #5db0d7; }
 .devtools .link:hover { text-decoration: underline; }
 .devtools entry { background: #35363a; color: #e8eaed; min-height: 22px; }
+.devtools .net-header { min-height: 22px; padding: 0 8px; background: #292a2d; color: #9aa0a6;
+  font-size: 8pt; border-bottom: 1px solid #3c4043; }
+.devtools .net-row { min-height: 20px; padding: 0 8px; border-bottom: 1px solid alpha(#3c4043, 0.5); }
+.devtools .net-row.error { background: #3c2626; }
+.devtools .net-row.selected { background: #1f3a5f; }
+.devtools .kind.call { color: #8ab4f8; }
+.devtools .kind.event { color: #c58af9; }
+.devtools .kind.signal { color: #81c995; }
+.devtools .kind.other { color: #9aa0a6; }
+.devtools .bar-track { background: #35363a; border-radius: 2px; min-height: 8px; }
+.devtools .bar-fill { border-radius: 2px; min-height: 8px; min-width: 1px; background: #9aa0a6; }
+.devtools .bar-fill.call { background: #8ab4f8; }
+.devtools .bar-fill.event { background: #c58af9; }
+.devtools .bar-fill.signal { background: #81c995; }
+.devtools .bar-fill.slow { background: #fdd663; }
+.devtools .kv { padding: 4px 8px; }
+.devtools .nav { background: #292a2d; border-right: 1px solid #3c4043; padding: 4px 0; min-width: 180px; }
+.devtools button.nav-item { background: none; border: none; box-shadow: none; border-radius: 0;
+  color: #9aa0a6; padding: 2px 12px; min-height: 22px; }
+.devtools button.nav-item label { font-weight: normal; }
+.devtools button.nav-item:hover { background: #2f3236; }
+.devtools button.nav-item.on { background: #1f3a5f; color: #e8eaed; }
+.devtools .key-row { min-height: 22px; padding: 0 8px; border-bottom: 1px solid alpha(#3c4043, 0.5); }
+.devtools .key-row.selected { background: #1f3a5f; }
+.devtools .win-row { min-height: 26px; padding: 0 8px; border-bottom: 1px solid alpha(#3c4043, 0.5); }
+.devtools .hint { color: #6e7378; font-size: 8pt; }
+.devtools .pid.ok { color: #81c995; }
+.devtools .pid.error { color: #f28b82; }
 .devtools paned > separator { background: #3c4043; min-width: 5px; }
 ";
 
@@ -719,9 +803,13 @@ pub fn run(project: Option<String>) -> anyhow::Result<()> {
             seq: 0,
             console: VecDeque::new(),
             frames: VecDeque::new(),
+            network: VecDeque::new(),
+            state: Value::Null,
             el: elements::Elements::default(),
             con: console::Console::default(),
+            net: network::Network::default(),
             perf: perf::Perf::default(),
+            app: application::Application::default(),
             outlined: None,
             adopted: false,
             dirty: dirty::ALL,

@@ -26,8 +26,6 @@ pub enum Msg {
     Connected(String),
     Disconnected(String),
     Overview(Value),
-    /// Only the GPUI window's Application panel shows it.
-    #[cfg_attr(not(feature = "gpui"), allow(dead_code))]
     State(Value),
     Tree(String, Value),
     Node(Value),
@@ -47,8 +45,6 @@ pub enum Cmd {
     Tree(String),
     /// Follow this node's details (path, drawn bounds).
     Node(Option<(String, u64)>),
-    /// Only the GPUI window's Application panel asks for it.
-    #[cfg_attr(not(feature = "gpui"), allow(dead_code))]
     Shot(String),
 }
 

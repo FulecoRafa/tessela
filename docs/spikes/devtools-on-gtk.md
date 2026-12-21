@@ -98,32 +98,28 @@ Os arquivos de tipos e o `surfaces.rs` (frente E) não foram tocados.
 | **Elements** | árvore com expandir e recolher, busca (Enter vai ao próximo achado), seleção, hover que contorna, botão de seleção, abas por superfície (mostra "hidden"), painel do nó (título, caminho clicável, handlers com "▶ Invoke" e payload JSON, props, limites desenhados, filhos) | igual |
 | **Console** | limpar, filtro de texto, níveis com contagem, fonte (todas, host ou uma superfície), cauda seguida, marcas ✖▲ℹ·, `at` | igual |
 | **Performance** | pausar e limpar, cartões por superfície, gráfico dos últimos 180 frames (escala no p90, linha de 16,7 ms, barras sem patch esmaecidas, topo vermelho fora da escala), detalhe do frame (mudanças +/-) ou lista das renders recentes | igual; clicar na barra seleciona o frame |
-| Network | tráfego dos módulos, filtros, divisória, detalhe da requisição/resposta | **falta** |
-| Application | estado, capturas de tela (`Cmd::Shot`), ações | **falta** |
-
-As mensagens dos canais de rede e de estado chegam ao GTK e são descartadas.
-`Msg::State` e `Cmd::Shot` só são usados pelo GPUI (estão marcados com
-`allow(dead_code)` num build sem `gpui`).
+| **Network** | limpar, filtro de texto, tipos (call, signal, callback, finished, event), contagem e tamanho, colunas com barra de duração (amarela acima de 16 ms), clicar seleciona e mostra o detalhe ao lado (geral, argumentos e resultado, payload ou detalhe) | igual |
+| **Application** | navegação Shared state, Desktop topics, Windows, Plugins; editar um valor compartilhado (JSON, Enter aplica, chave nova), tópicos só leitura, janelas com camada, âncoras, tamanho, margem, flags e "◉ Capture" (mostra a captura), plugins com pid e reinícios | igual |
 
 ### Como a janela GTK é feita
 
 - O estado fica num `RefCell<State>`. Cada mudança marca bits de sujeira
-  (TOP, TREE, NODE, CONSOLE, PERF), e um `idle` redesenha só as partes sujas
+  (TOP, TREE, NODE, CONSOLE, PERF, NET, APP), e um `idle` redesenha só as partes sujas
   da aba visível.
 - Os handlers de sinal passam por `with(&Weak<Dt>, f)`. Se o estado estiver
   emprestado (o GTK emite eventos de cruzamento quando um filho é
   desparentado no meio do redesenho), a mudança é adiada para um
   `idle_add_local_once`, em vez de entrar em pânico com `BorrowMutError`.
-- As listas (árvore e console) são `ListView` sobre um `StringList` de ids.
+- As listas (árvore, console e rede) são `ListView` sobre um `StringList` de ids.
   `sync_ids` aplica a diferença: tira do começo os registros que caíram e
   emenda no meio entre prefixo e sufixo comuns. Assim a rolagem se mantém e
   só as linhas visíveis são religadas.
 - O campo de payload do Invoke é um só `Entry` persistente, para não perder o
-  foco quando a árvore se atualiza.
+  foco quando a árvore se atualiza. O mesmo vale para os dois campos do
+  editor de valores compartilhados, já que o estado chega a cada segundo.
 
 ## O que falta
 
-- **Painéis:** Network e Application.
 - **Seleção:**
   - os eventos de cruzamento ainda chegam aos widgets, então um hover pode
     aparecer durante a seleção;
