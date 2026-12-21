@@ -21,7 +21,7 @@ use tessela_view::styled::{self, Length};
 
 use super::{Kind, Make, Made, Sync};
 use crate::events::{self, Live};
-use crate::motion::{self, Motion, Params, Sample};
+use tessela_view::motion::{self, Motion, Params, Sample};
 use crate::paint::{self, Layers, Paint};
 use crate::props::{f32_of, length_of, str_of};
 use crate::style::{Decl, Worn};

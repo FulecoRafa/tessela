@@ -2,13 +2,13 @@
 //! animate with no guest code running — a `Slider` level that advances by
 //! itself (`rate` from `at`) and an eased, moving wave (`wave`).
 //!
-//! Pure state and arithmetic; the slider asks for frames while [`Sample`]
-//! says so. A copy of the GPUI renderer's `motion.rs`, so both draw the same
-//! level and wave at the same time: one shared copy is a follow-up.
+//! Pure state and arithmetic, shared by the renderers so they draw the same
+//! level and wave at the same time: a renderer asks for frames while
+//! [`Sample`] says so, and only for windows that are open.
 
 use std::time::Duration;
 
-use tessela_view::styled::advanced;
+use crate::styled::advanced;
 
 /// How long a committed level (a seek) wins over a `value` prop that did
 /// not change since: the guest's answer is a service round trip away.

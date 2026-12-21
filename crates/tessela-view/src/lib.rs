@@ -12,6 +12,7 @@
 
 pub mod edit;
 pub mod markdown;
+pub mod motion;
 pub mod patch;
 pub mod rich;
 pub mod styled;

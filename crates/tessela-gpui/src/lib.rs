@@ -14,7 +14,6 @@ mod inspect;
 #[cfg(not(target_os = "linux"))]
 mod layer;
 mod markdown;
-mod motion;
 mod shell;
 mod svg;
 mod tree;

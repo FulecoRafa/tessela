@@ -49,7 +49,7 @@ use crate::inspect::{InspectCommand, InspectControl, Inspector, WindowInfo};
 #[cfg(not(target_os = "linux"))]
 use crate::layer::{self, Layer};
 use crate::markdown;
-use crate::motion::{self, Motion, Params};
+use tessela_view::motion::{self, Motion, Params};
 use crate::svg;
 use crate::tree as tree_el;
 

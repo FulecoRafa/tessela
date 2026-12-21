@@ -38,7 +38,6 @@ mod images;
 mod inspect;
 mod kinds;
 mod layout;
-mod motion;
 mod paint;
 mod props;
 mod style;
