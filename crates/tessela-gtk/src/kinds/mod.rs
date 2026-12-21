@@ -30,10 +30,13 @@ macro_rules! kinds {
 }
 
 kinds!(
-    boxes, text, button, progress, input,
+    boxes, text, button, progress, input, textarea,
     // Not drawn yet: each lowers through its fallback until its KINDS fill.
-    image, ring, slider, popup, textarea, markdown, tree,
+    image, ring, slider, popup, markdown, tree,
 );
+
+/// The text fields `input` and `textarea` draw.
+mod field;
 
 pub(crate) struct Kind {
     /// The node kinds this entry draws.

@@ -95,35 +95,3 @@ pub(crate) fn scrolls(w: &impl IsA<gtk::Widget>, ui: &Slot, live: &Live) {
     });
     w.as_ref().add_controller(c);
 }
-
-/// `on_key` of a text field: the keys it does not edit with. `sent` is the
-/// field's unanswered values (ADR 0025): a key for the guest ends the wait.
-pub(crate) fn keys(entry: &gtk::Entry, ui: &Slot, live: &Live, sent: &Rc<RefCell<Vec<String>>>) {
-    let c = gtk::EventControllerKey::new();
-    c.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let (ui, live, e, sent) = (ui.clone(), live.clone(), entry.clone(), sent.clone());
-    c.connect_key_pressed(move |_, key, _, state| {
-        let name = match key {
-            gdk::Key::Up => "up",
-            gdk::Key::Down => "down",
-            gdk::Key::Tab | gdk::Key::ISO_Left_Tab => "tab",
-            gdk::Key::Escape => "escape",
-            gdk::Key::Page_Up => "pageup",
-            gdk::Key::Page_Down => "pagedown",
-            _ => return glib::Propagation::Proceed,
-        };
-        let name = if state.contains(gdk::ModifierType::SHIFT_MASK) {
-            format!("shift+{name}")
-        } else {
-            name.to_string()
-        };
-        let payload = json!({ "key": name, "value": e.text().as_str() });
-        if send(&ui, &live, "on_key", payload) {
-            sent.borrow_mut().clear();
-            glib::Propagation::Stop
-        } else {
-            glib::Propagation::Proceed
-        }
-    });
-    entry.add_controller(c);
-}
