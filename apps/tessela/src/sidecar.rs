@@ -586,6 +586,16 @@ mod tests {
     }
 
     #[test]
+    fn every_template_is_in_the_kit() {
+        let kit = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages");
+        for t in TEMPLATES {
+            let entry = template_entry(t);
+            let file = kit.join(entry.trim_start_matches("@tessela/"));
+            assert!(file.is_file(), "{t}: no {}", file.display());
+        }
+    }
+
+    #[test]
     fn a_source_names_one_thing_and_what_goes_with_it() {
         let root = Path::new("/apps/gh");
         let load = |toml: &str| -> anyhow::Result<SourceConfig> {
