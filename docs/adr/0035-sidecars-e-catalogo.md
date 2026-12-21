@@ -216,36 +216,112 @@ run = ["gh", "issue", "create", "--web"]
 
 ### Camada 3: o catálogo
 
-O catálogo é um repositório git de sidecars revisados, como o Flathub ou um tap
-do Homebrew. Dele sai um índice assinado com uma entrada por sidecar:
+O catálogo é um repositório de sidecars revisados, como o Flathub ou um tap do
+Homebrew. Para o Tessela, ele é uma pasta ou uma URL HTTPS com três coisas:
+
+- `index.json`, uma entrada por sidecar;
+- `index.json.minisig`, a assinatura do índice pelo minisign;
+- `<id>/<arquivo>`, o manifesto e as imagens de cada um.
 
 ```json
-{ "id": "cli.github.gh", "title": "GitHub CLI", "version": "3",
-  "match": { "path": ["gh"] }, "trust": "trusted",
-  "offers": ["widget: Meus PRs", "intent: Abrir issue"] }
+{ "catalog": 1,
+  "sidecars": [
+    { "id": "cli.github.gh", "title": "GitHub CLI", "version": "3",
+      "match": { "path": "gh" }, "trust": "trusted",
+      "offers": ["widget: Meus PRs", "intent: Abrir issue"],
+      "files": { "tessela.toml": "<sha256>" } } ] }
 ```
+
+Regras de uma entrada:
+
+- **`match`** tem uma chave só: `desktop`, `flatpak` ou `path`.
+  - Num sidecar de `desktop` ou `flatpak`, o id é o mesmo da chave.
+- **`trust`** é `confined` ou `trusted`, nunca `system`.
+- **`files`** traz só o `tessela.toml` e imagens `.svg` ou `.png`, cada um com o seu SHA-256.
+
+Uma entrada que foge disso, ou que repete um id, é descartada e as outras
+continuam valendo. Um índice de formato mais novo (`catalog` > 1) é recusado
+inteiro.
+
+**De onde vêm os catálogos.**
+
+- **Cada catálogo é um arquivo** `tessela/catalogs/<nome>.toml` com `url` e
+  `key` (a chave pública do minisign). Fica nas pastas de dados, a do usuário
+  primeiro, e o primeiro nome achado vale.
+  - O oficial viria instalado pelo sistema.
+  - `tessela catalog add <nome> <url> <chave>` acrescenta um do usuário, e
+    `remove` o tira.
+- **O índice baixado fica em** `~/.cache/tessela/catalogs/<nome>/`.
+  - A assinatura é conferida ao baixar e de novo a cada leitura.
+  - A assinatura é gravada por último: um índice novo sem ela não vale, e o
+    antigo continua.
+  - O provider `registry` baixa de novo os índices com mais de um dia, numa
+    thread. Se falhar, só tenta de novo uma hora depois.
+  - `tessela catalog refresh` baixa na hora.
 
 **Como sugere.**
 
 - **O Tessela baixa o índice inteiro e compara aqui.** A lista do que está
   instalado nunca sai do computador.
-- **As chaves de comparação** são o id AppStream ou do `.desktop`, o id Flatpak e
-  o nome do executável no `PATH`. O Tessela não executa nenhum programa para
-  descobrir o que é (`--version` de tudo no `PATH` seria rodar código qualquer).
-  Um sidecar que depende da versão só a confere depois de instalado.
-- **As sugestões aparecem no Settings**, numa aba "Integrações", e o farol mostra
-  uma linha discreta ao achar um app com sugestão. Nada é instalado sem o usuário
-  pedir. O Tessela observa as pastas de `.desktop` e do `PATH` para notar apps
-  novos.
+- **As chaves de comparação** são o id do `.desktop`, o id Flatpak e o nome do
+  executável no `PATH`. O Tessela não executa nenhum programa para descobrir o
+  que é (`--version` de tudo no `PATH` seria rodar código qualquer). Um sidecar
+  que depende da versão só a confere depois de instalado.
+- **O registro publica o tópico `suggestions`.** Cada item é
+  `{ catalog, id, title, version, match, trust, offers }`, e o tópico é
+  refeito a cada varredura do registro. Uma sugestão sai da lista quando:
+  - o app já tem sidecar, do catálogo ou não, ou já é um app Tessela;
+  - o usuário a dispensou;
+  - outro catálogo já sugeriu o mesmo id;
+  - um sidecar de `command` já usa aquele programa.
 
-**A confiança.**
+  A entrada escondida (`NoDisplay`, `Hidden`) não conta como instalada.
+- **O farol mostra a sugestão como uma linha discreta**, na seção de
+  aplicativos, achada pelo nome do app a que serve:
+  - o texto é "Integração: GitHub CLI", com o que oferece embaixo;
+  - Enter abre `tessela catalog install --wait <id>` num terminal;
+  - Ctrl+D ("não sugerir") a dispensa.
 
-- **O índice é assinado.** Um sidecar instalado guarda o hash do que foi
-  revisado; uma atualização com comandos novos ou pastas novas pede aprovação de
-  novo, como na 0024.
-- **Na instalação, o usuário vê o nível e, se houver, os comandos e as pastas.**
-- **Pode haver mais de um catálogo.** O oficial vem por padrão; outro é
-  acrescentado pelo usuário, com a chave dele.
+  A aba "Integrações" do Settings fica para quando houver Settings.
+- **Nada é instalado sem o usuário pedir.**
+
+**A instalação.**
+
+- **O usuário vê, antes de dizer sim:**
+  - o nível;
+  - os comandos;
+  - as pastas que lê e as que escreve;
+  - os nomes no barramento de sessão;
+  - se usa a rede.
+
+  Tudo isso sai do manifesto baixado, não do que o índice diz.
+- **Sem terminal**, `install` não instala nada, a menos que se passe `--yes`.
+- **Cada arquivo baixado é conferido** com o SHA-256 do índice assinado. Um
+  arquivo trocado depois da revisão é recusado.
+- **O manifesto precisa concordar com a entrada:**
+  - o mesmo id;
+  - o mesmo `match`;
+  - o mesmo nível;
+  - nada de código: nem superfícies, nem plugins, nem provider, nem imports,
+    nem temas;
+  - todo widget usa um modelo.
+- **Ele é posto onde o `tessela wrap` poria**, em
+  `~/.local/share/tessela/apps/<nome>/`.
+  - Ao lado fica `.catalog.json`, com o catálogo, o id, a versão e o hash de
+    cada arquivo.
+  - A troca é atômica: a pasta nova entra e a velha sai.
+  - Uma pasta que já existe sem esse registro, ou com o nome de outro app
+    instalado, é recusada.
+- **Num sidecar confiável, o `trust.run` é revogado** no broker:
+  - na instalação nova;
+  - numa atualização que alcança mais.
+
+  Na primeira vez que ele rodar, a espera lista os comandos de novo. Sem broker
+  para revogar, a instalação para.
+- **`tessela catalog update`** aplica sozinho só as atualizações que não
+  alcançam mais (uma linha mudou, um intervalo mudou). As outras ficam
+  esperando um `install`, que mostra o que é novo. Um sidecar mudado aqui
+  depois de instalado é deixado como está.
 - **Um sidecar do catálogo é de terceiros.** Ele não escreve o nome nem o ícone
   de outro app que não o seu, e o id precisa casar com a chave de comparação.
 
@@ -282,6 +358,12 @@ que outro backend já serve fica com ele.
   Landlock limita os comandos às pastas e à rede declaradas, mas o programa que
   ele chama pode falar com o D-Bus ou com um agente (o chaveiro, o `gpg-agent`) e
   fazer por ali o que quiser. A revisão do catálogo é a defesa principal.
+- **Um índice velho e assinado continua valendo.** O índice não tem data de
+  validade: quem controla o caminho até o catálogo pode servir uma versão
+  antiga, assinada, e segurar um sidecar numa versão com defeito. Uma
+  atualização nunca alcança mais sem o usuário ver.
+- **A chave de um catálogo é do usuário que o acrescentou.** O Tessela confere
+  a assinatura, não quem revisou.
 - **Um app de fora sem Flatpak não é confinado.** O Tessela não monta um sandbox
   para apps gráficos: seria refazer o Flatpak (proxy de D-Bus, GPU, portais).
 
@@ -390,7 +472,38 @@ que outro backend já serve fica com ele.
      nada, como a entrada com `Terminal=true` não oferece intents. O sidecar
      dele serve aos widgets e intents. Conferido em 2026-12-21 no mesmo
      contêiner, com um `xdg-terminal-exec` falso.
-4. **Catálogo.** Índice assinado, comparação local, a aba "Integrações".
+4. **Catálogo.** Índice assinado, comparação local, a aba "Integrações". Feito,
+   como descrito na camada 3:
+   - `tessela catalog` (`apps/tessela/src/catalog.rs`): `add`, `remove`,
+     `refresh`, `install`, `update` e `dismiss`. Sem argumento, lista os
+     catálogos e o que sugerem;
+   - o tópico `suggestions` do registro e a linha de sugestão no farol;
+   - um catálogo de teste em `tools/catalog-test` (`gh`, `btop`, VS Code e
+     Calculadora do GNOME) e um `build.py` que o assina.
+
+   Conferido em 2026-12-21 num contêiner Debian, com o `provider registry` e o
+   core do farol:
+   - Busca e sugestão:
+     - a chave errada foi recusada;
+     - as quatro sugestões apareceram no registro e no farol ("calc" achou a
+       da Calculadora);
+     - o Enter abriu o terminal com a revisão;
+     - o Ctrl+D tirou a do `btop`.
+   - Atualizações:
+     - a versão 2, que só mudou o intervalo, entrou pelo `update` e manteve o
+       `trust.run`;
+     - a 3, que lê `~/src`, esperou um `install`, que marcou o "new:" e
+       revogou o `trust.run`;
+     - um sidecar editado aqui ficou como estava.
+   - Arquivos mexidos depois de assinar:
+     - um manifesto trocado foi recusado;
+     - com um índice trocado, o `refresh` falhou e o antigo continuou.
+
+   Ficou de fora:
+   - a aba "Integrações", que espera o Settings;
+   - observar o `PATH`: um programa novo aparece na próxima varredura do
+     registro;
+   - **onde fica o catálogo oficial e quem o revisa** (Em aberto).
 5. **Portais.** `Settings` e `Access` primeiro.
 6. **SDKs** em JS/TS e C.
 
@@ -446,7 +559,8 @@ O que precisa ser conferido numa sessão Linux de verdade (a VM Lima):
 
 - **Formato exato** dos modelos de widget e das fontes, e como um modelo mostra
   erro e vazio.
-- **Onde fica o catálogo** e quem revisa.
+- **Onde fica o catálogo oficial**, quem revisa e quem guarda a chave. O
+  formato e o código já não dependem disso.
 - **Atualização de um sidecar** quando a saída de um comando muda de formato
   (`gh` com campos novos no `--json`).
 - **macOS.** A camada 1 não tem equivalente direto (`Info.plist`, App Intents).
