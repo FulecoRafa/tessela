@@ -64,9 +64,14 @@ pub fn run() -> anyhow::Result<()> {
         let (data, wake, on_item) = (data.clone(), wake.clone(), spec.on_item.clone());
         svc.method_sync("activate", move |a: Activate| {
             let item = data.get().items.into_iter().nth(a.index).ok_or_else(|| Error::msg(format!("no item {}", a.index)))?;
-            activate(on_item.as_ref(), &item).map_err(Error::msg)?;
-            if item.get("refresh").and_then(Value::as_bool) == Some(true) {
+            // xbar's `refresh=true` alone is an action: it reads the source again.
+            let refreshes = item.get("refresh").and_then(Value::as_bool) == Some(true);
+            let acted = activate(on_item.as_ref(), &item).map_err(Error::msg)?;
+            if refreshes {
                 wake.wake();
+            } else if !acted {
+                // Already written for the person: nothing went wrong, there is just nothing to do.
+                return Err(Error::msg("say: Este item não faz nada ao ser clicado"));
             }
             Ok(Value::Null)
         });
@@ -177,6 +182,8 @@ fn run_command(spec: &Spec) -> Result<(String, &'static str), String> {
     let program = argv.first().ok_or("no command")?;
     let mut cmd = Command::new(program);
     cmd.args(&argv[1..]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // Its name is enough in a widget: the manifest has the whole path.
+    let name = Path::new(program).file_name().map_or(program.as_str().into(), |n| n.to_string_lossy());
     for (k, _) in std::env::vars_os() {
         if k.to_string_lossy().starts_with("TESSELA_") {
             cmd.env_remove(k);
@@ -195,7 +202,7 @@ fn run_command(spec: &Spec) -> Result<(String, &'static str), String> {
             tmp: spec.tmp.clone(),
             net: spec.source.net,
         };
-        let domain = crate::confine::Ruleset::for_command(&rules).map_err(|e| format!("no sandbox for {program}, so it does not run: {e}"))?;
+        let domain = crate::confine::Ruleset::for_command(&rules).map_err(|e| format!("no sandbox for {name}, so it does not run: {e}"))?;
         let child = domain.for_child();
         // SAFETY: prctl and enter are only system calls; nothing else runs
         // before exec. `domain` stays open until the spawn below is over.
@@ -209,7 +216,7 @@ fn run_command(spec: &Spec) -> Result<(String, &'static str), String> {
     };
     #[cfg(not(target_os = "linux"))]
     let how = "unconfined: no sandbox on this system";
-    let mut child = cmd.spawn().map_err(|e| format!("{program}: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| format!("{name}: {e}"))?;
     let mut out = child.stdout.take().ok_or("no output")?;
     let mut err = child.stderr.take().ok_or("no output")?;
     let reading = std::thread::spawn(move || {
@@ -233,10 +240,10 @@ fn run_command(spec: &Spec) -> Result<(String, &'static str), String> {
                 // SAFETY: a signal to the group this child leads.
                 unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
                 let _ = child.wait();
-                return Err(format!("{program} took longer than {}s and was stopped", LIMIT.as_secs()));
+                return Err(format!("{name} took longer than {}s and was stopped", LIMIT.as_secs()));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(e) => return Err(format!("{program}: {e}")),
+            Err(e) => return Err(format!("{name}: {e}")),
         }
     };
     let out = reading.join().unwrap_or_default();
@@ -244,21 +251,24 @@ fn run_command(spec: &Spec) -> Result<(String, &'static str), String> {
     if !exit.success() {
         let last = String::from_utf8_lossy(&err);
         let last = last.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
-        return Err(format!("{program} ended with {exit}{}{last}", if last.is_empty() { "" } else { ": " }));
+        return Err(format!("{name} ended with {exit}{}{last}", if last.is_empty() { "" } else { ": " }));
     }
     Ok((String::from_utf8_lossy(&out).into_owned(), how))
 }
 
 /// A click: the manifest's `on_item`, or else the item's own link.
-fn activate(on_item: Option<&sidecar::OnItem>, item: &Map<String, Value>) -> Result<(), String> {
+/// Whether it did something: an item with neither may still refresh.
+fn activate(on_item: Option<&sidecar::OnItem>, item: &Map<String, Value>) -> Result<bool, String> {
     match on_item {
         Some(sidecar::OnItem { open: Some(template), .. }) => open_url(&sidecar::fill_url(template, item)?),
         Some(sidecar::OnItem { run: Some(argv), .. }) => start(&sidecar::fill_argv(argv, item)?),
         _ => match item.get("href").and_then(Value::as_str) {
             Some(href) if sidecar::is_url(href) => open_url(href),
-            _ => Err("this item does nothing when clicked".into()),
+            Some(href) => Err(format!("'{href}' is not a URL")),
+            None => return Ok(false),
         },
     }
+    .map(|()| true)
 }
 
 fn open_url(url: &str) -> Result<(), String> {
@@ -377,7 +387,7 @@ mod tests {
     #[test]
     fn a_click_does_what_the_manifest_says_or_follows_the_link() {
         let item = json!({ "title": "x" }).as_object().unwrap().clone();
-        assert!(activate(None, &item).is_err(), "no link, no on_item: nothing");
+        assert_eq!(activate(None, &item), Ok(false), "no link, no on_item: nothing (it may still refresh)");
         let item = json!({ "title": "x", "href": "/bin/sh" }).as_object().unwrap().clone();
         assert!(activate(None, &item).is_err(), "a path is not a link");
         let on = sidecar::OnItem { open: Some("https://x/{missing}".into()), run: None };
