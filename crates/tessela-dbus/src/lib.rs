@@ -19,6 +19,7 @@ pub mod network;
 pub mod notifications;
 pub mod origin;
 pub mod p2p;
+pub mod search;
 pub mod upower;
 pub mod value;
 pub mod watcher;
