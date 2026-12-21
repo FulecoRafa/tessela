@@ -1,8 +1,8 @@
 //! Recursive descent for statements, precedence climbing for expressions.
 
-use crate::CompileError;
 use crate::ast::*;
 use crate::lexer::{Part, Tok, Token};
+use crate::{CompileError, MAX_DEPTH};
 
 /// Words that cannot name a variable. `from`, `default` and `to` are only
 /// special where they appear.
@@ -12,7 +12,12 @@ const KEYWORDS: &[&str] = &[
 ];
 
 pub fn parse(toks: Vec<Token>) -> Result<Block, CompileError> {
-    let mut p = Parser { toks, i: 0 };
+    let mut p = Parser {
+        toks,
+        i: 0,
+        depth: 0,
+        peak: 0,
+    };
     let mut stmts = Vec::new();
     p.skip_semis();
     while !p.at_eof() {
@@ -25,6 +30,10 @@ pub fn parse(toks: Vec<Token>) -> Result<Block, CompileError> {
 struct Parser {
     toks: Vec<Token>,
     i: usize,
+    /// The height of the tree above what is being parsed; see `enter`.
+    depth: usize,
+    /// The highest `depth` since the last `mark`.
+    peak: usize,
 }
 
 type R<T> = Result<T, CompileError>;
@@ -44,6 +53,40 @@ impl Parser {
             self.i += 1;
         }
         t
+    }
+
+    /// Go one level deeper, failing past `MAX_DEPTH`: the tree this builds
+    /// is walked recursively, by this parser and by every later pass.
+    fn enter(&mut self) -> R<()> {
+        self.depth += 1;
+        self.peak = self.peak.max(self.depth);
+        if self.depth > MAX_DEPTH {
+            let t = self.peek();
+            return Err(self.err_at(t, format!("nested more than {MAX_DEPTH} levels deep")));
+        }
+        Ok(())
+    }
+
+    fn leave(&mut self) {
+        self.depth -= 1;
+    }
+
+    /// Before an operand that a loop then wraps (`a.b.c`, `a + b + c`): the
+    /// loop builds a tree as tall as the operand plus one per wrap, without
+    /// recursing, so the operand's height must stay counted. `mark`, parse
+    /// the operand, `hold` its height, `enter` once per wrap, then `release`.
+    fn mark(&mut self) -> (usize, usize) {
+        let outer = std::mem::replace(&mut self.peak, self.depth);
+        (self.depth, outer)
+    }
+
+    fn hold(&mut self) {
+        self.depth = self.peak;
+    }
+
+    fn release(&mut self, (depth, outer): (usize, usize)) {
+        self.depth = depth;
+        self.peak = self.peak.max(outer);
     }
 
     fn at_eof(&self) -> bool {
@@ -388,6 +431,7 @@ impl Parser {
 
     /// Statements up to the closing brace; the opening one is consumed.
     fn block_rest(&mut self) -> R<Block> {
+        self.enter()?;
         let mut stmts = Vec::new();
         self.skip_semis();
         while !self.eat_punct("}") {
@@ -398,6 +442,7 @@ impl Parser {
             stmts.push(self.statement()?);
             self.end_statement()?;
         }
+        self.leave();
         Ok(Block { stmts })
     }
 
@@ -407,16 +452,20 @@ impl Parser {
         if self.is_punct("{") {
             self.block()
         } else {
-            Ok(Block {
-                stmts: vec![self.statement()?],
-            })
+            self.enter()?;
+            let stmt = self.statement()?;
+            self.leave();
+            Ok(Block { stmts: vec![stmt] })
         }
     }
 
     // ----------------------------------------------------------- expressions
 
     pub fn expr(&mut self) -> R<Expr> {
-        self.binary(1)
+        self.enter()?;
+        let e = self.binary(1)?;
+        self.leave();
+        Ok(e)
     }
 
     fn binop(&self) -> Option<(&'static str, u8)> {
@@ -443,12 +492,15 @@ impl Parser {
     }
 
     fn binary(&mut self, min: u8) -> R<Expr> {
+        let m = self.mark();
         let mut lhs = self.unary()?;
+        self.hold();
         while let Some((op, prec)) = self.binop() {
             if prec < min {
                 break;
             }
             self.next();
+            self.enter()?;
             let rhs = self.binary(prec + 1)?;
             lhs = Expr {
                 line: lhs.line,
@@ -456,6 +508,7 @@ impl Parser {
                 kind: ExprKind::Binary(op, Box::new(lhs), Box::new(rhs)),
             };
         }
+        self.release(m);
         Ok(lhs)
     }
 
@@ -475,12 +528,18 @@ impl Parser {
                 });
             }
             _ => {
+                let m = self.mark();
                 let p = self.primary()?;
-                return self.postfix(p);
+                self.hold();
+                let e = self.postfix(p)?;
+                self.release(m);
+                return Ok(e);
             }
         };
         self.next();
+        self.enter()?;
         let e = self.unary()?;
+        self.leave();
         Ok(Expr {
             kind: ExprKind::Unary(op, Box::new(e)),
             line: t.line,
@@ -488,6 +547,7 @@ impl Parser {
         })
     }
 
+    /// Wraps `e` once per suffix; see `mark`.
     fn postfix(&mut self, mut e: Expr) -> R<Expr> {
         loop {
             let t = self.peek().clone();
@@ -498,6 +558,7 @@ impl Parser {
             };
             match t.tok {
                 Tok::Punct(p @ ("." | "?.")) => {
+                    self.enter()?;
                     self.next();
                     let n = self.next();
                     let Tok::Ident(name) = n.tok else {
@@ -515,10 +576,12 @@ impl Parser {
                 }
                 _ if t.nl => break,
                 Tok::Punct("!!") => {
+                    self.enter()?;
                     self.next();
                     e = at(ExprKind::NotNull(Box::new(e.clone())));
                 }
                 Tok::Punct("(") => {
+                    self.enter()?;
                     self.next();
                     let args = self.args()?;
                     let block = if self.is_punct("{") && !self.peek().nl {
@@ -534,6 +597,7 @@ impl Parser {
                     });
                 }
                 Tok::Punct("[") => {
+                    self.enter()?;
                     self.next();
                     let idx = self.expr()?;
                     self.expect_punct("]")?;
@@ -541,6 +605,7 @@ impl Parser {
                 }
                 // A trailing lambda after a name: `Column { ... }`.
                 Tok::Punct("{") if matches!(e.kind, ExprKind::Ident(_) | ExprKind::Member { .. }) => {
+                    self.enter()?;
                     self.next();
                     let block = Some(self.lambda_rest()?);
                     e = at(ExprKind::Call {
@@ -626,8 +691,11 @@ impl Parser {
                             let mut p = Parser {
                                 toks: toks.clone(),
                                 i: 0,
+                                depth: self.depth,
+                                peak: self.depth,
                             };
                             let e = p.expr()?;
+                            self.peak = self.peak.max(p.peak);
                             if !p.at_eof() {
                                 let t = p.peek();
                                 return Err(p.err_at(

@@ -25,6 +25,13 @@ mod parser;
 
 use std::fmt;
 
+/// How deep syntax may nest: brackets, blocks, lambdas, chains such as
+/// `a.b.c` or `a + b + c`, templates inside templates. The compiler and the
+/// passes over its tree recurse once per level; past the stack, Rust aborts
+/// the whole process (not a panic), so a hostile file would take the host
+/// down. Real code stays far below this.
+pub const MAX_DEPTH: usize = 200;
+
 /// A compile error at a 1-based line and column of the source.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompileError {
@@ -65,9 +72,25 @@ pub struct Output {
 /// `Text(text = "hi")`).
 pub type Components<'a> = &'a [(&'a str, Option<&'a str>)];
 
+/// The stack the compiler runs on. The deepest file accepted, of any shape,
+/// fits in 4 MiB in a debug build (tests/depth.rs): more than the caller's
+/// thread may have (2 MiB for a spawned one), so compiling gets a thread of
+/// its own. Only the pages used are committed.
+const STACK: usize = 32 << 20;
+
 /// Compile one `.tes` file to an ES module.
 pub fn compile(source: &str, components: Components<'_>) -> Result<Output, CompileError> {
-    let toks = lexer::lex(source)?;
-    let program = parser::parse(toks)?;
-    codegen::generate(&program, components)
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .name("tes-compile".into())
+            .stack_size(STACK)
+            .spawn_scoped(s, || {
+                let toks = lexer::lex(source)?;
+                let program = parser::parse(toks)?;
+                codegen::generate(&program, components)
+            })
+            .map_err(|e| CompileError::new(0, 0, format!("cannot start the compiler: {e}")))?
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
 }
