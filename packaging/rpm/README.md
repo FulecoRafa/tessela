@@ -1,7 +1,14 @@
 # RPM (Fedora)
 
-`tessela.spec` builds the `tessela` runner (package `tessela-cli`, with the
-GPUI renderer) into `/usr/bin/tessela`. It builds offline: the crates come
+`tessela.spec` builds the `tessela` runner (package `tessela-cli`) into
+`/usr/bin/tessela`, in one of two flavors (ADR 0034):
+
+- `tessela`, with the GPUI renderer (the default);
+- `tessela-gtk`, with the GTK 4 renderer: `rpmbuild -ba --with gtk …`. It
+  builds `--no-default-features --features gtk`, so it links no GPUI or wgpu,
+  and needs `gtk4-devel` and `gtk4-layer-shell-devel` to build.
+
+Both own `/usr/bin/tessela` and conflict with each other. It builds offline: the crates come
 from a vendored tarball, not from crates.io.
 
 ## Building

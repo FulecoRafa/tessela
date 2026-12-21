@@ -1,15 +1,24 @@
-# tessela: the runner for tessela projects (`tessela run <dir>`), with the
-# GPUI renderer. Builds offline from two sources made by make-sources.sh:
-# the git tree and every crate in Cargo.lock (cargo vendor).
+# tessela: the runner for tessela projects (`tessela run <dir>`). Builds
+# offline from two sources made by make-sources.sh: the git tree and every
+# crate in Cargo.lock (cargo vendor).
+#
+# Two flavors from the same sources, one per renderer (ADR 0034):
+#   rpmbuild -ba packaging/rpm/tessela.spec               -> tessela (GPUI)
+#   rpmbuild -ba --with gtk packaging/rpm/tessela.spec    -> tessela-gtk (GTK 4)
+# Both install /usr/bin/tessela, so they conflict.
 #
 #   packaging/rpm/make-sources.sh ~/rpmbuild/SOURCES
-#   rpmbuild -ba packaging/rpm/tessela.spec
 
 %bcond check 1
+%bcond gtk 0
 
+%if %{with gtk}
+Name:           tessela-gtk
+%else
 Name:           tessela
+%endif
 Version:        0.1.0
-Release:        1%{?dist}
+Release:        2%{?dist}
 Summary:        Desktop surfaces written as sandboxed TSX/Luau projects
 
 # tessela itself is MIT OR Apache-2.0. The binary statically links the
@@ -47,8 +56,8 @@ License:        (MIT OR Apache-2.0) AND %{shrink:
                 }
 # Provisional: the project has no public home yet (see docs/adr/0008).
 URL:            https://github.com/FulecoRafa/tessela
-Source0:        %{name}-%{version}.tar.xz
-Source1:        %{name}-%{version}-vendor.tar.xz
+Source0:        tessela-%{version}.tar.xz
+Source1:        tessela-%{version}-vendor.tar.xz
 
 ExclusiveArch:  %{rust_arches}
 
@@ -64,7 +73,23 @@ BuildRequires:  pkgconfig(freetype2)
 BuildRequires:  pkgconfig(xcb)
 BuildRequires:  pkgconfig(xkbcommon)
 BuildRequires:  pkgconfig(xkbcommon-x11)
+%if %{with gtk}
+BuildRequires:  pkgconfig(gtk4) >= 4.14
+BuildRequires:  pkgconfig(gtk4-layer-shell-0)
+%endif
 
+%if %{with gtk}
+Conflicts:      tessela
+# GTK 4, gtk4-layer-shell and the libraries they need are linked, so rpm's
+# dependency generator finds them. GTK picks its own renderer (GL or Vulkan)
+# and falls back to software.
+Requires:       fontconfig
+Recommends:     default-fonts-core-sans
+# Accessibility (AT-SPI) and input methods come with GTK; screen readers
+# need the bus.
+Recommends:     at-spi2-core
+%else
+Conflicts:      tessela-gtk
 # Linked libraries (fontconfig, freetype, xcb, xkbcommon) are found by rpm's
 # dependency generator. These are dlopen'd at runtime, so it cannot see them
 # (rpmlint flags them as explicit-lib-dependency; that is expected here):
@@ -79,6 +104,7 @@ Recommends:     mesa-dri-drivers%{?_isa}
 # Something to render text with when a project names no font, or a missing one.
 Requires:       fontconfig
 Recommends:     default-fonts-core-sans
+%endif
 # Optional tools: `tessela run --nested` starts sway; `tessela devtools shot` uses grim.
 Suggests:       sway
 Suggests:       grim
@@ -87,15 +113,27 @@ Suggests:       grim
 tessela runs desktop surfaces (bars, panels, launchers) written as sandboxed
 TSX or Luau projects: a tessela.toml lists the surfaces, their capabilities,
 the services (plugins) the project ships and its theme. `tessela run <dir>`
-renders them as Wayland layer-shell surfaces with GPUI and keeps the plugins
-running.
+renders them as Wayland layer-shell surfaces and keeps the plugins running.
+%if %{with gtk}
+
+This build renders with GTK 4 and gtk4-layer-shell: native accessibility
+(AT-SPI) and input methods. It is the preview of the renderer that will
+become the default; see the tessela package for the GPUI build.
+%else
+
+This build renders with GPUI (wgpu over Vulkan, or GL ES as a fallback).
+%endif
 
 %prep
-%autosetup -n %{name}-%{version} -a1 -p1
+%autosetup -n tessela-%{version} -a1 -p1
 %cargo_prep -v cargo-vendor
 
 %build
+%if %{with gtk}
+%{cargo_build} -p tessela-cli --no-default-features --features gtk
+%else
 %{cargo_build} -p tessela-cli
+%endif
 %{cargo_license_summary}
 %{cargo_license} > LICENSE.dependencies
 %cargo_vendor_manifest
@@ -105,8 +143,8 @@ install -Dpm0755 target/rpm/tessela %{buildroot}%{_bindir}/tessela
 
 %if %{with check}
 %check
-# The whole workspace's tests run headless: the GPUI crate's tests only build
-# views, they open no window, so no Wayland compositor or GPU is needed.
+# The whole workspace's tests run headless: the renderer crates' tests only
+# build views, they open no window, so no Wayland compositor or GPU is needed.
 %{cargo_test} --workspace
 %endif
 
@@ -118,5 +156,8 @@ install -Dpm0755 target/rpm/tessela %{buildroot}%{_bindir}/tessela
 %{_bindir}/tessela
 
 %changelog
+* Mon Dec 21 2026 Fuleco <fuleco.ra.pha@gmail.com> - 0.1.0-2
+- tessela-gtk: the same runner with the GTK 4 renderer (rpmbuild --with gtk)
+
 * Tue Oct 13 2026 Fuleco <fuleco.ra.pha@gmail.com> - 0.1.0-1
 - First package
