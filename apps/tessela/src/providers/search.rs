@@ -162,6 +162,9 @@ pub fn run() -> anyhow::Result<()> {
             async move {
                 system::check("search", "launch".into(), ACTIVATE, ACTIVATE_TITLE).await?;
                 let p = find(&known, &l.provider)?;
+                if p.kind != tessela_dbus::search::Kind::Gnome {
+                    return Err(Error::msg(format!("'{}' cannot open its own search: only GNOME's providers can", p.name)));
+                }
                 backend::launch(p, tessela_dbus::search::terms(&l.text)).await
             }
         });
