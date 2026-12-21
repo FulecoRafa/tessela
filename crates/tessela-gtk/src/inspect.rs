@@ -29,7 +29,14 @@ use tessela_host::inspect::{InspectCommand, InspectControl, Inspector, WindowInf
 use tessela_view::{NodeId, styled};
 
 use crate::props::{anchored, f32_of, sides_of, str_of};
+use crate::surfaces::WinKey;
 use crate::ui::Ui;
+
+/// The kind of the slot's root.
+fn root_kind(ui: &Ui, slot: usize) -> Option<&str> {
+    let tree = ui.trees.get(slot)?;
+    tree.get(tree.root()?).map(|r| r.kind.as_str())
+}
 
 /// Worn by the target node's widget.
 const MARK: &str = "tessela-inspect";
@@ -170,7 +177,7 @@ impl Inspect {
         let target = self.target();
         let found = target.and_then(|(slot, id)| {
             let widget = ui.nodes.get(&(slot, id))?.widget.clone();
-            let window = ui.windows.get(&slot)?.window.clone();
+            let window = ui.windows.get(&WinKey::Surface(slot))?.window.clone();
             Some((slot, id, widget, window))
         });
         let widget = found.as_ref().map(|f| f.2.clone());
@@ -258,8 +265,11 @@ impl Inspect {
 
     /// Give each new window its picker and frame-clock hook.
     fn hook(&mut self, ui: &Ui) {
-        self.hooked.retain(|slot, w| ui.windows.get(slot).is_some_and(|win| &win.window == w));
-        for (&slot, win) in &ui.windows {
+        self.hooked
+            .retain(|&slot, w| ui.windows.get(&WinKey::Surface(slot)).is_some_and(|win| &win.window == w));
+        for (&key, win) in &ui.windows {
+            // A popup's nodes are picked in the surface that holds them.
+            let WinKey::Surface(slot) = key else { continue };
             if self.hooked.contains_key(&slot) {
                 continue;
             }
@@ -295,8 +305,8 @@ impl Inspect {
     fn painted(&mut self, ui: &Ui, slot: usize) {
         if let Some(since) = self.pending.remove(&slot) {
             self.inspector.rendered(slot, false, since.elapsed());
-            if let Some(win) = ui.windows.get(&slot)
-                && win.kind == styled::SURFACE
+            if let Some(win) = ui.windows.get(&WinKey::Surface(slot))
+                && root_kind(ui, slot) == Some(styled::SURFACE)
             {
                 let w = &win.window;
                 self.inspector.drawn(slot, [w.width() as f32, w.height() as f32]);
@@ -448,9 +458,10 @@ fn window_infos(ui: &Ui) -> Vec<WindowInfo> {
     let mut out: Vec<WindowInfo> = ui
         .windows
         .iter()
-        .filter_map(|(&slot, win)| {
-            let r = ui.trees[slot].get(win.root)?;
-            let native = win.kind == styled::WINDOW;
+        .filter_map(|(&key, win)| {
+            let WinKey::Surface(slot) = key else { return None };
+            let r = ui.trees[slot].root().and_then(|id| ui.trees[slot].get(id))?;
+            let native = r.kind == styled::WINDOW;
             let mut info = WindowInfo {
                 slot,
                 popup: None,
