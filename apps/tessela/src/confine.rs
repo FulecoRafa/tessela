@@ -231,6 +231,16 @@ pub struct PluginRules {
     pub gated: PathBuf,
 }
 
+/// What a sidecar's command may reach: see `Ruleset::for_command`.
+#[derive(Debug, Clone)]
+pub struct CommandRules {
+    pub program: PathBuf,
+    pub reads: Vec<PathBuf>,
+    pub writes: Vec<PathBuf>,
+    pub tmp: PathBuf,
+    pub net: bool,
+}
+
 /// The first ABI that shuts what a confined app reaches by a socket's path: the
 /// session bus, the compositor's IPC, other apps' providers. Below it, the app would
 /// be called confined and could ask any of them to act for it.
@@ -262,6 +272,11 @@ pub fn let_run(project: &Project) -> anyhow::Result<()> {
     let decided = serde_json::json!({ "op": "decided", "app": name, "provider": TESSELA, "permission": RUN_UNCONFINED, "scope": scope });
     if broker::request(&decided).is_ok_and(|saved| saved["allow"].is_null()) {
         eprintln!("{name} asks to run without a sandbox, with access to all that is yours. Waiting for an answer, in Settings or by `tessela permissions pending`");
+        for w in &project.widgets {
+            for command in w.commands() {
+                eprintln!("  its widget {} runs: {command}", w.name);
+            }
+        }
     }
     let question = broker::question(name, TESSELA, "run", RUN_UNCONFINED, RUN_TITLE, &scope);
     let verdict = broker::request(&question).map_or(Err(Denial::Broker), |reply| Denial::of_reply(&reply));
@@ -369,9 +384,15 @@ mod linux {
 
     impl Ruleset {
         fn new(abi: u32) -> anyhow::Result<Self> {
+            Self::with_net(abi, false)
+        }
+
+        /// With `net`, TCP is not handled, so it stays open.
+        fn with_net(abi: u32, net: bool) -> anyhow::Result<Self> {
             // Here, since `restrict` may be running where nothing can be built.
             filter();
-            let attr = RulesetAttr { handled_access_fs: fs_rights(abi), handled_access_net: net_rights(abi), scoped: scopes(abi) };
+            let net = if net { 0 } else { net_rights(abi) };
+            let attr = RulesetAttr { handled_access_fs: fs_rights(abi), handled_access_net: net, scoped: scopes(abi) };
             // SAFETY: a valid attribute of the size given.
             let fd = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, &raw const attr, size_of::<RulesetAttr>(), 0) };
             anyhow::ensure!(fd >= 0, "landlock_create_ruleset: {}", Error::last_os_error());
@@ -478,6 +499,38 @@ mod linux {
             std::fs::create_dir_all(&rules.data)?;
             r.allow(&rules.data, WRITE)?;
             r.allow(&rules.gated, READ | MAKE_SOCK | REMOVE_FILE)?;
+            for dev in HARMLESS {
+                r.allow(dev, READ_FILE | WRITE_FILE)?;
+            }
+            Ok(r)
+        }
+
+        /// The domain of a sidecar's `command` source (docs/adr/0035): what a
+        /// program needs to be one, the program, what the manifest says it reads
+        /// and writes, a temporary folder of its own, and TCP only with `net`.
+        /// Not the rest of the home, nor the runtime directory and its sockets.
+        pub fn for_command(command: &CommandRules) -> anyhow::Result<Self> {
+            let abi = available().map_err(anyhow::Error::msg)?;
+            let mut r = Self::with_net(abi, command.net)?;
+            for dir in SYSTEM {
+                r.allow(dir, RUN)?;
+            }
+            for dir in from_environment() {
+                r.allow(dir, RUN)?;
+            }
+            r.allow(found(&command.program), RUN)?;
+            for dir in &command.reads {
+                r.allow(dir, READ)?;
+            }
+            for dir in &command.writes {
+                r.allow(dir, WRITE)?;
+            }
+            std::fs::create_dir_all(&command.tmp)?;
+            r.allow(&command.tmp, WRITE)?;
+            if command.net {
+                // Where /etc/resolv.conf leads under systemd-resolved.
+                r.allow("/run/systemd/resolve", READ)?;
+            }
             for dev in HARMLESS {
                 r.allow(dev, READ_FILE | WRITE_FILE)?;
             }
@@ -709,6 +762,10 @@ mod other {
         }
 
         pub fn for_plugin(_: &PluginRules, _: &Path) -> anyhow::Result<Self> {
+            anyhow::bail!("no sandbox on this platform")
+        }
+
+        pub fn for_command(_: &CommandRules) -> anyhow::Result<Self> {
             anyhow::bail!("no sandbox on this platform")
         }
 

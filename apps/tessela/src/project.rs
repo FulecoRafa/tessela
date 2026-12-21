@@ -57,6 +57,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::Context;
+use crate::sidecar::{OnItem, SourceConfig};
 use serde::Deserialize;
 use tessela::core::Limits;
 use tessela::host::Entry;
@@ -99,6 +100,9 @@ pub struct Project {
     /// own, beside those of the running app.
     #[serde(skip)]
     pub instance: Option<String>,
+    /// Set while running one sidecar widget: what `provider:source` reads.
+    #[serde(skip)]
+    pub source: Option<crate::sidecar::Spec>,
 }
 
 /// How much the system trusts a project (docs/adr/0024). `Confined` is refused
@@ -165,9 +169,63 @@ pub struct SettingsConfig {
 pub struct WidgetConfig {
     pub name: String,
     pub title: String,
-    pub entry: String,
+    /// Its code. A sidecar's widget has none: a `template` of the kit draws
+    /// what its `source` reads (docs/adr/0035, sidecar.rs).
+    #[serde(default)]
+    pub entry: Option<String>,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub template: Option<String>,
+    #[serde(default)]
+    pub source: Option<SourceConfig>,
+    /// What a click on an item does, filled with its fields.
+    #[serde(default)]
+    pub on_item: Option<OnItem>,
+}
+
+impl WidgetConfig {
+    /// Code, or a template and a source, and nothing that runs a program
+    /// unless the app is trusted with it.
+    fn check(&mut self, trust: Trust, root: &Path) -> anyhow::Result<()> {
+        let name = &self.name;
+        anyhow::ensure!(valid_name(name), "widget name '{name}' must be [a-zA-Z0-9_-]");
+        let Some(template) = &self.template else {
+            anyhow::ensure!(
+                self.source.is_none() && self.on_item.is_none(),
+                "widget {name}: source and on_item go with a template"
+            );
+            let entry = self.entry.as_deref().with_context(|| format!("widget {name}: it needs an entry, or a template and a source"))?;
+            anyhow::ensure!(inside_project(entry), "widget {name}: entry must be a path inside the project");
+            return Ok(());
+        };
+        anyhow::ensure!(self.entry.is_none(), "widget {name}: an entry or a template, not both");
+        anyhow::ensure!(
+            crate::sidecar::TEMPLATES.contains(&template.as_str()),
+            "widget {name}: no template '{template}': there are {}",
+            crate::sidecar::TEMPLATES.join(", ")
+        );
+        anyhow::ensure!(self.capabilities.is_empty(), "widget {name}: a template asks for nothing but its source");
+        let source = self.source.as_mut().with_context(|| format!("widget {name}: a template needs a source"))?;
+        source.check(root).with_context(|| format!("widget {name}: source"))?;
+        if let Some(on) = &self.on_item {
+            on.check().with_context(|| format!("widget {name}: on_item"))?;
+        }
+        let runs = source.runs_code() || self.on_item.as_ref().is_some_and(|o| o.run.is_some());
+        anyhow::ensure!(
+            !runs || trust != Trust::Confined,
+            "widget {name} runs a program of yours, so the app must say trust = \"trusted\" and be let run"
+        );
+        Ok(())
+    }
+
+    /// The program this widget runs, as the person who lets the app run
+    /// should see it.
+    pub fn commands(&self) -> Vec<String> {
+        let source = self.source.as_ref().and_then(|s| s.command.as_ref());
+        let on_item = self.on_item.as_ref().and_then(|o| o.run.as_ref());
+        source.into_iter().chain(on_item).map(|argv| argv.join(" ")).collect()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -437,6 +495,7 @@ const CONFINED_MAY_ASK: &[&str] = &[
     "provider:badges",
     "provider:search",
     "provider:secrets",
+    "provider:source",
 ];
 
 /// Whether a capability takes a guest to the service called `service`: by
@@ -561,13 +620,8 @@ impl Project {
                 );
             }
         }
-        for w in &p.widgets {
-            anyhow::ensure!(valid_name(&w.name), "widget name '{}' must be [a-zA-Z0-9_-]", w.name);
-            anyhow::ensure!(
-                inside_project(&w.entry),
-                "widget {}: entry must be a path inside the project",
-                w.name
-            );
+        for w in &mut p.widgets {
+            w.check(p.trust, &root)?;
         }
         for t in &p.settings {
             anyhow::ensure!(inside_project(&t.schema), "settings {}: schema must be a path inside the project", t.title);
@@ -712,6 +766,17 @@ impl Project {
         Ok(())
     }
 
+    /// What an official provider is told: whose it is, and for `source`, what
+    /// the widget reads.
+    fn provider_env(&self, name: &str) -> anyhow::Result<HashMap<String, String>> {
+        let mut env = HashMap::from([("TESSELA_APP".to_string(), self.name.clone())]);
+        if name == "source" {
+            let spec = self.source.as_ref().context("provider:source is a sidecar widget's: its template and source say what it reads")?;
+            env.insert("TESSELA_SOURCE".into(), serde_json::to_string(spec)?);
+        }
+        Ok(env)
+    }
+
     /// Starts the official providers the surfaces ask for, as plugins of this
     /// run (`tessela provider <name>`), unless the project serves them itself.
     pub fn add_providers(&mut self) -> anyhow::Result<()> {
@@ -739,7 +804,7 @@ impl Project {
                 format!("provider-{name}"),
                 PluginConfig {
                     command: vec![exe.clone(), "provider".into(), name.into()],
-                    env: HashMap::from([("TESSELA_APP".to_string(), self.name.clone())]),
+                    env: self.provider_env(name)?,
                     services: vec![name.into()],
                     services_dir: None,
                     sandbox: None,
@@ -806,11 +871,26 @@ impl Project {
     pub fn only_widget(&mut self, name: &str) -> anyhow::Result<()> {
         let at = self.widgets.iter().position(|w| w.name == name);
         let w = at.map(|i| self.widgets.remove(i)).with_context(|| format!("{} offers no widget '{name}'", self.name))?;
+        let (entry, capabilities) = match (&w.template, w.source) {
+            (Some(template), Some(source)) => {
+                self.source = Some(crate::sidecar::Spec {
+                    app: self.name.clone(),
+                    app_id: self.native.as_ref().and_then(|n| n.desktop.clone().or_else(|| n.flatpak.clone())).unwrap_or_else(|| self.desktop_id().to_string()),
+                    title: w.title.clone(),
+                    template: template.clone(),
+                    source,
+                    on_item: w.on_item,
+                    tmp: self.data_dir().join("tmp"),
+                });
+                (crate::sidecar::template_entry(template), vec!["provider:source".to_string()])
+            }
+            _ => (w.entry.unwrap_or_default(), w.capabilities),
+        };
         self.surfaces = BTreeMap::from([(
             w.name.clone(),
             SurfaceConfig {
-                entry: w.entry,
-                capabilities: w.capabilities,
+                entry,
+                capabilities,
                 memory_mb: None,
                 budget_ms: None,
                 calls_per_sec: None,
@@ -1274,6 +1354,42 @@ mod tests {
         assert_eq!(p.trust, Trust::Confined);
         let asked = project("name = \"p\"\n[surfaces.a]\nentry = \"a.tsx\"\ncapabilities = [\"service:audio\"]\n");
         assert!(asked.unwrap_err().to_string().contains("without `trust`"));
+    }
+
+    #[test]
+    fn a_sidecar_widget_is_a_template_and_a_source() {
+        let sidecar = |trust: &str, widget: &str| {
+            project(&format!(
+                "name = \"gh\"\ntrust = \"{trust}\"\n[native]\ncommand = \"gh\"\nterminal = true\n[[widgets]]\nname = \"w\"\ntitle = \"PRs\"\n{widget}\n"
+            ))
+        };
+        let badge = "template = \"count\"\nsource = { badge = true }";
+        sidecar("confined", badge).unwrap();
+        assert!(sidecar("confined", "template = \"pie\"\nsource = { badge = true }").unwrap_err().to_string().contains("no template"));
+        assert!(sidecar("confined", "template = \"count\"").is_err(), "a template needs a source");
+        assert!(sidecar("confined", "entry = \"w.tsx\"\nsource = { badge = true }").is_err());
+        assert!(sidecar("confined", "entry = \"w.tsx\"\ntemplate = \"count\"\nsource = { badge = true }").is_err());
+        assert!(sidecar("confined", &format!("{badge}\ncapabilities = [\"provider:files\"]")).is_err());
+        assert!(sidecar("confined", "title2 = 1").is_err());
+
+        let command = "template = \"list\"\nsource = { command = [\"gh\", \"pr\", \"list\", \"--json\", \"title,url\"], every = \"5m\", net = true }\non_item = { open = \"{url}\" }";
+        assert!(sidecar("confined", command).unwrap_err().to_string().contains("trust"), "a command is a program of the user's");
+        let run = "template = \"list\"\nsource = { badge = true }\non_item = { run = [\"gh\", \"pr\", \"view\", \"{number}\"] }";
+        assert!(sidecar("confined", run).is_err());
+
+        let mut p = sidecar("trusted", command).unwrap();
+        assert_eq!(p.widgets[0].commands(), ["gh pr list --json title,url"]);
+        p.only_widget("w").unwrap();
+        let surface = &p.surfaces["w"];
+        assert_eq!(surface.entry, "@tessela/kit/sidecar/list.tsx");
+        assert_eq!(surface.capabilities, ["provider:source"]);
+        let env = p.provider_env("source").unwrap();
+        let spec: crate::sidecar::Spec = serde_json::from_str(&env["TESSELA_SOURCE"]).unwrap();
+        assert_eq!(spec.app, "gh");
+        assert_eq!(spec.template, "list");
+        assert_eq!(spec.source.every(), Some(Duration::from_secs(300)));
+        assert_eq!(spec.on_item.unwrap().open.as_deref(), Some("{url}"));
+        assert!(spec.tmp.ends_with("gh/tmp"));
     }
 
     #[test]

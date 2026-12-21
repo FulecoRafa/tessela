@@ -51,6 +51,7 @@ mod plugins;
 mod project;
 mod providers;
 mod settings;
+mod sidecar;
 mod widgets;
 mod vault;
 
