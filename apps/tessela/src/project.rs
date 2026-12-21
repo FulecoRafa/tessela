@@ -135,6 +135,14 @@ pub struct IntentConfig {
     pub run: Option<Vec<String>>,
 }
 
+/// `$XDG_DATA_HOME`, or `~/.local/share`.
+pub fn data_home() -> Option<PathBuf> {
+    std::env::var_os("XDG_DATA_HOME")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/share")))
+}
+
 impl IntentConfig {
     /// `open` or `run`, not both, filled only by its own params.
     fn check_action(&self, trust: Trust) -> anyhow::Result<()> {
@@ -936,20 +944,33 @@ impl Project {
         Self::scan().0
     }
 
+    /// `$XDG_DATA_HOME/tessela/apps`: where the user's own go, from the
+    /// catalog or `tessela wrap`.
+    pub fn user_dir() -> Option<PathBuf> {
+        Some(data_home()?.join("tessela/apps"))
+    }
+
+    /// The desktop entry a sidecar is for: its own, or the one its Flatpak
+    /// exports, which has the Flatpak's id.
+    pub fn wrapped_entry(&self) -> Option<&str> {
+        match self.native.as_ref()?.launch() {
+            Launch::Desktop(id) => Some(id.strip_suffix(".desktop").unwrap_or(id)),
+            Launch::Flatpak(id) => Some(id),
+            Launch::Binary(_) | Launch::Command(..) => None,
+        }
+    }
+
     /// [`installed`](Self::installed), and the manifests that would not load.
     /// A process rescans for as long as it lives and each answer may be the
     /// same as the last: a problem is logged when it appears or changes.
     pub fn scan() -> (Vec<Project>, Vec<BrokenManifest>) {
         static TOLD: std::sync::Mutex<Vec<BrokenManifest>> = std::sync::Mutex::new(Vec::new());
         let listed = std::env::var_os("TESSELA_APPS");
-        let data = std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/share")));
-        let bundled = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.parent()?.join("share")));
+        let bundled = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.parent()?.join("share/tessela/apps")));
         let dirs = Self::system_dirs()
             .into_iter()
             .chain(listed.iter().flat_map(std::env::split_paths))
-            .chain([data, bundled].into_iter().flatten().map(|d| d.join("tessela/apps")));
+            .chain([Self::user_dir(), bundled].into_iter().flatten());
         let (apps, broken) = Self::first_with_each_name(dirs);
         for b in to_tell(&mut TOLD.lock().unwrap(), &broken) {
             log::warn!("{}: {}", b.path.display(), b.error);

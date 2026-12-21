@@ -30,7 +30,7 @@ use tessela::desktop::{DesktopEntry, IconTheme, Takes};
 use tessela_service::{Error, Service, Timer, unblock};
 
 use crate::intents;
-use crate::project::{IntentConfig, Launch, Project, valid_name};
+use crate::project::{IntentConfig, Project, valid_name};
 
 const RESCAN: Duration = Duration::from_secs(5);
 
@@ -165,17 +165,7 @@ fn implicit(entry: &DesktopEntry, installed: &[String], icon: &str) -> Vec<Inten
 /// The desktop ids installed apps speak for. A sidecar does not speak for
 /// the entry it is for: it adds to it.
 fn spoken_for(apps: &[Project]) -> Vec<String> {
-    apps.iter().filter(|p| wrapped(p) != Some(p.desktop_id())).map(|p| p.desktop_id().to_string()).collect()
-}
-
-/// The desktop entry a sidecar is for: its own, or the one its Flatpak
-/// exports, which has the Flatpak's id.
-fn wrapped(p: &Project) -> Option<&str> {
-    match p.native.as_ref()?.launch() {
-        Launch::Desktop(id) => Some(id.strip_suffix(".desktop").unwrap_or(id)),
-        Launch::Flatpak(id) => Some(id),
-        Launch::Binary(_) | Launch::Command(..) => None,
-    }
+    apps.iter().filter(|p| p.wrapped_entry() != Some(p.desktop_id())).map(|p| p.desktop_id().to_string()).collect()
 }
 
 fn implicit_all(entries: &[DesktopEntry], installed: &[String], icons: &IconTheme) -> Vec<Intent> {
@@ -267,7 +257,7 @@ fn run_implicit(a: RunArgs) -> Result<(), String> {
         _ => Vec::new(),
     };
     let action = (intent.kind == "action").then_some(intent.name.as_str());
-    if let Some(sidecar) = apps.iter().find(|p| wrapped(p) == Some(entry.id.as_str())) {
+    if let Some(sidecar) = apps.iter().find(|p| p.wrapped_entry() == Some(entry.id.as_str())) {
         log::info!("registry: {} {action:?} on {targets:?}, as {}", entry.id, sidecar.name);
         return open_sidecar(&sidecar.name, action, &targets);
     }
@@ -465,7 +455,7 @@ mod tests {
         let by_entry = load("viewer", "desktop = \"org.example.Viewer.desktop\"");
         let by_flatpak = load("flat", "flatpak = \"org.example.Viewer\"");
         let other = load("gh", "command = \"gh\"");
-        assert_eq!((wrapped(&by_entry), wrapped(&by_flatpak), wrapped(&other)), (Some("org.example.Viewer"), Some("org.example.Viewer"), None));
+        assert_eq!((by_entry.wrapped_entry(), by_flatpak.wrapped_entry(), other.wrapped_entry()), (Some("org.example.Viewer"), Some("org.example.Viewer"), None));
         assert_eq!(spoken_for(&[by_entry, by_flatpak, other]), ["org.example.Viewer"]);
         let e = entry("org.example.Viewer", VIEWER);
         assert_eq!(implicit(&e, &spoken_for(&[load("v2", "desktop = \"org.example.Viewer\"")]), "").len(), 2);
