@@ -49,6 +49,7 @@ use serde_json::{Value, json};
 
 use crate::project::{hidden, BrokenManifest, Project, Trust};
 use crate::settings::{self, Store, Tab};
+use tessela_dbus::origin::Origin;
 
 const MAX_REQUEST: u64 = 64 << 10;
 /// What a client reads of an answer, and what the state may take of that.
@@ -1091,8 +1092,10 @@ fn answer(broker: &Broker, req: &Value, conn: &Arc<UnixStream>) -> anyhow::Resul
         // A native app that connected by itself (docs/adr/0027): it is the
         // installed app whose binary the kernel says it runs, or none.
         "hello" => {
-            let binary = crate::peer::binary(conn).context("cannot tell which binary connected")?;
-            let app = native_app(Project::installed(), &binary)?;
+            let pid = crate::peer::pid(conn).context("cannot tell who connected")?;
+            let binary = crate::peer::exe(pid);
+            let origin = tessela_dbus::origin::of(pid as u32);
+            let app = native_app(Project::installed(), binary.as_deref(), origin.as_ref())?;
             session(broker, conn, app, "peer")?;
             return Ok(None);
         }
@@ -1115,12 +1118,40 @@ fn answer(broker: &Broker, req: &Value, conn: &Arc<UnixStream>) -> anyhow::Resul
 
 /// The installed app that is `binary`. Two that claim one file are refused:
 /// the broker cannot tell which of them is calling.
-fn native_app(installed: Vec<Project>, binary: &Path) -> anyhow::Result<Project> {
-    let mut found: Vec<Project> = installed.into_iter().filter(|p| p.native_binary().as_deref() == Some(binary)).collect();
+/// Which installed app with `[native]` a peer is (docs/adr/0027, 0035).
+///
+/// Its executable first: the code that runs. When no app or more than one has
+/// that binary, the scope `tessela open` put it in says which: a child the
+/// app started (an Electron helper, an interpreter) or one of two apps that
+/// share a binary. Inside a Flatpak neither counts: the path is the
+/// sandbox's, and no installed app is a Flatpak yet.
+fn native_app(installed: Vec<Project>, binary: Option<&Path>, origin: Option<&Origin>) -> anyhow::Result<Project> {
+    if let Some(Origin::Flatpak { app }) = origin {
+        anyhow::bail!("{app} runs in a Flatpak, and no installed app is one");
+    }
+    let scoped = match origin {
+        Some(Origin::Scope { app, launcher: Some(l), .. }) if l == "tessela" => Some(app.as_str()),
+        _ => None,
+    };
+    let (mut by_binary, rest): (Vec<Project>, Vec<Project>) =
+        installed.into_iter().filter(|p| p.native.is_some()).partition(|p| binary.is_some() && p.native_binary().as_deref() == binary);
+    let shown = || binary.map_or("an unknown binary".into(), |b| b.display().to_string());
+    if by_binary.len() == 1 {
+        return Ok(by_binary.remove(0));
+    }
+    let Some(scope) = scoped else {
+        match by_binary.len() {
+            0 => anyhow::bail!("no installed app has [native] binary = \"{}\"", shown()),
+            _ => anyhow::bail!("{} and {} both say they are {}", by_binary[0].name, by_binary[1].name, shown()),
+        }
+    };
+    // Among those with the binary, if any; else among all.
+    let pool = if by_binary.is_empty() { rest } else { by_binary };
+    let mut found: Vec<Project> = pool.into_iter().filter(|p| p.desktop_id() == scope).collect();
     match found.len() {
-        0 => anyhow::bail!("no installed app has [native] binary = \"{}\"", binary.display()),
         1 => Ok(found.remove(0)),
-        _ => anyhow::bail!("{} and {} both say they are {}", found[0].name, found[1].name, binary.display()),
+        0 => anyhow::bail!("{} runs in the scope of {scope}, which is no installed app with that binary", shown()),
+        _ => anyhow::bail!("{} and {} both are {scope}", found[0].name, found[1].name),
     }
 }
 
@@ -2295,11 +2326,47 @@ mod tests {
     fn a_native_app_is_the_one_whose_binary_connected() {
         let dir = self::dir("native-which");
         let exe = std::env::current_exe().unwrap().canonicalize().unwrap();
-        assert_eq!(native_app(vec![native(&dir, "a")], &exe).unwrap().name, "a");
-        let both = native_app(vec![native(&dir, "a"), native(&dir, "b")], &exe).unwrap_err().to_string();
+        let exe = Some(exe.as_path());
+        assert_eq!(native_app(vec![native(&dir, "a")], exe, None).unwrap().name, "a");
+        let both = native_app(vec![native(&dir, "a"), native(&dir, "b")], exe, None).unwrap_err().to_string();
         assert!(both.contains("both say they are"), "{both}");
-        let none = native_app(vec![], &exe).unwrap_err().to_string();
+        let none = native_app(vec![], exe, None).unwrap_err().to_string();
         assert!(none.contains("no installed app"), "{none}");
+    }
+
+    fn scope(app: &str, launcher: &str) -> Origin {
+        tessela_dbus::origin::parse_unit(&format!("app-{launcher}-{}-7.scope", tessela_dbus::origin::escape(app))).unwrap()
+    }
+
+    #[test]
+    fn the_scope_tessela_open_made_says_which_app_when_the_binary_cannot() {
+        let dir = self::dir("native-scope");
+        let exe = std::env::current_exe().unwrap().canonicalize().unwrap();
+        let exe = Some(exe.as_path());
+        let apps = || vec![native(&dir, "a"), native(&dir, "b")];
+        // Two apps share the binary: the scope picks one.
+        assert_eq!(native_app(apps(), exe, Some(&scope("b", "tessela"))).unwrap().name, "b");
+        // A child with a binary of its own (an Electron helper) is its app's.
+        let helper = Path::new("/usr/lib/electron/chrome-sandbox");
+        assert_eq!(native_app(apps(), Some(helper), Some(&scope("a", "tessela"))).unwrap().name, "a");
+        // Only a scope tessela made: one GNOME made names a desktop app.
+        let gnome = native_app(apps(), Some(helper), Some(&scope("a", "gnome"))).unwrap_err().to_string();
+        assert!(gnome.contains("no installed app"), "{gnome}");
+        // A scope of no installed app.
+        let other = native_app(apps(), exe, Some(&scope("c", "tessela"))).unwrap_err().to_string();
+        assert!(other.contains("in the scope of c"), "{other}");
+        // The binary, when it names one app, wins over the scope: that is the
+        // code running.
+        assert_eq!(native_app(vec![native(&dir, "a")], exe, Some(&scope("b", "tessela"))).unwrap().name, "a");
+    }
+
+    #[test]
+    fn a_flatpak_is_no_native_app_whatever_its_path() {
+        let dir = self::dir("native-flatpak");
+        let exe = std::env::current_exe().unwrap().canonicalize().unwrap();
+        let flatpak = Origin::Flatpak { app: "org.x.Y".into() };
+        let e = native_app(vec![native(&dir, "a")], Some(&exe), Some(&flatpak)).unwrap_err().to_string();
+        assert!(e.contains("Flatpak"), "{e}");
     }
 
     #[test]

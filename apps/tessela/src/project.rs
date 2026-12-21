@@ -708,6 +708,12 @@ impl Project {
         self.native.as_ref()?.binary.canonicalize().ok()
     }
 
+    /// The id the desktop knows this app by: `id`, or else its name (both
+    /// valid desktop app ids). The scope `tessela open` puts it in carries it.
+    pub fn desktop_id(&self) -> &str {
+        self.id.as_deref().unwrap_or(&self.name)
+    }
+
     /// Replaces the surfaces with this one widget, for `--widget`.
     pub fn only_widget(&mut self, name: &str) -> anyhow::Result<()> {
         let at = self.widgets.iter().position(|w| w.name == name);

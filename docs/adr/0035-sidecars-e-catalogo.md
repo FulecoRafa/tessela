@@ -1,6 +1,7 @@
 # 0035 — Apps de fora: o que o desktop já publica, sidecars e um catálogo
 
-Estado: proposta. Nada foi implementado. O que se diz aqui sobre systemd, Flatpak,
+Estado: proposta. A fase 1 (identidade) está implementada e foi conferida numa VM
+Fedora 44 em 2026-12-21. O resto do que se diz aqui sobre systemd, Flatpak,
 xdg-desktop-portal e os protocolos D-Bus vem da documentação deles e precisa ser
 conferido no Linux (veja [Validação](#validação)).
 
@@ -78,11 +79,21 @@ o Electron roda em vários processos, um Flatpak roda dentro do bwrap e um
 AppImage é montado num caminho novo a cada execução.
 
 - **`tessela open` inicia o app num escopo** do systemd de usuário chamado
-  `app-tessela-<id>-<n>.scope`, a convenção freedesktop para apps lançados por um
-  ambiente de desktop. Os filhos do app herdam o escopo.
-- **O broker e o bridge identificam um pid pelo cgroup** (`/proc/<pid>/cgroup`).
-  Um pid num escopo `app-*-<id>-*.scope` é do app `<id>`, venha de quem lançou
-  (o Tessela, o GNOME, o KDE).
+  `app-tessela-<id>-<pid>.scope`, a convenção freedesktop para apps lançados por
+  um ambiente de desktop (`StartTransientUnit` com `PIDs` e
+  `CollectMode=inactive-or-failed`; o comando espera o `JobRemoved` antes do
+  `exec`). `<id>` é o `id` do manifesto, ou o nome, com os hífens escapados
+  (`\x2d`), como o systemd escapa. Os filhos do app herdam o escopo.
+- **O broker e o bridge identificam um pid pelo cgroup** (`/proc/<pid>/cgroup`,
+  a linha `0::` do cgroup v2). Um pid num escopo `app-[<lançador>-]<id>-<aleatório>.scope`
+  ou num serviço `app-[<lançador>-]<id>[@<aleatório>].service` é do app `<id>`,
+  venha de quem lançou (o Tessela, o GNOME, o KDE). A parte aleatória não tem
+  ponto, o que separa `app-gnome-org.x.Y.scope` (inválido) de um app `gnome`.
+  - O bridge chama esse processo de `desktop:<id>` (e o de um Flatpak de
+    `flatpak:<id>`).
+  - O broker só aceita como app nativo instalado o escopo de lançador
+    `tessela`, e só quando o executável não decide sozinho
+    ([0027](0027-apps-externos.md)).
 - **Um processo de Flatpak é identificado por `/proc/<pid>/root/.flatpak-info`**,
   como os portais fazem. Isso o processo não consegue falsificar de dentro do
   sandbox.
@@ -289,7 +300,7 @@ que outro backend já serve fica com ele.
 ## Fases
 
 1. **Identidade.** `tessela open` num escopo; broker e bridge identificam por
-   cgroup e por `.flatpak-info`.
+   cgroup e por `.flatpak-info`. Feita: `tessela_dbus::origin`.
 2. **Camada 1.** Ações, tipos e esquemas como intents; LauncherEntry; provedores
    de busca no farol.
 3. **Sidecars.** `[native] desktop`, `flatpak` e `command`; os modelos; as fontes
@@ -303,11 +314,17 @@ que outro backend já serve fica com ele.
 
 O que precisa ser conferido numa sessão Linux de verdade (a VM Lima):
 
-- que o systemd de usuário aceita o escopo criado pelo `tessela open` e que os
-  filhos de um app Electron ficam nele;
+- ~~que o systemd de usuário aceita o escopo criado pelo `tessela open`~~:
+  conferido em 2026-12-21 (Fedora 44, systemd de usuário numa sessão
+  `limactl shell`). O escopo nasce em `app.slice`, o pid é o mesmo depois do
+  `exec`, um filho com outro executável é reconhecido pelo escopo, e a unidade
+  some quando o app sai. Falta ver um app Electron de verdade;
+- ~~a leitura de `.flatpak-info` por `/proc/<pid>/root` sem privilégio~~:
+  conferida com um sandbox do bubblewrap que monta o arquivo em `/`, como o
+  Flatpak faz (o broker recusa o processo como app nativo, o bridge o chama de
+  `flatpak:<id>`). Falta um Flatpak de verdade;
 - que o GNOME e o KDE nomeiam os escopos dos apps que lançam como esta ADR
   supõe, e a mesma coisa para o niri, que lança pelo próprio `spawn`;
-- a leitura de `.flatpak-info` por `/proc/<pid>/root` sem privilégio;
 - que o `xdg-desktop-portal` aceita um backend instalado em
   `~/.local/share/xdg-desktop-portal/portals/` ou se exige a pasta do sistema;
 - quais apps de fato publicam o LauncherEntry fora do Unity e do KDE.

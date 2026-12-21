@@ -2,8 +2,10 @@
 
 Estado: aceita, implementada no broker, no `tessela open` e no SDK Rust
 (`tessela_service::platform`). A identidade pelo par foi testada no macOS
-(`LOCAL_PEERPID` e `proc_pidpath`). **No Linux (`SO_PEERCRED` e `/proc/<pid>/exe`)
-ela compila, mas não foi verificada:** a máquina de teste estava fora do ar.
+(`LOCAL_PEERPID` e `proc_pidpath`) e, em 2026-12-21, no Linux, numa VM Fedora 44
+(`SO_PEERCRED` e `/proc/<pid>/exe`), junto com o escopo do systemd que a
+[0035](0035-sidecars-e-catalogo.md#identidade-o-escopo-do-systemd-e-o-flatpak-info)
+acrescentou.
 
 Complementa as ADRs [0022](0022-sdk-rust-e-servicos-num-processo.md) e
 [0024](0024-ecossistema-broker-e-confinamento.md).
@@ -104,9 +106,13 @@ que disser.
 2. Abre uma conexão com o broker e pede `adopt`.
 3. O broker só aceita `adopt` de uma conexão cujo par é o próprio binário do
    `tessela`, verificado pelas credenciais do par, como abaixo.
-4. O comando tira o `FD_CLOEXEC` do descritor e faz `exec` do `binary`, com
+4. O comando se põe num escopo novo do systemd de usuário,
+   `app-tessela-<id>-<pid>.scope` (a [0035](0035-sidecars-e-catalogo.md)), e
+   espera o systemd confirmar. `<id>` é o `id` do manifesto, ou o nome. Sem
+   systemd, ou se ele não responder em 3 s, segue sem escopo.
+5. O comando tira o `FD_CLOEXEC` do descritor e faz `exec` do `binary`, com
    `TESSELA_BROKER_FD=<fd>:<pid>`.
-5. O pid acompanha o descritor porque `exec` mantém o pid. Um filho do app vê a
+6. O pid acompanha o descritor porque `exec` mantém o pid. Um filho do app vê a
    variável, mas não o descritor, e o SDK o ignora.
 
 **2. Iniciado sozinho: `hello`.**
@@ -126,6 +132,19 @@ esse arquivo:
 - se nenhum for, recusa;
 - se dois disserem que são o mesmo binário, recusa os dois, porque não há como
   saber qual deles chama.
+
+No Linux, antes disso, o broker lê a origem do pid
+([0035](0035-sidecars-e-catalogo.md#identidade-o-escopo-do-systemd-e-o-flatpak-info)):
+
+- um processo dentro de um Flatpak nunca é um app nativo, qualquer que seja o
+  caminho do executável, que é o do sandbox;
+- quando o executável não aponta um app só (nenhum, ou dois com o mesmo
+  binário), o escopo `app-tessela-<id>-*.scope` em que o `tessela open` o pôs
+  decide: é o app instalado com esse id, entre os que têm o binário, se algum
+  tiver. Assim um filho do app com outro executável (um auxiliar do Electron,
+  um interpretador) é do app. Só conta o escopo cujo lançador é `tessela`;
+- quando o executável aponta um app só, vale o executável, mesmo que o escopo
+  diga outro: é o código que roda.
 
 Nenhum campo do pedido entra nessa conta.
 
@@ -197,6 +216,8 @@ fora de um sandbox.**
   a um filho, ou que faz `exec` de outro binário, continua com a conexão.
 - Um processo qualquer do usuário pode executar o binário do Fuchico com um
   argumento seu e falar por ele.
+- Um processo qualquer do usuário pode criar um escopo `app-tessela-<id>-*`
+  (`systemd-run --user --scope`) e entrar nele.
 
 O broker sabe com que app instalado está falando, e o rastro diz isso. Não
 impede que um processo confiável se passe por outro. A 0024 já dizia o mesmo
