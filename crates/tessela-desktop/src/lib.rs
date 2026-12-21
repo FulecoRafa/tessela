@@ -29,8 +29,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub use apps::{
-    Apps, DesktopAction, DesktopEntry, Takes, application_path, exec_argv, file_url, icon_url,
-    launch_entry, locales, lookup, parse_entry, parse_entry_in, scan, spawn, url_path,
+    Apps, DesktopAction, DesktopEntry, Takes, application_path, exec_argv, file_url, find_program,
+    icon_url, in_terminal, launch_entry, locales, lookup, parse_entry, parse_entry_in, scan, spawn, url_path,
 };
 pub use context::Context;
 pub use hypr::{Hypr, Hyprland};

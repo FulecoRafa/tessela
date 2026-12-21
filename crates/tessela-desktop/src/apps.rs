@@ -611,7 +611,58 @@ pub fn launch_entry(
             Err(e) => log::debug!("apps: {} over D-Bus: {e}", entry.id),
         }
     }
-    spawn(&entry.command(action, targets)?)
+    let argv = entry.command(action, targets)?;
+    spawn(&if entry.terminal { in_terminal(&argv)? } else { argv })
+}
+
+/// Terminals that take a command, and what comes before it, in the order
+/// they are tried when `xdg-terminal-exec` is not installed.
+const TERMINALS: &[(&str, &[&str])] = &[
+    ("ptyxis", &["--"]),
+    ("kgx", &["--"]),
+    ("gnome-terminal", &["--"]),
+    ("konsole", &["-e"]),
+    ("foot", &[]),
+    ("kitty", &[]),
+    ("alacritty", &["-e"]),
+    ("ghostty", &["-e"]),
+    ("wezterm", &["start", "--"]),
+    ("xfce4-terminal", &["-x"]),
+    ("xterm", &["-e"]),
+];
+
+/// `argv` in a terminal: the default one, by the `xdg-terminal-exec`
+/// specification, else the first known that is installed.
+pub fn in_terminal(argv: &[String]) -> Result<Vec<String>, String> {
+    in_terminal_with(argv, |p| find_program(p).is_some())
+}
+
+fn in_terminal_with(argv: &[String], installed: impl Fn(&str) -> bool) -> Result<Vec<String>, String> {
+    let (program, before): (&str, &[&str]) = if installed("xdg-terminal-exec") {
+        ("xdg-terminal-exec", &[])
+    } else {
+        *TERMINALS
+            .iter()
+            .find(|(t, _)| installed(t))
+            .ok_or("it runs in a terminal, and none is installed (xdg-terminal-exec, or one Tessela knows)")?
+    };
+    Ok(std::iter::once(program)
+        .chain(before.iter().copied())
+        .map(String::from)
+        .chain(argv.iter().cloned())
+        .collect())
+}
+
+/// Where `name` is in `PATH`, as an executable file.
+pub fn find_program(name: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    if name.is_empty() || name.contains('/') {
+        return None;
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|d| d.join(name))
+        .find(|p| p.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
 }
 
 /// The object path of an `org.freedesktop.Application`: its bus name with
@@ -797,6 +848,17 @@ impl Module for Apps {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_terminal_takes_the_command_its_own_way() {
+        let argv = vec!["btop".to_string(), "-p".to_string()];
+        let has = |names: &'static [&'static str]| move |p: &str| names.contains(&p);
+        assert_eq!(in_terminal_with(&argv, has(&["xdg-terminal-exec", "kitty"])).unwrap(), ["xdg-terminal-exec", "btop", "-p"]);
+        assert_eq!(in_terminal_with(&argv, has(&["xterm", "ptyxis"])).unwrap(), ["ptyxis", "--", "btop", "-p"]);
+        assert_eq!(in_terminal_with(&argv, has(&["wezterm"])).unwrap(), ["wezterm", "start", "--", "btop", "-p"]);
+        assert_eq!(in_terminal_with(&argv, has(&["foot"])).unwrap(), ["foot", "btop", "-p"]);
+        assert!(in_terminal_with(&argv, has(&[])).unwrap_err().contains("none is installed"));
+    }
 
     #[test]
     fn parses_entries_and_exec() {
