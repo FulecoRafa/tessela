@@ -88,6 +88,14 @@ impl Motion {
         true
     }
 
+    /// The timed redraw claimed last has fired: the next one may be claimed
+    /// whatever the clock says. A timer can fire before `tick_due` on the wall
+    /// clock (glib rounds a delay down to whole milliseconds), and the chain of
+    /// timed redraws would stop there.
+    pub fn tick_fired(&mut self) {
+        self.tick_due = 0.0;
+    }
+
     /// Advance to `now` (ms since the epoch) and say what to draw.
     pub fn step(&mut self, p: &Params, now: f64) -> Sample {
         if self.seen != (p.value, p.at) {
@@ -149,6 +157,18 @@ mod tests {
             wave,
             speed: 7.0,
         }
+    }
+
+    #[test]
+    fn a_fired_timer_frees_the_next_tick_even_if_early() {
+        let p = params(0.5, 0.05, Some(0.0), 0.0);
+        let mut m = Motion::new(&p, 0.0);
+        let delay = Duration::from_secs_f64(1.0 / 30.0);
+        assert!(m.claim_tick(0.0, delay));
+        // glib fires a 33.3 ms timeout after 33 ms: before tick_due.
+        assert!(!m.claim_tick(33.0, delay), "one pending redraw at a time");
+        m.tick_fired();
+        assert!(m.claim_tick(33.0, delay));
     }
 
     #[test]

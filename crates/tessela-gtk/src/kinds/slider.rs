@@ -207,6 +207,9 @@ fn later(st: &Shared, layers: &Layers) {
     };
     let (st, weak) = (st.clone(), layers.downgrade());
     glib::timeout_add_local_once(delay, move || {
+        if let Some((_, motion)) = st.borrow_mut().timed.as_mut() {
+            motion.tick_fired();
+        }
         if let Some(l) = weak.upgrade() {
             advance(&st, &l);
         }
