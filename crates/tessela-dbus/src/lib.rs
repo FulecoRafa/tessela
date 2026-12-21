@@ -12,6 +12,7 @@
 
 pub mod caller;
 pub mod item;
+pub mod launcher_entry;
 pub mod mpris;
 pub mod names;
 pub mod network;
