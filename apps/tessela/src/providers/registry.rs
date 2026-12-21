@@ -18,7 +18,12 @@
 //!   kind    "intent" | "action" | "open-file" { file } | "open-url" { url }
 //!   types   the MIME types (open-file) or URL schemes (open-url) it takes
 //! run { app, name, params, source? }
+//! sidecars: [{ app, entry }]   the desktop entry each sidecar is for
+//! open { app, action? }        an installed app with [native], as `tessela open` starts it
 //! ```
+//!
+//! A launcher that shows desktop entries starts one with a sidecar through
+//! `open`, so that the app runs in its sidecar's scope.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -72,6 +77,36 @@ struct RunArgs {
     params: Value,
     #[serde(default)]
     source: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct OpenArgs {
+    app: String,
+    #[serde(default)]
+    action: Option<String>,
+}
+
+#[derive(Serialize, Clone, PartialEq, Debug)]
+struct Sidecar {
+    app: String,
+    /// Its id, without `.desktop`.
+    entry: String,
+}
+
+fn sidecars(apps: &[Project]) -> Vec<Sidecar> {
+    apps.iter()
+        .filter_map(|p| Some(Sidecar { app: p.name.clone(), entry: p.wrapped_entry()?.to_string() }))
+        .collect()
+}
+
+/// `tessela open` for an installed app with `[native]`.
+fn open(a: OpenArgs) -> Result<(), String> {
+    let apps = Project::installed();
+    let app = apps.iter().find(|p| p.name == a.app).ok_or_else(|| format!("no app named '{}'", a.app))?;
+    if app.native.is_none() {
+        return Err(format!("{} is not a native app: it has no [native]", app.name));
+    }
+    open_sidecar(&app.name, a.action.as_deref(), &[])
 }
 
 fn offered(apps: &[Project]) -> Vec<Intent> {
@@ -276,7 +311,7 @@ fn open_sidecar(app: &str, action: Option<&str>, targets: &[String]) -> Result<(
     }
     command.arg(app).args(targets).stdin(std::process::Stdio::null()).process_group(0);
     let child = command.spawn().map_err(|e| format!("cannot start {app}: {e}"))?;
-    crate::broker::reap(child, "a sidecar opened for an intent");
+    crate::broker::reap(child, "a sidecar the registry opened");
     Ok(())
 }
 
@@ -327,7 +362,9 @@ pub fn run_service() -> anyhow::Result<()> {
     let mut spoken = spoken_for(&apps);
     let topic = svc.topic("intents", all(&apps, &desktop));
     let shown = svc.topic("widgets", widgets(&apps));
+    let cars = svc.topic("sidecars", sidecars(&apps));
     svc.method("run", |a: RunArgs| async move { unblock(move || run(a)).await.map_err(Error::msg) });
+    svc.method("open", |a: OpenArgs| async move { unblock(move || open(a)).await.map_err(Error::msg) });
     svc.run(async move {
         let icons = std::sync::Arc::new(icons);
         loop {
@@ -344,6 +381,7 @@ pub fn run_service() -> anyhow::Result<()> {
             }
             topic.publish(all(&apps, &desktop));
             shown.publish(widgets(&apps));
+            cars.publish(sidecars(&apps));
         }
     })?;
     Ok(())
@@ -456,7 +494,11 @@ mod tests {
         let by_flatpak = load("flat", "flatpak = \"org.example.Viewer\"");
         let other = load("gh", "command = \"gh\"");
         assert_eq!((by_entry.wrapped_entry(), by_flatpak.wrapped_entry(), other.wrapped_entry()), (Some("org.example.Viewer"), Some("org.example.Viewer"), None));
-        assert_eq!(spoken_for(&[by_entry, by_flatpak, other]), ["org.example.Viewer"]);
+        let all = [by_entry, by_flatpak, other];
+        assert_eq!(spoken_for(&all), ["org.example.Viewer"]);
+        let listed = sidecars(&all);
+        let pairs: Vec<(&str, &str)> = listed.iter().map(|s| (s.app.as_str(), s.entry.as_str())).collect();
+        assert_eq!(pairs, [("viewer", "org.example.Viewer"), ("flat", "org.example.Viewer")]);
         let e = entry("org.example.Viewer", VIEWER);
         assert_eq!(implicit(&e, &spoken_for(&[load("v2", "desktop = \"org.example.Viewer\"")]), "").len(), 2);
         std::fs::remove_dir_all(dir).unwrap();
