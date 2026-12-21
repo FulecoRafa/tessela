@@ -134,10 +134,19 @@ permissão e repassam ao bridge.
 
 Quem chama `Notify` ou `RegisterStatusNotifierItem` é um processo qualquer da sessão. O
 nome que ele dá de si (`app_name`) é texto, não identidade. O bridge pergunta ao
-barramento o pid de quem chamou (`GetConnectionUnixProcessID`) e usa o executável dele
-(`/proc/<pid>/exe`), ou o nome único da conexão se não houver pid: o app vira
-`dbus:<executável>`. O broker trata esse nome como um app não instalado, ou seja,
-confinado: pergunta ao usuário e guarda a resposta para aquele executável.
+barramento o pid de quem chamou (`GetConnectionUnixProcessID`) e pergunta ao sistema de
+que app ele é ([0035](0035-sidecars-e-catalogo.md#identidade-o-escopo-do-systemd-e-o-flatpak-info)):
+
+- dentro de um Flatpak (`/proc/<pid>/root/.flatpak-info`), o app vira `flatpak:<id>`;
+- num escopo de app do systemd (`app-<lançador>-<id>-*.scope`, de quem quer que o
+  tenha lançado: GNOME, KDE, `tessela open`), vira `desktop:<id>`;
+- senão, `dbus:<executável>` (`/proc/<pid>/exe`), ou o nome único da conexão se não
+  houver pid.
+
+O broker trata esse nome como um app não instalado, ou seja, confinado: pergunta ao
+usuário e guarda a resposta para aquele nome. Os dois primeiros não mudam quando o app
+se atualiza ou, no caso de um AppImage, é montado noutro caminho. Um escopo
+`app-tessela-<id>` não faz do chamador o app instalado: ele continua `desktop:<id>`.
 
 - `Notify` responde o id na hora (o protocolo não espera) e só então pergunta. Uma
   resposta negativa fecha a notificação com o motivo 4 (`NotificationClosed`), como se o
