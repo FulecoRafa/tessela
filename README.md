@@ -57,17 +57,18 @@ widgets/           widgets da marathon (Luau e TSX)
 Cada [release](https://github.com/FulecoRafa/tessela/releases) traz o
 `tessela` em dois sabores, um por renderer:
 
-- **GPUI** (`tessela-<versão>-linux-<arq>-gpui.tar.gz`), o padrão: precisa de
-  Wayland, Vulkan (ou EGL) e fontconfig;
-- **GTK 4** (`…-gtk.tar.gz`), a prévia do renderer que vai virar o padrão
+- **GTK 4** (`tessela-<versão>-linux-<arq>-gtk.tar.gz`), o padrão
   ([ADR 0034](docs/adr/0034-gtk4-renderer-principal.md)): precisa de GTK ≥ 4.12,
   Pango ≥ 1.56 e gtk4-layer-shell, e traz acessibilidade (AT-SPI) e métodos
-  de entrada.
+  de entrada;
+- **GPUI** (`…-gpui.tar.gz`): precisa de Wayland, Vulkan (ou EGL) e
+  fontconfig. Fica por mais uma versão e depois sai.
 
-No Fedora, `packaging/rpm/tessela.spec` gera os dois pacotes (`--with gtk`
-para o GTK). Do código, `cargo build -p tessela-cli` dá o GPUI;
-`--no-default-features --features gtk` dá o GTK; com `--features gtk` os dois
-entram no binário e `TESSELA_RENDERER=gtk|gpui` escolhe.
+No Fedora, `packaging/rpm/tessela.spec` gera os dois pacotes (`--with gpui`
+para o GPUI). Do código, `cargo build -p tessela-cli` dá o GTK;
+`--no-default-features --features gpui` dá o GPUI; com `--features gpui` os
+dois entram no binário, o GTK é o padrão e `TESSELA_RENDERER=gpui` escolhe o
+GPUI.
 
 ## Montando um app
 

@@ -3,10 +3,12 @@
 `tessela.spec` builds the `tessela` runner (package `tessela-cli`) into
 `/usr/bin/tessela`, in one of two flavors (ADR 0034):
 
-- `tessela`, with the GPUI renderer (the default);
-- `tessela-gtk`, with the GTK 4 renderer: `rpmbuild -ba --with gtk …`. It
-  builds `--no-default-features --features gtk`, so it links no GPUI or wgpu,
-  and needs `gtk4-devel` and `gtk4-layer-shell-devel` to build.
+- `tessela`, with the GTK 4 renderer (the default). It links no GPUI or wgpu,
+  and needs `gtk4-devel` and `gtk4-layer-shell-devel` to build. It replaces
+  the `tessela-gtk` package of 0.1.0-2.
+- `tessela-gpui`, with the GPUI renderer: `rpmbuild -ba --with gpui …`. It
+  builds `--no-default-features --features gpui`. It is kept for one more
+  release.
 
 Both own `/usr/bin/tessela` and conflict with each other. It builds offline: the crates come
 from a vendored tarball, not from crates.io.
@@ -52,10 +54,15 @@ docker run --rm --cpus=3 -v ~/rpmbuild:/root/rpmbuild -v "$PWD/packaging/rpm:/sp
 
 Build: `rust`, `cargo`, `cargo-rpm-macros`, `gcc`, `gcc-c++` (mlua builds
 Luau, rquickjs builds QuickJS), and the `-devel` packages behind
+`pkgconfig(gtk4)`, `pkgconfig(pango)`, `pkgconfig(gtk4-layer-shell-0)`,
 `pkgconfig(fontconfig)`, `pkgconfig(freetype2)`, `pkgconfig(xcb)`,
-`pkgconfig(xkbcommon)`, `pkgconfig(xkbcommon-x11)`.
+`pkgconfig(xkbcommon)` and `pkgconfig(xkbcommon-x11)`. Both flavors need all
+of them: `%check` tests the whole workspace, both renderers included.
 
-Runtime: fontconfig, freetype, libxcb and libxkbcommon are linked, so rpm
+Runtime (GTK): GTK 4, Pango and gtk4-layer-shell are linked, so rpm finds
+them itself; `at-spi2-core` is recommended for screen readers.
+
+Runtime (GPUI): fontconfig, freetype, libxcb and libxkbcommon are linked, so rpm
 finds them itself. These are `dlopen`'d and therefore listed by hand:
 `libwayland-client`, `libwayland-egl`, `vulkan-loader` and `libglvnd-egl`
 (wgpu's GL fallback). A Vulkan driver (`mesa-vulkan-drivers`) is only

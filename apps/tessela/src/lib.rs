@@ -604,11 +604,11 @@ fn run_gpui(
     app.run(shell)
 }
 
-/// The GTK renderer (docs/spikes/gtk4-renderer.md): the renderer of a
-/// build without `gpui`, else picked with `TESSELA_RENDERER=gtk`.
+/// The GTK renderer (docs/adr/0034), the default: GPUI only in a build
+/// without `gtk`, or with both and `TESSELA_RENDERER=gpui`.
 fn gtk_wanted() -> bool {
     cfg!(feature = "gtk")
-        && (!cfg!(feature = "gpui") || std::env::var("TESSELA_RENDERER").as_deref() == Ok("gtk"))
+        && (!cfg!(feature = "gpui") || std::env::var("TESSELA_RENDERER").as_deref() != Ok("gpui"))
 }
 
 #[cfg(feature = "gtk")]

@@ -15,16 +15,13 @@ class Tessela < Formula
   depends_on "pkgconf" => :build
   depends_on "rust" => :build
   depends_on "fontconfig"
-  depends_on "freetype"
-  # From here on, what GPUI dlopen()s at runtime (Homebrew's RPATH finds them).
-  depends_on "libx11"
-  depends_on "libxcb"
-  depends_on "libxkbcommon"
-  # Wayland layer-shell surfaces, prctl, Hyprland/D-Bus desktop modules: the
-  # runner does not build on macOS.
+  # The GTK 4 renderer (the default, docs/adr/0034) and its layer-shell surfaces.
+  depends_on "gtk4"
+  depends_on "gtk4-layer-shell"
+  # prctl and the Hyprland/D-Bus desktop modules: the runner does not build
+  # on macOS.
   depends_on :linux
-  depends_on "mesa"
-  depends_on "vulkan-loader"
+  depends_on "pango"
   depends_on "wayland"
 
   def install

@@ -3,22 +3,23 @@
 # crate in Cargo.lock (cargo vendor).
 #
 # Two flavors from the same sources, one per renderer (ADR 0034):
-#   rpmbuild -ba packaging/rpm/tessela.spec               -> tessela (GPUI)
-#   rpmbuild -ba --with gtk packaging/rpm/tessela.spec    -> tessela-gtk (GTK 4)
-# Both install /usr/bin/tessela, so they conflict.
+#   rpmbuild -ba packaging/rpm/tessela.spec               -> tessela (GTK 4)
+#   rpmbuild -ba --with gpui packaging/rpm/tessela.spec   -> tessela-gpui (GPUI)
+# Both install /usr/bin/tessela, so they conflict. tessela-gpui is kept for
+# one more release.
 #
 #   packaging/rpm/make-sources.sh ~/rpmbuild/SOURCES
 
 %bcond check 1
-%bcond gtk 0
+%bcond gpui 0
 
-%if %{with gtk}
-Name:           tessela-gtk
+%if %{with gpui}
+Name:           tessela-gpui
 %else
 Name:           tessela
 %endif
 Version:        0.1.0
-Release:        2%{?dist}
+Release:        3%{?dist}
 Summary:        Desktop surfaces written as sandboxed TSX/Luau projects
 
 # tessela itself is MIT OR Apache-2.0. The binary statically links the
@@ -68,19 +69,22 @@ BuildRequires:  cargo
 BuildRequires:  gcc
 BuildRequires:  gcc-c++
 BuildRequires:  pkgconfig
+# Both renderers' libraries, whatever the flavor: %%check tests the whole
+# workspace, tessela-gtk and tessela-gpui included.
+BuildRequires:  pkgconfig(gtk4) >= 4.12
+BuildRequires:  pkgconfig(pango) >= 1.56
+BuildRequires:  pkgconfig(gtk4-layer-shell-0)
 BuildRequires:  pkgconfig(fontconfig)
 BuildRequires:  pkgconfig(freetype2)
 BuildRequires:  pkgconfig(xcb)
 BuildRequires:  pkgconfig(xkbcommon)
 BuildRequires:  pkgconfig(xkbcommon-x11)
-%if %{with gtk}
-BuildRequires:  pkgconfig(gtk4) >= 4.12
-BuildRequires:  pkgconfig(pango) >= 1.56
-BuildRequires:  pkgconfig(gtk4-layer-shell-0)
-%endif
 
-%if %{with gtk}
-Conflicts:      tessela
+%if %{without gpui}
+Conflicts:      tessela-gpui
+# 0.1.0-2 shipped the GTK build as tessela-gtk; it is tessela now.
+Obsoletes:      tessela-gtk < 0.1.0-3
+Provides:       tessela-gtk = %{version}-%{release}
 # GTK 4, gtk4-layer-shell and the libraries they need are linked, so rpm's
 # dependency generator finds them. GTK picks its own renderer (GL or Vulkan)
 # and falls back to software.
@@ -90,7 +94,7 @@ Recommends:     default-fonts-core-sans
 # need the bus.
 Recommends:     at-spi2-core
 %else
-Conflicts:      tessela-gtk
+Conflicts:      tessela
 # Linked libraries (fontconfig, freetype, xcb, xkbcommon) are found by rpm's
 # dependency generator. These are dlopen'd at runtime, so it cannot see them
 # (rpmlint flags them as explicit-lib-dependency; that is expected here):
@@ -115,14 +119,14 @@ tessela runs desktop surfaces (bars, panels, launchers) written as sandboxed
 TSX or Luau projects: a tessela.toml lists the surfaces, their capabilities,
 the services (plugins) the project ships and its theme. `tessela run <dir>`
 renders them as Wayland layer-shell surfaces and keeps the plugins running.
-%if %{with gtk}
+%if %{with gpui}
 
-This build renders with GTK 4 and gtk4-layer-shell: native accessibility
-(AT-SPI) and input methods. It is the preview of the renderer that will
-become the default; see the tessela package for the GPUI build.
+This build renders with GPUI (wgpu over Vulkan, or GL ES as a fallback). It
+is kept for one more release; the tessela package renders with GTK 4.
 %else
 
-This build renders with GPUI (wgpu over Vulkan, or GL ES as a fallback).
+This build renders with GTK 4 and gtk4-layer-shell: native accessibility
+(AT-SPI) and input methods.
 %endif
 
 %prep
@@ -130,8 +134,8 @@ This build renders with GPUI (wgpu over Vulkan, or GL ES as a fallback).
 %cargo_prep -v cargo-vendor
 
 %build
-%if %{with gtk}
-%{cargo_build} -p tessela-cli --no-default-features --features gtk
+%if %{with gpui}
+%{cargo_build} -p tessela-cli --no-default-features --features gpui
 %else
 %{cargo_build} -p tessela-cli
 %endif
@@ -157,6 +161,10 @@ install -Dpm0755 target/rpm/tessela %{buildroot}%{_bindir}/tessela
 %{_bindir}/tessela
 
 %changelog
+* Mon Dec 21 2026 Fuleco <fuleco.ra.pha@gmail.com> - 0.1.0-3
+- tessela renders with GTK 4 (replaces tessela-gtk); the GPUI build is
+  tessela-gpui (rpmbuild --with gpui), for one more release
+
 * Mon Dec 21 2026 Fuleco <fuleco.ra.pha@gmail.com> - 0.1.0-2
 - tessela-gtk: the same runner with the GTK 4 renderer (rpmbuild --with gtk)
 

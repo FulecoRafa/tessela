@@ -31,7 +31,7 @@ fi
 docker exec "$C" sh -c 'rm -rf /src/tools/wayland-test && mkdir -p /src/tools'
 git ls-files -co --exclude-standard -z tools/wayland-test \
   | COPYFILE_DISABLE=1 tar --no-xattrs -cf - --null -T - | docker exec -i "$C" tar xf - -C /src
-docker exec "$C" test -x "$BIN" || { echo "no $BIN in $C (build tessela with --features gtk first)"; exit 1; }
+docker exec "$C" test -x "$BIN" || { echo "no $BIN in $C (build tessela with --features gpui first: the GPUI run is the reference)"; exit 1; }
 
 # vptr with right and middle buttons (a few seconds; offline, from the shared registry).
 docker exec "$C" sh -c 'cd /src/tools/wayland-test/vptr && cargo build -q --offline 2>&1 | tail -3'

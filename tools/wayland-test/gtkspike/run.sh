@@ -13,7 +13,7 @@ nohup wtype -M shift -m shift -s 360000000 > /dev/null 2>&1 &
 sleep 0.5
 rm -rf /run/sysapps; mkdir -p /run/sysapps; cp -R /src/tools/wayland-test/gtkspike /run/sysapps/gtkspike
 sed -i 's/^trust = .*/trust = "system"/' /run/sysapps/gtkspike/tessela.toml
-ENVR=; [ "$R" = gtk ] && ENVR="TESSELA_RENDERER=gtk"
+ENVR="TESSELA_RENDERER=$R"
 cd /src; env $ENVR RUST_LOG=info TESSELA_SYSTEM_APPS=/run/sysapps nohup $T run /run/sysapps/gtkspike > /run/app-$R.log 2>&1 &
 sleep 6
 grim /run/shot-$R.png

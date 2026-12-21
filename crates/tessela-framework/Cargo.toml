@@ -12,7 +12,8 @@ repository.workspace = true
 crate-type = ["cdylib"]
 
 [features]
-default = ["gpui"]
+default = ["gtk"]
+gtk = ["tessela-cli/gtk"]
 gpui = ["tessela-cli/gpui"]
 
 [dependencies]

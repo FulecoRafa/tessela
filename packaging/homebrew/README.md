@@ -8,12 +8,12 @@ add user-level tools without layering RPMs).
 
 The runner does not build there and would be of no use if it did:
 
-- surfaces are Wayland layer-shell windows (GPUI's Linux backend);
+- surfaces are Wayland layer-shell windows (gtk4-layer-shell);
 - `apps/tessela` calls `prctl(PR_SET_PDEATHSIG)` unconditionally;
 - the always-on desktop modules read Hyprland's sockets, `/sys` and the
   freedesktop D-Bus services.
 
-A `--no-default-features` build only drops the GPUI renderer, keeping the
+A `--no-default-features` build only drops the GTK renderer, keeping the
 headless one: enough for tests, not for an end user.
 
 ## Why there is no adwaita-shell formula

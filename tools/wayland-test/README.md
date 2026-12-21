@@ -73,8 +73,8 @@ RENDERERS=gtk tools/wayland-test/parity/parity.sh B   # refaz só o GTK, contra 
 
 Roda do Mac. Cria (ou reusa) o contêiner `tparity` da imagem `tessela-gtk`,
 com os volumes `tessela-target` e `tessela-cargo`, e não constrói imagem nenhuma.
-O binário é `PARITY_BIN` (padrão `/target/debug/tessela`, que precisa da
-feature `gtk`). Dê a ele um nome próprio com um hard link, para que o build de
+O binário é `PARITY_BIN` (padrão `/target/debug/tessela`, que precisa dos
+dois renderers: `cargo build -p tessela-cli --features gpui`). Dê a ele um nome próprio com um hard link, para que o build de
 outra sessão não o troque no meio da execução:
 `docker run --rm -v tessela-target:/target tessela-gtk ln -f /target/debug/tessela /target/parity/tessela-spike`,
 depois `PARITY_BIN=/target/parity/tessela-spike`.

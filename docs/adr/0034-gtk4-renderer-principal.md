@@ -116,10 +116,17 @@ Verificado no harness:
   como deve. O sway não muda o foco, porque o token não tem serial de entrada.
   O GPUI faz o mesmo. Falta ver num compositor que aceite.
 
-Falta para o `gtk` entrar em `default`:
-- **decidir:** escolher o padrão e mudar a feature;
-- **hardware real:** testar com GPU (não llvmpipe), IME com fcitx5, leitor de
-  tela (Orca) e vários monitores.
+**O `gtk` é o padrão** desde 21 de dezembro de 2026:
+- `cargo build -p tessela-cli` dá um binário só com GTK, sem GPUI nem wgpu;
+- `--no-default-features --features gpui` dá o GPUI;
+- com `--features gpui`, os dois entram, o GTK é o padrão e
+  `TESSELA_RENDERER=gpui` escolhe o GPUI (no `run` e no `devtools ui`);
+- o RPM `tessela` é o GTK e substitui o `tessela-gtk` da 0.1.0-2; o GPUI é o
+  `tessela-gpui` (`--with gpui`). A fórmula do Homebrew usa o GTK.
+
+O GPUI fica por mais uma versão e depois sai do workspace. Ainda falta testar
+em hardware real: GPU (não llvmpipe), IME com fcitx5, leitor de tela (Orca),
+vários monitores e um compositor que aceite o `raise`.
 
 **Devtools (frente F).** A janela gráfica é gtk4-rs
 (`apps/tessela/src/devtools_gtk/`), não um app do vocabulário. A ferramenta não

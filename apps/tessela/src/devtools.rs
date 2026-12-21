@@ -1609,8 +1609,8 @@ fn watch(sock: &Path, channels: Vec<String>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The graphical devtools, on the renderer `tessela run` would pick: GTK in
-/// a build without `gpui` or with `TESSELA_RENDERER=gtk`, else GPUI.
+/// The graphical devtools, on the renderer `tessela run` would pick: GTK,
+/// unless the build has no `gtk` or `TESSELA_RENDERER=gpui` picks GPUI.
 fn ui(project: Option<String>) -> anyhow::Result<()> {
     #[cfg(feature = "gtk")]
     if crate::gtk_wanted() {
