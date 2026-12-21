@@ -1,0 +1,10 @@
+[
+  {"id": "cli.github.gh", "title": "GitHub CLI", "version": "1", "match": {"path": "gh"}, "trust": "trusted",
+   "offers": ["widget: Meus PRs", "intent: Abrir issue"]},
+  {"id": "cli.btop", "title": "btop", "version": "1", "match": {"path": "btop"}, "trust": "confined",
+   "offers": ["no lançador, num terminal"]},
+  {"id": "com.visualstudio.code", "title": "VS Code", "version": "1", "match": {"flatpak": "com.visualstudio.code"}, "trust": "confined",
+   "offers": ["intent: Abrir pasta"]},
+  {"id": "org.gnome.Calculator", "title": "Calculadora", "version": "1", "match": {"desktop": "org.gnome.Calculator"}, "trust": "trusted",
+   "offers": ["intent: Calcular"]}
+]

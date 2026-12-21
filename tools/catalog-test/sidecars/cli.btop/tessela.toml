@@ -1,0 +1,7 @@
+# A TUI with no desktop entry: listed by the launcher, opened in a terminal.
+name = "btop"
+id = "cli.btop"
+
+[native]
+command = "btop"
+terminal = true

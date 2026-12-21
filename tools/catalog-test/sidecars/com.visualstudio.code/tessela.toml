@@ -1,0 +1,11 @@
+name = "vscode"
+id = "com.visualstudio.code"
+
+[native]
+flatpak = "com.visualstudio.code"
+
+[[intents]]
+name = "open-folder"
+title = "Abrir pasta no VS Code"
+params = { path = "string" }
+open = "vscode://file{path}"

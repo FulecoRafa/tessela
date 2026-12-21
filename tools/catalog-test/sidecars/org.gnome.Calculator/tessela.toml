@@ -1,0 +1,12 @@
+name = "calculator"
+id = "org.gnome.Calculator"
+trust = "trusted"
+
+[native]
+desktop = "org.gnome.Calculator"
+
+[[intents]]
+name = "solve"
+title = "Calcular"
+params = { equation = "string" }
+run = ["gnome-calculator", "--equation", "{equation}"]
