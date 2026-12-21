@@ -8033,12 +8033,14 @@ name = "tessela-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-channel",
  "block2 0.6.2",
  "chrono",
  "crossbeam-channel",
  "futures",
  "gpui-platform-gpui-unofficial",
  "gpui-unofficial",
+ "gtk4",
  "libc",
  "log",
  "objc2 0.6.5",

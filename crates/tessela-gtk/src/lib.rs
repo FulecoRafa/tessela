@@ -19,7 +19,8 @@
 //!   engine GPUI uses, through a `gtk::LayoutManager`;
 //! - `style`: looks become generated classes on one global sheet, with theme
 //!   tokens as `@define-color`s reloaded on a light/dark switch;
-//! - `events`, `props`, `surfaces`: controllers, prop reading, windows.
+//! - `events`, `props`, `surfaces`: controllers, prop reading, windows;
+//! - `inspect`: the devtools' outline, pick mode and probes.
 //!
 //! [`ViewTree`]: tessela_view::ViewTree
 //! [`NodeId`]: tessela_view::NodeId
@@ -34,6 +35,7 @@ mod drag;
 mod events;
 mod fonts;
 mod images;
+mod inspect;
 mod kinds;
 mod layout;
 mod motion;
@@ -67,6 +69,8 @@ pub struct Shell {
     pub images: ImageResolver,
     /// Asks to bring the app's `Window`s up (another launch of it).
     pub raise: Option<crossbeam_channel::Receiver<()>>,
+    /// The devtools' view of what is drawn (docs/adr/0019).
+    pub inspector: Option<tessela_host::inspect::Inspector>,
 }
 
 impl Shell {
@@ -79,6 +83,7 @@ impl Shell {
             scheme: None,
             images: Arc::new(|_| None),
             raise: None,
+            inspector: None,
         }
     }
 }

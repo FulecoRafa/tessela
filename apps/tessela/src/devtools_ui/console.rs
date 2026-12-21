@@ -10,7 +10,7 @@ use gpui::{
 use super::widgets::{FieldEvent, Fonts, TextField, button, chip, theme};
 use super::{Devtools, Rec, field};
 
-const LEVELS: [&str; 5] = ["error", "warn", "info", "log", "debug"];
+use crate::devtools_model::LEVELS;
 
 pub(super) struct Console {
     filter: Entity<TextField>,
@@ -43,13 +43,7 @@ impl Console {
 }
 
 fn level(r: &Rec) -> &'static str {
-    match r.v["level"].as_str().unwrap_or("log") {
-        "error" => "error",
-        "warn" | "warning" => "warn",
-        "info" => "info",
-        "debug" | "trace" => "debug",
-        _ => "log",
-    }
+    crate::devtools_model::level(&r.v)
 }
 
 impl Devtools {

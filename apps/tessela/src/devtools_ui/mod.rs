@@ -15,7 +15,7 @@
 mod application;
 mod console;
 mod elements;
-mod link;
+use crate::devtools_link as link;
 mod network;
 mod perf;
 mod widgets;
@@ -34,8 +34,7 @@ use serde_json::{Value, json};
 use link::{Cmd, Msg};
 use widgets::{Fonts, TextField, theme};
 
-/// Records kept per list; older ones fall off.
-const KEEP: usize = 5000;
+use crate::devtools_model::{KEEP, channel_name};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -104,7 +103,8 @@ impl Devtools {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (link, mut rx) = link::start(project);
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        let link = link::start(project, link::Out::new(move |m| tx.unbounded_send(m).is_ok()));
         cx.spawn_in(window, async move |this, cx| {
             while let Some(first) = rx.next().await {
                 let mut batch = vec![first];
@@ -260,7 +260,7 @@ impl Devtools {
             Msg::Done(what, r) => {
                 self.status = Some(match r {
                     Ok(v) => (
-                        format!("{what}: {}", widgets::ellipsize(&v.to_string(), 120)),
+                        format!("{what}: {}", crate::devtools_model::ellipsize(&v.to_string(), 120)),
                         false,
                     ),
                     Err(e) => (format!("{what}: {e}"), true),
@@ -411,11 +411,6 @@ impl Devtools {
         }
         cx.notify();
     }
-}
-
-/// The `'static` name of a known channel.
-fn channel_name(c: &str) -> Option<&'static str> {
-    crate::devtools::CHANNELS.iter().find(|n| **n == c).copied()
 }
 
 /// A vertical divider that resizes the panes beside it.
