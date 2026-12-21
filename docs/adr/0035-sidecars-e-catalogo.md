@@ -327,7 +327,47 @@ que outro backend já serve fica com ele.
    - o `LaunchSearch` (abrir o app na própria busca) só existe no GNOME.
 3. **Sidecars.** `[native] desktop`, `flatpak` e `command`; os modelos; as fontes
    `badge`, `dbus`, `file` e `command`; `tessela wrap`. Provar com um app
-   Electron, um app GTK em Flatpak, o `gh` e um script do xbar.
+   Electron, um app GTK em Flatpak, o `gh` e um script do xbar. Em andamento.
+   Feito:
+   - `[native]` aceita `desktop`, `flatpak` ou `command` (com `terminal`), um
+     só deles ou `binary`. O `tessela open` roda o programa no escopo do app
+     e não lhe entrega conexão com o broker: ele não saberia usá-la, e um
+     Flatpak a levaria para dentro do sandbox. Sem `[surfaces]`, o
+     `tessela run` manda usar o `tessela open`;
+   - os modelos ficam em `packages/kit/sidecar/` e leem o
+     `provider:source`, que um app confinado pode pedir. Um `command`, na
+     carga ou num clique, exige app confiável, e a espera do `trust.run`
+     lista os comandos. No Linux ele roda num Landlock próprio
+     (`Ruleset::for_command`), com 30 s e 1 MiB de saída no máximo. Da saída
+     do xbar só valem `href`, `color` e `refresh`: o que roda é o manifesto
+     que diz;
+   - um intent sem código: `open` é uma URL que os parâmetros preenchem,
+     `run` um programa de que eles são argumentos inteiros (só app
+     confiável). Os intents da camada 1 da entrada continuam na lista e
+     rodam por `tessela open --action <nome> <sidecar>`, no escopo do
+     sidecar;
+   - `tessela wrap <id | programa | caminho>` escreve um sidecar mínimo em
+     `~/.local/share/tessela/apps/<nome>/`, com os intents que a entrada
+     oferece e exemplos comentados; `tessela unwrap` o tira. Não lê o
+     AppStream e não põe ícone, porque o manifesto não tem campo de ícone: o
+     ícone continua vindo do `.desktop`. Um AppImage entra pela entrada que
+     o integrador dele criou, achada pelo executável;
+   - `--shadow-desktop` escreve a cópia com `Exec=tessela open …` e a marca
+     `X-Tessela-Sidecar=<nome>`, e recusa uma entrada que o usuário já
+     escreveu ou que outro sidecar já copiou. O Tessela lê a entrada de
+     baixo da cópia, e o `unwrap` só apaga a cópia com a marca do sidecar;
+   - o registro publica `sidecars` (qual entrada tem qual sidecar) e atende
+     `open`. O core do farol fala com ele pelo socket vizinho (o
+     `provider:registry` da superfície) e lança essas entradas por `open`,
+     inclusive pelos atalhos e apelidos; copiar e a prévia mostram
+     `tessela open <sidecar>`. Sem o registro, a entrada abre como antes.
+     Conferido em 2026-12-21 num contêiner Debian, com o `provider registry`
+     e o core do farol na mesma pasta de serviços: a entrada com sidecar
+     abriu pelo `open`, a outra direto, e com o registro parado a primeira
+     abriu pela entrada.
+
+   Falta: as provas com apps de verdade, e o farol listar um sidecar de
+   `command`, que não tem entrada.
 4. **Catálogo.** Índice assinado, comparação local, a aba "Integrações".
 5. **Portais.** `Settings` e `Access` primeiro.
 6. **SDKs** em JS/TS e C.
