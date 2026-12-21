@@ -1,0 +1,16 @@
+# Front A: pointer events on Pill, Button and Box. One command per line;
+# see ../README.md (Paridade) for the commands.
+click a-pill
+click a-pill
+press a-button
+release
+click a-button
+scroll a-button 1
+scroll a-button -1
+scroll a-pill 1
+click a-box-events
+rclick a-box-events
+mclick a-box-events
+scroll a-box-events -1
+click a-inner
+click a-outer

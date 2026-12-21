@@ -1,0 +1,6 @@
+# Front C: Slider click, drag and wheel (onChange, onCommit).
+click c-slider
+drag c-slider 0.8
+scroll c-slider 1
+scroll c-slider -1
+drag c-slider-styled 0.25

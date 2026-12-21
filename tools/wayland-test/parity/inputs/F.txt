@@ -1,0 +1,4 @@
+# Front F: a plain click, then devtools Pick on fixed-size boxes.
+click f-100x50
+pick f-inner-40
+pick f-100x50

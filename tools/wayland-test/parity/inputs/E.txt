@@ -1,0 +1,12 @@
+# Front E: the bar, its Popup, the panel's keyboard on demand, drag out.
+click e-bar-pill
+click e-popup-button
+key Escape
+click e-bar-pill
+click e-bar-pill
+click e-bar-button
+scroll e-bar-button 1
+click e-panel-input
+type abc
+click e-panel-hide
+dragby e-drag 300 150
