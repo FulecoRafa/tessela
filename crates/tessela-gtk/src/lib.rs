@@ -28,6 +28,7 @@ use std::collections::HashMap;
 
 use tessela_host::{Renderer, Surface};
 
+mod drag;
 mod events;
 mod kinds;
 mod layout;
@@ -53,6 +54,8 @@ pub struct Shell {
     pub dev_placement: bool,
     /// The desktop's color scheme, `"dark"` or `"light"`, as it changes.
     pub scheme: Option<crossbeam_channel::Receiver<String>>,
+    /// Asks to bring the app's `Window`s up (another launch of it).
+    pub raise: Option<crossbeam_channel::Receiver<()>>,
 }
 
 impl Shell {
@@ -63,6 +66,7 @@ impl Shell {
             theme: Theme::default(),
             dev_placement: false,
             scheme: None,
+            raise: None,
         }
     }
 }
