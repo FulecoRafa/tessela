@@ -342,6 +342,7 @@ const CONFINED_MAY_ASK: &[&str] = &[
     "provider:power",
     "provider:notifications",
     "provider:tray",
+    "provider:badges",
     "provider:secrets",
 ];
 

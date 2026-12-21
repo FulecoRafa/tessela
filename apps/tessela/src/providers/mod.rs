@@ -12,6 +12,7 @@ mod network;
 mod power;
 mod notifications;
 mod tray;
+mod badges;
 pub mod secrets;
 mod calendar;
 
@@ -25,12 +26,13 @@ pub const TITLES: &[(&str, &[(&str, &str)])] = &[
     ("power", power::TITLES),
     ("notifications", notifications::TITLES),
     ("tray", tray::TITLES),
+    ("badges", badges::TITLES),
     ("secrets", secrets::TITLES),
     ("calendar", calendar::TITLES),
 ];
 
 pub fn official(name: &str) -> bool {
-    matches!(name, "files" | "permissions" | "registry" | "settings" | "media" | "network" | "power" | "notifications" | "tray" | "secrets" | "calendar")
+    matches!(name, "files" | "permissions" | "registry" | "settings" | "media" | "network" | "power" | "notifications" | "tray" | "badges" | "secrets" | "calendar")
 }
 
 pub fn run(name: &str) -> anyhow::Result<()> {
@@ -44,6 +46,7 @@ pub fn run(name: &str) -> anyhow::Result<()> {
         "power" => power::run(),
         "notifications" => notifications::run(),
         "tray" => tray::run(),
+        "badges" => badges::run(),
         "secrets" => secrets::run(),
         "calendar" => calendar::run(),
         other => anyhow::bail!("no official provider named '{other}'"),

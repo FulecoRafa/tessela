@@ -1,12 +1,14 @@
 //! `tessela bridge`: the one process that answers for tessela on the
 //! system's buses (docs/adr/0029). Started on demand, like the broker, by the
-//! first `notifications` or `tray` provider that needs it; one per session.
+//! first `notifications`, `tray` or `badges` provider that needs it; one per
+//! session.
 //!
-//! It serves two services of the usual protocol in `$XDG_RUNTIME_DIR/tessela/bridge/`,
-//! `notifications` and `tray`, to the providers of each app, which check
-//! permissions and pass on. On Linux it is also, when nobody else is,
+//! It serves three services of the usual protocol in `$XDG_RUNTIME_DIR/tessela/bridge/`,
+//! `notifications`, `tray` and `badges`, to the providers of each app, which
+//! check permissions and pass on. On Linux it is also, when nobody else is,
 //! `org.freedesktop.Notifications` and `org.kde.StatusNotifierWatcher`: names
-//! claimed without taking them from anyone ([`tessela_dbus::names`]).
+//! claimed without taking them from anyone ([`tessela_dbus::names`]). Badges
+//! (`com.canonical.Unity.LauncherEntry`) are broadcast, so it only listens.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
@@ -18,6 +20,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tessela_dbus::item::Item;
+use tessela_dbus::launcher_entry::Badge;
 use tessela_dbus::notifications::{Notification, NotificationAction, Store};
 use tessela_service::{Error, Host, Service, Timer, Topic};
 
@@ -161,12 +164,17 @@ pub fn run() -> anyhow::Result<()> {
         });
     }
 
-    let backend = Backend { store, bus, notes_status, items, tray_status };
+    let mut badges = Service::new("badges");
+    let badge_list = badges.topic("list", Vec::<Badge>::new());
+    let badges_status = badges.topic("status", system::status("starting", Value::Null));
+
+    let backend = Backend { store, bus, notes_status, items, tray_status, badge_list, badges_status };
     Host::new()
         .dir(dir())
         .keep_running_without_parent()
         .add(notes)
         .add(tray)
+        .add(badges)
         .run(async move {
             backend.run().await;
             loop {
@@ -196,6 +204,9 @@ struct Backend {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     items: Topic<Vec<Item>>,
     tray_status: Topic<Value>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    badge_list: Topic<Vec<Badge>>,
+    badges_status: Topic<Value>,
 }
 
 /// Only an item in the list: the guest never names a bus destination of its own.
@@ -245,6 +256,7 @@ impl Backend {
             }
         }
         self.tray_status.publish(system::unsupported("no public API reads other apps' status items on this system"));
+        self.badges_status.publish(system::unsupported("apps put their badges on the Dock themselves on this system"));
     }
 }
 
@@ -276,6 +288,7 @@ impl Backend {
                 let why = format!("session bus: {e}");
                 self.notes_status.publish(system::status("unavailable", &why));
                 self.tray_status.publish(system::status("unavailable", &why));
+                self.badges_status.publish(system::status("unavailable", &why));
                 return;
             }
         };
@@ -306,9 +319,31 @@ impl Backend {
             .detach();
         }
 
+        badges(&conn, self.badge_list.clone(), self.badges_status.clone());
         claim::<Server>(&conn, notifications::NAME, notifications::PATH, &self.notes_status, "receives D-Bus notifications").await;
         tray(&conn, watched, &self.items, &self.tray_status).await;
     }
+}
+
+/// Badges: every `LauncherEntry.Update` on the bus, from now on. Nothing
+/// before can be read back; apps send again when they change.
+#[cfg(target_os = "linux")]
+fn badges(conn: &tessela_dbus::zbus::Connection, list: Topic<Vec<Badge>>, status: Topic<Value>) {
+    use tessela_dbus::launcher_entry::{self, Badges};
+    let conn = conn.clone();
+    tessela_service::spawn(async move {
+        let badges = Badges::new();
+        status.publish(system::status("ok", json!({ "interface": launcher_entry::IFACE })));
+        let shown = badges.clone();
+        let done = launcher_entry::listen(&conn, &badges, move || {
+            list.publish(shown.list());
+        })
+        .await;
+        if let Err(e) = done {
+            status.publish(system::status("unavailable", format!("listening for badges: {e}")));
+        }
+    })
+    .detach();
 }
 
 /// A channel the D-Bus callback (any thread) sends on and a host task reads.
