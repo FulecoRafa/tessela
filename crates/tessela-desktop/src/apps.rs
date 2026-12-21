@@ -67,6 +67,9 @@ pub struct DesktopEntry {
     pub actions: Vec<DesktopAction>,
     /// `MimeType`, `x-scheme-handler/<scheme>` included.
     pub mime_types: Vec<String>,
+    /// `X-Tessela-Sidecar`: a copy `tessela wrap --shadow-desktop` wrote,
+    /// which starts this sidecar instead. [`original`] is the entry beneath.
+    pub sidecar: String,
 }
 
 /// The groups of a desktop file, keys in order of appearance.
@@ -247,6 +250,7 @@ pub fn parse_entry_in(id: &str, text: &str, locales: &[String]) -> Option<Deskto
         dbus_activatable: keys.flag("DBusActivatable"),
         actions,
         mime_types: keys.raw("MimeType").map(list).unwrap_or_default(),
+        sidecar: keys.string("X-Tessela-Sidecar"),
     })
 }
 
@@ -475,6 +479,26 @@ fn scan_dir(
             }
         }
     }
+}
+
+/// The entry of this id that is not a sidecar's copy: what the app's own
+/// package installed, beneath the copy `tessela wrap --shadow-desktop` wrote.
+pub fn original(id: &str) -> Option<DesktopEntry> {
+    let locales = locales();
+    for dir in data_dirs() {
+        let path = dir.join("applications").join(format!("{id}.desktop"));
+        let Some(mut entry) = std::fs::read_to_string(&path).ok().and_then(|t| parse_entry_in(id, &t, &locales)) else {
+            continue;
+        };
+        if entry.deleted {
+            return None;
+        }
+        if entry.sidecar.is_empty() {
+            entry.path = path;
+            return Some(entry);
+        }
+    }
+    None
 }
 
 /// The entry a window class most likely belongs to.

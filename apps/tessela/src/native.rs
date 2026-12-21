@@ -79,6 +79,13 @@ fn sidecar_argv(native: &NativeConfig, action: Option<&str>, given: Vec<String>)
     let from_entry = |id: &str| -> anyhow::Result<Vec<String>> {
         let entries = tessela::desktop::scan();
         let entry = tessela::desktop::lookup(&entries, id).with_context(|| format!("no desktop entry '{id}' is installed"))?;
+        // The copy `tessela wrap --shadow-desktop` wrote starts this very sidecar.
+        let beneath = if entry.sidecar.is_empty() { None } else { tessela::desktop::original(&entry.id) };
+        let entry = match &beneath {
+            Some(original) => original,
+            None if !entry.sidecar.is_empty() => anyhow::bail!("{id}: only a copy that starts {} is left, not the app's own entry", entry.sidecar),
+            None => entry,
+        };
         let argv = entry.command(action, &given).map_err(anyhow::Error::msg)?;
         if entry.terminal { tessela::desktop::in_terminal(&argv).map_err(anyhow::Error::msg) } else { Ok(argv) }
     };
