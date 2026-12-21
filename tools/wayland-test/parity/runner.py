@@ -320,10 +320,16 @@ def expect(node):
         return ({"label"}, str(p.get("text", "")))
     if k in ("Button", "Pill"):
         return ({"button", "toggle button"}, str(p.get("label", "")))
-    if k == "Input":
+    if k in ("Input", "TextArea"):
         return ({"text", "password text", "entry"}, None)
     if k == "Progress":
         return ({"progress bar"}, None)
+    if k == "Slider":
+        return ({"slider"}, None)
+    if k == "Ring":
+        return ({"level bar", "progress bar"}, None)
+    if k == "Image":
+        return ({"image"}, None)
     return None
 
 
@@ -392,10 +398,10 @@ def measure(renderer, surfaces):
     node the first pass did not see (a Popup's content appears once open)."""
     trees = {s: tree(s) for s in surfaces}
     orig = origins(trees)
-    # GPUI draws popups and overlay-layer surfaces on a full-screen surface
-    # (to catch the click outside): their probe bounds are screen coordinates.
+    # Both renderers draw popups and overlay-layer surfaces on a full-screen
+    # surface (to catch the click outside): their boxes are screen coordinates.
     screen = {s for s, t in trees.items()
-              if renderer == "gpui" and t.get("kind") == "Surface" and t["props"].get("layer") == "overlay"}
+              if t.get("kind") == "Surface" and t["props"].get("layer") == "overlay"}
     nodes, below = [], {}
     for s in surfaces:
         for n, path, parents in walk(trees[s]):
@@ -410,10 +416,19 @@ def measure(renderer, surfaces):
     acc = atspi_dump()
     frames = frames_by_surface(acc)
     atspi_boxes = {}
+    others = sorted({a["frame"] for a in acc if a.get("role") == "frame"} - set(frames.values()))
     for s in surfaces:
         if s in frames:
-            ns = [n for n in nodes if n["surface"] == s]
+            ns = [n for n in nodes if n["surface"] == s and not n["popup"]]
             atspi_boxes.update({(s, k): v for k, v in match_atspi(acc, s, ns, frames[s]).items()})
+        # A Popup is a window of its own in GTK, with no log label: try the
+        # frames no surface took.
+        ns = [n for n in nodes if n["surface"] == s and n["popup"]]
+        for f in others:
+            got = match_atspi(acc, s, ns, f)
+            if got:
+                atspi_boxes.update({(s, k): v for k, v in got.items()})
+                break
     for n in nodes:
         n["box"], n["via"] = None, None
         if renderer == "gpui":
@@ -425,9 +440,11 @@ def measure(renderer, surfaces):
         if not n["via"] and (n["surface"], n["id"]) in atspi_boxes:
             raw = atspi_boxes[(n["surface"], n["id"])]
             n["atspi_box"], n["via"] = raw, "atspi"
-            n["window_box"] = [raw[0] + n["inset"][0], raw[1] + n["inset"][1], raw[2], raw[3]]
+            # Since ccdb4a6 (the taffy layout) GTK's extents include the
+            # ancestors' padding; the spike's GtkBox layout left it out.
+            n["window_box"] = raw
         if n["via"]:
-            o = [0, 0] if ((n["popup"] and renderer == "gpui") or n["surface"] in screen) \
+            o = [0, 0] if (n["popup"] or n["surface"] in screen) \
                 else (orig.get(n["surface"]) or [0, 0])
             wb = n["window_box"]
             n["box"] = [round(o[0] + wb[0], 1), round(o[1] + wb[1], 1), round(wb[2], 1), round(wb[3], 1)]
@@ -501,7 +518,7 @@ def play(section, renderer, surfaces, nodes, refnodes):
         by_key.setdefault(n["key"] or n["path"], n)
 
     # A pick record names the node by id; the key comes from the tree.
-    keys = {(n["surface"], n["id"]): n["key"] or n["path"] for n in nodes}
+    key_of = {(n["surface"], n["id"]): n["key"] or n["path"] for n in nodes}
 
     def target(key):
         """Screen box of `key`; measured again if it is new or had none (a
@@ -589,7 +606,7 @@ def play(section, renderer, surfaces, nodes, refnodes):
                     last = ask({"op": "picks", "limit": 1})
                     note = (note if isinstance(last, dict) and last.get("error") else
                             json.dumps([{"surface": p.get("surface"), "kind": p.get("kind"),
-                                         "key": p.get("key") or keys.get((p.get("surface"), p.get("id")))}
+                                         "key": p.get("key") or key_of.get((p.get("surface"), p.get("id")))}
                                         for p in last if isinstance(p, dict)])
                             if isinstance(last, list) else str(last))
                 ask({"op": "pick", "on": False})
