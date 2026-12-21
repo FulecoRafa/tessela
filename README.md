@@ -13,7 +13,7 @@ Linux, os providers oficiais falam D-Bus por baixo.
 
 A interface e as extensões dos apps são escritas em **Luau ou TSX**, rodam **em sandbox de verdade**, alcançam o mundo só por **módulos**
 declarados no manifesto e são desenhadas por **renderers trocáveis**: GPUI,
-terminal ou headless hoje; remoto, HTML e outros no roteiro.
+GTK 4, terminal ou headless hoje; remoto, HTML e outros no roteiro.
 
 O primeiro app construído com ele é a **marathon**, uma shell para desktop
 Linux (`apps/marathon`).
@@ -42,6 +42,7 @@ crates/
   tessela-desktop  ctx, hyprland, system, apps, tray (feature desktop)
   tessela-tui      renderer de terminal   (feature tui)
   tessela-gpui     renderer GPUI          (feature gpui): LayerBar e Shell (uma janela por superfície)
+  tessela-gtk      renderer GTK 4         (feature gtk; ADR 0034): gtk4-layer-shell, AT-SPI, IME
   tessela-proto    protocolo dos serviços
 apps/tessela       `tessela run` (projetos) e `tessela devtools` (terminal ou `ui`, gráfico)
 apps/marathon      a barra de exemplo
@@ -50,6 +51,23 @@ sdk/{go,python,rust} helpers para escrever serviços (o Rust serve vários num p
 services/          serviços de exemplo (power em Go, sys em Python)
 widgets/           widgets da marathon (Luau e TSX)
 ```
+
+## Instalando
+
+Cada [release](https://github.com/FulecoRafa/tessela/releases) traz o
+`tessela` em dois sabores, um por renderer:
+
+- **GPUI** (`tessela-<versão>-linux-<arq>-gpui.tar.gz`), o padrão: precisa de
+  Wayland, Vulkan (ou EGL) e fontconfig;
+- **GTK 4** (`…-gtk.tar.gz`), a prévia do renderer que vai virar o padrão
+  ([ADR 0034](docs/adr/0034-gtk4-renderer-principal.md)): precisa de GTK ≥ 4.12,
+  Pango ≥ 1.56 e gtk4-layer-shell, e traz acessibilidade (AT-SPI) e métodos
+  de entrada.
+
+No Fedora, `packaging/rpm/tessela.spec` gera os dois pacotes (`--with gtk`
+para o GTK). Do código, `cargo build -p tessela-cli` dá o GPUI;
+`--no-default-features --features gtk` dá o GTK; com `--features gtk` os dois
+entram no binário e `TESSELA_RENDERER=gtk|gpui` escolhe.
 
 ## Montando um app
 

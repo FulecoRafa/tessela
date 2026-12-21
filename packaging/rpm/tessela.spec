@@ -74,7 +74,8 @@ BuildRequires:  pkgconfig(xcb)
 BuildRequires:  pkgconfig(xkbcommon)
 BuildRequires:  pkgconfig(xkbcommon-x11)
 %if %{with gtk}
-BuildRequires:  pkgconfig(gtk4) >= 4.14
+BuildRequires:  pkgconfig(gtk4) >= 4.12
+BuildRequires:  pkgconfig(pango) >= 1.56
 BuildRequires:  pkgconfig(gtk4-layer-shell-0)
 %endif
 
