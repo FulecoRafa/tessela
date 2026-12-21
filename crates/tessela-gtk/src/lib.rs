@@ -25,12 +25,18 @@
 //! [`NodeId`]: tessela_view::NodeId
 
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use tessela_host::{Renderer, Surface};
 
 mod events;
+mod fonts;
+mod images;
 mod kinds;
 mod layout;
+mod motion;
+mod paint;
 mod props;
 mod style;
 mod surfaces;
@@ -43,6 +49,10 @@ pub struct Theme {
     pub light: HashMap<String, u32>,
 }
 
+/// What an `Image`'s `src` is on disk: the host's resolver (project files,
+/// `icon:` names), as the GPUI renderer gets it.
+pub type ImageResolver = Arc<dyn Fn(&str) -> Option<PathBuf> + Send + Sync>;
+
 pub struct Shell {
     /// Wayland app id; layer namespaces are `<app_id>-<slot name>`.
     pub app_id: String,
@@ -53,6 +63,7 @@ pub struct Shell {
     pub dev_placement: bool,
     /// The desktop's color scheme, `"dark"` or `"light"`, as it changes.
     pub scheme: Option<crossbeam_channel::Receiver<String>>,
+    pub images: ImageResolver,
 }
 
 impl Shell {
@@ -63,6 +74,7 @@ impl Shell {
             theme: Theme::default(),
             dev_placement: false,
             scheme: None,
+            images: Arc::new(|_| None),
         }
     }
 }
@@ -74,6 +86,7 @@ impl Renderer for Shell {
 
     /// Off Linux (no layer-shell) a `Surface` opens as a plain window.
     fn run(self, surface: Surface) -> anyhow::Result<()> {
+        images::set(self.images.clone());
         ui::run(self, surface)
     }
 }

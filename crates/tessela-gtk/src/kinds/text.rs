@@ -60,6 +60,7 @@ fn sync_label(cx: &mut Sync) {
         cx.decl.add(format!("font-size: {s}px; line-height: {}px;", s * 1.25));
     }
     if let Some(f) = str_of(r, "font") {
+        crate::fonts::check(f);
         cx.decl.add(format!("font-family: \"{}\";", f.replace('"', "")));
     }
     let weight = match str_of(r, "weight") {

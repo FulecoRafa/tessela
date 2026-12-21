@@ -15,8 +15,12 @@ serde_json.workspace = true
 gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
 async-channel = "2"
 crossbeam-channel.workspace = true
+# The icon font is added from a file: Pango 1.56's add_font_file.
+pango = { version = "0.22", features = ["v1_56"] }
+resvg.workspace = true
 # The flexbox GPUI lays out with, at the version GPUI pins.
 taffy = "=0.13.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 gtk4-layer-shell = "0.9"

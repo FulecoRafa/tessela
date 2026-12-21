@@ -59,6 +59,7 @@ pub(crate) fn run(shell: Shell, surface: Surface) -> anyhow::Result<()> {
     glib::set_prgname(Some(&shell.app_id));
     gtk::init()?;
     gdk::Display::default().ok_or_else(|| anyhow::anyhow!("no display"))?;
+    crate::fonts::load();
     let styles = Styles::new(&shell);
 
     let Surface { slots, frames, .. } = surface;
